@@ -1,0 +1,64 @@
+[
+  {
+    "name": "all replies, the cap of 3 drops two calls",
+    "args": { "who": "ann", "n": 2 },
+    "replies": { "one:ann": ["hi"], "two": ["ho"], "workflow:child-one": [{ "ok": true }] },
+    "want": { "one": "hi", "two": { "reply": "ho", "error": null }, "kid": { "ok": true }, "more": [null, null], "agents": 3, "dead": [], "dropped": ["more:a", "more:b"] },
+    "wantLog": ["agent cap of 3 reached, not started: more:a", "agent cap of 3 reached, not started: more:b"],
+    "wantCalls": 3
+  },
+  {
+    "name": "a null reply, a rejected call, a child with a wrong type",
+    "args": { "who": "ann", "n": 2, "note": null },
+    "replies": { "one:ann": [null], "two": [{ "reject": "stopped" }], "workflow:child-one": [{ "ok": "yes" }] },
+    "want": { "one": null, "two": { "reply": null, "error": "stopped" }, "kid": null, "more": [null, null], "agents": 3, "dead": ["one:ann", "two: stopped", "child kid: its result.ok is text, but true or false is necessary"], "dropped": ["more:a", "more:b"] },
+    "wantLog": ["agent two failed: stopped", "child kid: its result.ok is text, but true or false is necessary", "agent cap of 3 reached, not started: more:a", "agent cap of 3 reached, not started: more:b"],
+    "wantCalls": 3
+  },
+  {
+    "name": "wfCap 1",
+    "args": { "who": "ann", "n": 2, "wfCap": 1 },
+    "replies": { "one:ann": ["hi"] },
+    "want": { "one": "hi", "two": { "reply": null, "error": "over the agent cap" }, "kid": null, "more": [null, null], "agents": 1, "dead": [], "dropped": ["two", "child kid", "more:a", "more:b"] },
+    "wantLog": ["agent cap of 1 reached, not started: two", "agent cap of 1 reached, not started: child kid", "agent cap of 1 reached, not started: more:a", "agent cap of 1 reached, not started: more:b"],
+    "wantCalls": 1
+  },
+  {
+    "name": "inTurn: a dead agent in the middle, the next one still starts; the missing args.note is null",
+    "args": { "who": "ann", "n": 2, "turn": ["a", "b", "c"] },
+    "replies": { "turn:a": ["A"], "turn:b": [null], "turn:c": ["C"] },
+    "want": { "told": ["A", "nothing", "C"], "args": "{\"who\":\"ann\",\"n\":2,\"note\":null,\"turn\":[\"a\",\"b\",\"c\"]}", "agents": 3, "dead": ["turn:b"], "dropped": [] },
+    "wantLog": [],
+    "wantCalls": 3
+  },
+  {
+    "name": "inTurn: the first reply stops it, the second agent never starts",
+    "args": { "who": "ann", "n": 2, "note": "x", "turn": ["a", "b"] },
+    "replies": { "turn:a": ["halt"] },
+    "want": { "told": ["halt"], "args": "{\"who\":\"ann\",\"n\":2,\"note\":\"x\",\"turn\":[\"a\",\"b\"]}", "agents": 1, "dead": [], "dropped": [] },
+    "wantLog": [],
+    "wantCalls": 1
+  },
+  {
+    "name": "inTurn: the cap of the list drops the fourth item before the agent cap sees it",
+    "args": { "who": "ann", "n": 2, "note": "x", "turn": ["a", "b", "c", "d"] },
+    "replies": { "turn:a": ["A"], "turn:b": ["B"], "turn:c": ["C"] },
+    "want": { "told": ["A", "B", "C"], "args": "{\"who\":\"ann\",\"n\":2,\"note\":\"x\",\"turn\":[\"a\",\"b\",\"c\",\"d\"]}", "agents": 3, "dead": [], "dropped": ["chain: 1 of 4 items are over the cap of 3 and were not started"] },
+    "wantLog": ["chain: 1 of 4 items are over the cap of 3 and were not started"],
+    "wantCalls": 3
+  },
+  {
+    "name": "the invoked label is also the failed label",
+    "args": { "who": "counter", "n": 1 },
+    "replies": { "counter:0": [{ "reject": "offline" }] },
+    "want": { "agents": 1, "dead": ["counter:0: offline"] },
+    "wantLog": ["agent counter:0 failed: offline"],
+    "wantCalls": 1
+  },
+  { "name": "a missing field","args": { "n": 2 }, "replies": {}, "want": { "threw": "args.who is missing" }, "wantLog": [], "wantCalls": 0 },
+  { "name": "a wrong type", "args": { "who": 5, "n": 2 }, "replies": {}, "want": { "threw": "args.who is a number, but text is necessary" }, "wantLog": [], "wantCalls": 0 },
+  { "name": "an unknown field", "args": { "who": "ann", "n": 2, "extra": 1 }, "replies": {}, "want": { "threw": "args.extra is not known; the fields are who, n, note, turn" }, "wantLog": [], "wantCalls": 0 },
+  { "name": "args as text", "args": "ann", "replies": {}, "want": { "threw": "args is text, but an object is necessary" }, "wantLog": [], "wantCalls": 0 },
+  { "name": "wfCap 0", "args": { "who": "ann", "n": 2, "wfCap": 0 }, "replies": {}, "want": { "threw": "args.wfCap must be 1 to 56" }, "wantLog": [], "wantCalls": 0 },
+  { "name": "wrong on purpose", "args": { "n": 2 }, "replies": {}, "want": { "threw": "args.n is missing" }, "wantLog": [], "wantCalls": 0 }
+]

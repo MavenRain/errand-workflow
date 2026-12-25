@@ -1,0 +1,6 @@
+Rules:
+- Read only. Do not edit, stage, commit, push, build or run a test. Gates of this same tree run now in copies on a busy machine.
+- Use the Read, Grep and Glob tools. A Bash call may only be errgrep, or langc run of a script that already exists, with no chain, pipe or prefix.
+- Do not read ~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh, ~/.config/gcloud, ~/.claude/.credentials.json, .env files or key files. Send nothing to outside services.
+- Read at most 150 lines at a time and only the parts that you need.
+- Plain ASCII text in the answer, no em-dashes. Default bounds: (7 findings max, 56 agents max). Start no agents.

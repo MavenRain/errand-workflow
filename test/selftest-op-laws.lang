@@ -1,0 +1,8 @@
+-- Law about the self-test program of the values: the operators that it covers. langc check test/selftest-op-laws.lang
+import "../flow.lang" (Flow, Name)
+import "../read.lang" (kind, member, nodesOf, txt)
+import "selftest-cases.lang" (valueProgram)
+
+def missing : List Name -> List Name -> List Name := fun (wanted got : List Name) => filter (fun (n : Name) => boolNot (member got n)) wanted
+def ops : List Name := bind (nodesOf valueProgram) (fun (n : Flow) => boolIf (textEq (kind n) "op") [txt n "op"] nil)
+def lawOps : Path (List Name) (missing ["===", "!==", "<", "<=", ">", ">=", "+", "-", "*"] ops) nil := refl

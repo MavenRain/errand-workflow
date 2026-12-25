@@ -1,0 +1,37 @@
+-- Changes one word of types.lang for each law and tells if this law fails. Then the checks. langc run test/types-mutants.lang main
+import "run.lang" (Ran, onInt, job, every, lib, all, check)
+import "mutants.lang" (Mutant, after, quietly, tidy, told)
+
+-- MODULE has the laws test/MODULE-laws.lang and its own folder build/mutant-MODULE. narrow-mutants.lang uses this too.
+-- The exit code is not 0 when a law did not fail or a check is not good.
+def tryOn : Text -> Mutant -> Script Bool := fun (mod : Text) (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", lib "build/mutant-{mod}/test"], [b"/bin/cp", lib "flow.lang", lib "sets.lang", lib "read.lang", lib "{mod}.lang", lib "build/mutant-{mod}"], [b"/bin/cp", lib "test/{mod}-laws.lang", lib "build/mutant-{mod}/test"], [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), lib "build/mutant-{mod}/{mod}.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", lib "build/mutant-{mod}/test/{mod}-laws.lang"]) (told (second (first m))))
+def runOn : Text -> List Mutant -> Script ExitCode := fun (mod : Text) (ms : List Mutant) => after (tidy (lib "build/mutant-{mod}") (every Mutant (tryOn mod) ms)) (all (map check ["{mod}.lang", "test/{mod}-laws.lang"]))
+
+def inTypes : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "types" l) (pair old new)
+def mutants : List Mutant := [
+  inTypes "lawAccepts" "pair (tyIs \"any\" g) (fun (_ : Unit) => false)" "pair (tyIs \"any\" g) (fun (_ : Unit) => true)",
+  inTypes "lawAccepts" "tyIs \"text phase\" g" "tyIs \"text\" g",
+  inTypes "lawAccepts" "tyIs \"map table\" g" "tyIs \"map\" g",
+  inTypes "lawAccepts" "isOn w \"closed\"" "isOn w \"close\"",
+  inTypes "lawAccepts" "tyBoth \"null\" w g" "tyBoth \"nul\" w g",
+  inTypes "lawAccepts" "again (withoutNull w) (withoutNull g)" "again (tyOf w) (tyOf g)",
+  inTypes "lawAccepts" "=> again (tyOf t)), pair" "=> tyOf t), pair",
+  inTypes "lawOptional" "boolOr (tyMust h) (boolNot (tyMust f))" "boolOr true (boolNot (tyMust f))",
+  inTypes "lawComparable" "tyShare (withoutNull a) (withoutNull b)" "tyShare a b",
+  inTypes "lawComparable" "(tyEnum a) (tyEnum b)) (boolNot" "(tyEnum a) (tyIs \"bool\" b)) (boolNot",
+  inTypes "lawJoinRows" "orNull (again (withoutNull a)" "tMaybe (again (withoutNull a)",
+  inTypes "lawJoinRows" "\"about\", \"more\", \"max\"" "\"more\", \"max\"",
+  inTypes "lawJoinObjects" "wfField (boolAnd (tyMust f)" "wfField (boolOr (tyMust f)",
+  inTypes "lawJoinObjects" "closed (fun (t : Ty) => t)" "closed closed",
+  inTypes "lawJoinJudged" "tList (again (tyOf a) (tyOf b))" "tList (boolIf (tyIs \"never\" (tyOf b)) tNever (again (tyOf a) (tyOf b)))",
+  inTypes "lawJoinText" "(tyBoth \"text phase\" a b) (fun (_ : Unit) => tText)" "(tyBoth \"text phase\" a b) (fun (_ : Unit) => boolIf (tyBoth \"text\" a b) a tText)",
+  inTypes "lawJoinTakes" "tyIs \"int number\" g" "tyIs \"int\" g",
+  inTypes "lawNull" "tyIs \"null maybe any\"" "tyIs \"null maybe\"",
+  inTypes "lawTypeName" "a phase title" "a phase",
+  inTypes "lawTypeName" "intLt 6" "intLt 5",
+  inTypes "lawFieldTy" "(orNull (part f \"ty\"))" "(tMaybe (part f \"ty\"))",
+  inTypes "lawFieldNames" "txt f \"name\") (items t \"fields\")" "txt f \"name\") (listAppend (items t \"fields\") (items t \"fields\"))",
+  inTypes "lawItemTy" "tyIs \"list\" t" "tyIs \"list map\" t",
+  inTypes "lawChoices" "(some (names t \"enum\"))" "(some (names t \"enums\"))"
+]
+def main : Entry := entryOf 4000000 0 (runOn "types" mutants) onInt

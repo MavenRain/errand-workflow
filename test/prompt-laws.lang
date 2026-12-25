@@ -1,0 +1,31 @@
+-- Laws of prompt.lang (design/30-publish.md section 6). Each law stands on one line: test/prompt-mutants.lang needs it.
+import "../flow.lang"
+import "../prompt.lang"
+
+def lawLines : Path (List (List (List Chunk))) (map linesOf ["[[a]] x [[b]]", "x[[a]][[a]]", "", "a\n\n"]) [[[inr "a", inl " x ", inr "b"]], [[inl "x", inr "a", inr "a"]], [nil], [[inl "a"], nil]] := refl
+-- What starts no slot stays in the plain text, in one chunk.
+def lawPlain : Path (List (List (List Chunk))) (map linesOf ["[[ x ]] b", "[[a", "a]] b", "[[[a]]", "[[a [[b]]", "[[a]]]", "[[a b [[c d]] e", "\n"]) [[[inl "[[ x ]] b"]], [[inl "[[a"]], [[inl "a]] b"]], [[inl "[[[a]]"]], [[inl "[[a ", inr "b"]], [[inr "a", inl "]"]], [[inl "[[a b [[c d]] e"]], [nil]] := refl
+def lawSlots : Path (List (List Name)) (map slotsOf ["[[b]] [[a.c]] [[b]]", "[[\"a\"]] [[1]] [[", "[[b]]\n[[a]]\n[[b]]"]) [["b", "a.c"], nil, ["b", "a"]] := refl
+def lawPaths : Path (List Name) (slotsOf "[[a-1]] [[$x]] [[_y.z2]] [[-a]] [[a.]] [[.a]] [[a..b]] [[a b]] [[a.1]] [[a+b]]") ["a-1", "$x", "_y.z2"] := refl
+
+def noStart : Text -> Complaint := fun (n : Text) => "ask r: x.txt line {n}: this [[ does not start a slot; write [[name]], or put \"open\" (lit \"[[\")"
+def lawBadSlot : Path (List Complaint) (slotFaults "ask r" "x.txt" "[[\n[[ x ]]\n[[]]\n[[a\n" nil) (map noStart ["1", "2", "3", "4"]) := refl
+def lawSlotFaults : Path (List Complaint) (slotFaults "ask r" "x.txt" "[[a]]\n[[b]]" ["a", "c"]) ["ask r: x.txt line 2: the slot [[b]] has no value; add put \"b\"", "ask r: x.txt has no slot \"c\"; its slots are a, b"] := refl
+-- A slot without a value is told at its first place only, and a line tells the same fault one time.
+def lawToldOnce : Path (List Complaint) (slotFaults "ask r" "x.txt" "[[b]] [[b]]\n[[ [[a]] [[\n[[b]] [[a.b]]" ["a"]) ["ask r: x.txt line 1: the slot [[b]] has no value; add put \"b\"", noStart "2", "ask r: x.txt line 3: the slot [[a.b]] has no value; add put \"a.b\""] := refl
+def lawNoSlots : Path (List (List Complaint)) [slotFaults "log" "text" "a ]] b" ["c"], slotFaults "log" "text" "" nil] [["log: text has no slot \"c\"; it has no slots"], nil] := refl
+
+def program : List Flow -> Flow := workflow "w" "test" nil noArgs
+def files : Files := mapEmpty
+def lawFiles : Path (List Name) (filesOf (program [log (file "b.txt" [put "r" (file "a.txt" nil)]), log (file "c.txt" nil), log (file "b.txt" nil)])) ["b.txt", "a.txt", "c.txt"] := refl
+
+-- The names of prompt files, and their JavaScript names: two files never get one name.
+def lawFileNames : Path (List Bool) (map isFileName ["review.txt", "find-logic.txt", "find_logic.txt", "Look2.txt", "2-look.txt", "a$b.txt", "a b.txt", "look.md", "prompts/look.txt", ".txt", "a.b.txt", "look", "a.txt.txt"]) [true, true, true, true, true, false, false, false, false, false, false, false, false] := refl
+def lawPromptNames : Path (List Name) (map promptName ["review.txt", "a-b.txt", "a_b.txt", "aB.txt", "Look.txt", "2a.txt", "-2a.txt", "_2a.txt"]) ["reviewPrompt", "a$bPrompt", "a_bPrompt", "aBPrompt", "LookPrompt", "$2aText", "$2aPrompt", "_2aPrompt"] := refl
+
+def one : Ty := tObj [need "status" tText]
+def two : Ty := tObj [need "status" tInt]
+def lawDerived : Path (List Name) (derivedNames files (program [ask "r" [schema one] (file "review.txt" nil), ask "s" [schema one] (say "x")])) ["argsSchema", "wfInput", "rSchema", "reviewPrompt"] := refl
+-- Equal schemas have one name, the first; a taken name goes on with 2, 3.
+def lawSchemas : Path (List (Prod Name Ty)) (schemasOf (program [ask "r" [schema one] (say "x"), ask "q" nil (say "x"), child "r" (byName "c") 2 two noValue, ask "s" [schema two] (say "x"), ask "r" [schema tText] (say "x"), ask "args" [schema tInt] (say "x")])) [pair "rSchema" one, pair "rSchema2" two, pair "rSchema3" tText, pair "argsSchema2" tInt] := refl
+def lawPromptName : Path (List Name) (map promptName ["review.txt", "group1.txt"]) ["reviewPrompt", "group1Prompt"] := refl

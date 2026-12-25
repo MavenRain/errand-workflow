@@ -1,0 +1,29 @@
+-- Tests the laws of publish.lang. langc run /Users/oobi/Documents/errand-workflow/test/publish-mutants.lang main
+-- Entries: main (one changed word for each law), alone (each law without the others, against publish.lang as it is).
+import "run.lang" (Ran, onInt, job, shown, every, inOrder, lib)
+import "mutants.lang" (Mutant, quietly, told, tidy)
+
+def dir : Text -> Bytes := fun (rel : Text) => lib "build/mutant-publish/{rel}"
+def sd : List Bytes -> List Bytes := cons b"/Users/oobi/.cargo/bin/sd"
+def laws : Text := "publish-laws"
+-- Copies all modules of the library to a folder.
+def modules : Bytes -> List Bytes := fun (to : Bytes) => ([b"/usr/bin/find", lib "", b"-maxdepth", b"1", b"-name", b"*.lang", b"-exec", b"/bin/cp", textToBytes "\{}", to, b";"])
+
+-- A clean copy, the changes, then the check of the laws in the copy.
+-- The last part shows the result and tells if it is the wanted one.
+def inCopy : List (List Bytes) -> (Ran -> Script Bool) -> List (List Bytes) -> Script Bool := fun (over : List (List Bytes)) (tell : Ran -> Script Bool) (changes : List (List Bytes)) => scriptBind Unit Bool (quietly (listAppend [[b"/bin/rm", b"-rf", dir ""], [b"/bin/mkdir", b"-p", dir "test"], modules (dir ""), [b"/bin/cp", lib "test/{laws}.lang", dir "test"]] (listAppend over changes))) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", dir "test/{laws}.lang"]) tell)
+
+def tryOne : List (List Bytes) -> Mutant -> Script Bool := fun (over : List (List Bytes)) (m : Mutant) => inCopy over (told (second (first m))) [sd [b"-F", textToBytes (first (second m)), textToBytes (second (second m)), dir "{first (first m)}.lang"]]
+-- The law gets another name, all other laws go away.
+def only : List (List Bytes) -> Text -> Script Bool := fun (over : List (List Bytes)) (l : Text) => inCopy over (shown "only{l}") [sd [textToBytes "def {l} ", textToBytes "def only{l} ", dir "test/{laws}.lang"], sd [b"(?m)^def law.*$", b"", dir "test/{laws}.lang"]]
+
+def lawNames : List Text := ["lawOutput", "lawOutputEnds", "lawReport", "lawFileFault", "lawLoaded", "lawFileNames", "lawMany", "lawBeside", "lawMissing", "lawSource", "lawSourceText", "lawDigest", "lawSeal", "lawEdited", "lawLong", "lawClean", "lawWhy", "lawPlaceErr", "lawPlaceKind", "lawOld","lawWritten", "lawStops", "lawUsage"]
+def noOver : List (List Bytes) := nil
+def aloneIn : List (List Bytes) -> Script ExitCode := fun (over : List (List Bytes)) => tidy (dir "") (every Text (only over) lawNames)
+def alone : Entry := entryOf 4000000 0 (aloneIn noOver) onInt
+
+def inPublish : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "publish" l) (pair old new)
+def publishMutants : List Mutant := [inPublish "lawOutput" "(intLt 1 " "(intLt 2 ", inPublish "lawOutputEnds" "textConcat (textSlice s 0 n) \".js\"" "textReplace \".lang\" \".js\" s", inPublish "lawReport" "\"complaints\"}, \{out}" "\"complaints\"}; \{out}", inPublish "lawReport" "(intEq n 1)" "(intEq n 2)",inPublish "lawFileFault" "(intLt 200000 " "(intLt 200001 ", inPublish "lawLoaded" "(inr t)" "(inr (textTrim t))", pair (pair "prompt" "lawFileNames") (pair "(textEq f \"\{base}.txt\")" "true"), inPublish "lawMany" "(intLt 20 " "(intLt 21 ", inPublish "lawBeside" "\"\{x}/\{r}\"" "\"\{x}\{r}\"", inPublish "lawMissing" "fold true false false" "fold true false true", inPublish "lawSource" "(textStartsWith \"/\" s)" "(textStartsWith \"\" s)", inPublish "lawSourceText" "(pubHas t \"\\\"\{second w}\\\"\")" "(pubHas t (second w))", inPublish "lawSourceText" "(pubEscaped (second w))" "false", inPublish "lawDigest" "sha256 (textToBytes t)" "sha256 (textToBytes \"\{t}\\n\")", inPublish "lawSeal" "(pubTrim js)" "js", inPublish "lawEdited" "boolIf same none" "boolIf true none", inPublish "lawEdited" "(pubTrim old)) (intToNat" "old) (intToNat", inPublish "lawLong" "(textByteLen js)" "(textLen js)", inPublish "lawLong" "(intLt 524288 n)" "(intLt 524289 n)", inPublish "lawClean" "\"clean, but \{t}\"" "\"clean\"", inPublish "lawWhy" "\"no permission\"" "\"it is a folder\"", inPublish "lawPlaceErr" "(pubIsMissing e) none" "(pubIsMissing e) (some \"\")", inPublish "lawPlaceKind" "(intLe 128 rest)" "(intLe 0 rest)",inPublish "lawOld" "(textEndsWith \"\\n\{lastLine s}\" (" "(textEndsWith \"\{lastLine s}\" (", inPublish "lawOld" "(pubTrim old)) (pubUnsealed" "old) (pubUnsealed", inPublish "lawOld" "(pubUnsealed s out) (" "(pubEdited s out) (", inPublish "lawWritten" "(textLines js)" "(textSplit \"\\n\" js)", inPublish "lawStops" "(exitCodeOf 130)" "(exitCodeOf 13)", inPublish "lawStops" "tell t (exitCodeOf 2)" "tell t (exitCodeOf 1)", inPublish "lawUsage" "main [check or" "main [check, or"]
+-- First the laws as they are, then the changes.
+def mainIn : List (List Bytes) -> Script ExitCode := fun (over : List (List Bytes)) => tidy (dir "") (inOrder [inCopy over (shown "no change") noOver, every Mutant (tryOne over) publishMutants])
+def main : Entry := entryOf 4000000 0 (mainIn noOver) onInt

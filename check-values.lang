@@ -1,0 +1,70 @@
+-- The rule of each kind of value (design/10-check.md section 5). check.lang has the table of all kinds.
+import "flow.lang" (Complaint, Flow, Name, Ty, closed, noValue, tAny, tBool, tEither, tEnum, tInt, tList, tMap, tMaybe, tNever, tNull, tNumber, tObj, tText, wfField, wfNode, wfTexts)
+import "read.lang" (has, isOn, items, kind, lazyIf, member, nameOf, names, part, txt, whole)
+import "types.lang" (canBeNull, choicesOf, comparable, fieldNames, itemTy, joinTy, orNull, tHidden, typeName, withoutNull)
+import "prompt.lang" (isFileName, slotFaults, slotsOf)
+import "narrow.lang" (facts)
+import "check-base.lang" (Check, CheckRule, Ctx, Out, Seen, Typed, Var, badKeys, badNames, bindNames, clean, csOf, fieldAt, filesIn, gives, isPathOf, knowing, leftFold, markVar, newVar, noSeen, noVars, nullHere, placeOf, quiet, seeName, tShown, told, toldIf, tyIn, typeAt, wantAt, wantShown, wanting, withVars)
+import "check-parts.lang" (fnBody, inClass, typeFaults, valueOf)
+
+def typed : Ctx -> Typed -> Out := fun (c : Ctx) (r : Typed) => gives c (first r) (second r)
+def good : Ty -> Typed := fun (t : Ty) => pair quiet t
+def isKind : Name -> Ty -> Bool := fun (k : Name) (t : Ty) => textEq (kind t) k
+def anyValue : Check -> Flow -> Ctx -> Out := fun (check : Check) (e : Flow) (c : Ctx) => inClass ["value"] check e c
+
+-- The general rule: each part fits its type, then the types of the parts give the type of the node.
+def Wants : Type 0 := List (Prod Name Ty)
+def Answer : Type 0 := Ctx -> Flow -> List Ty -> Typed
+def simple : Wants -> Answer -> CheckRule := fun (ws : Wants) (result : Answer) (check : Check) (e : Flow) (c : Ctx) => (fun (os : List Out) => (fun (r : Typed) => gives c (listAppend (bind os csOf) (first r)) (second r)) (result c e (map tyIn os))) (map (fun (w : Prod Name Ty) => valueOf check (second w) (part e (first w)) c) ws)
+def gets : List Ty -> Nat -> Ty := fun (ts : List Ty) (n : Nat) => option tNever (fun (t : Ty) => t) (listGet ts n)
+def always : Ty -> Answer := fun (t : Ty) (c : Ctx) (e : Flow) (ts : List Ty) => good t
+def byTypes : (List Ty -> Ty) -> Answer := fun (f : List Ty -> Ty) (c : Ctx) (e : Flow) (ts : List Ty) => good (f ts)
+-- What is computed from a faulty part is never too, so one fault gives one line.
+def unlessNever : List Ty -> Ty -> Ty := fun (ts : List Ty) (t : Ty) => boolIf (member (map kind ts) "never") tNever t
+def itemOf : Ty -> Ty := fun (t : Ty) => option tAny (fun (i : Ty) => i) (itemTy t)
+-- int when all are int, else number.
+def numberOf : List Ty -> Ty := fun (ts : List Ty) => fold (fun (t : Ty) (rest : Ty) => boolIf (member ["int", "never"] (kind t)) rest tNumber) tInt ts
+-- C29. A number that is computed is not known here.
+def lowest : Int -> Text -> Int -> Ctx -> List Complaint := fun (low : Int) (word : Text) (n : Int) (c : Ctx) => toldIf (intLt n low) c "the number after {word} must be {boolIf (intLt 0 low) "1" "0"} or more"
+
+-- Values without parts.
+def ruleLit : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => option (gives c quiet (tEnum [txt e "text"])) (fun (s : Text) => gives c (told c "this lit has the slot [[{s}]], but lit has no slots; use say") tNever) (listGet (slotsOf (txt e "text")) 0)
+def ruleOf : Ty -> CheckRule := fun (t : Ty) (check : Check) (e : Flow) (c : Ctx) => gives c quiet t
+def ruleV : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => typed c (typeAt c (names e "names"))
+def never17 : Ctx -> Text -> Ty -> List Complaint := fun (c : Ctx) (e : Text) (t : Ty) => toldIf (boolNot (boolOr (isKind "never" t) (canBeNull t))) c "{e} cannot be null here, so this case never runs"
+def ruleGiven : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (r : Typed) => gives c (listAppend (first r) (never17 c (textJoin "." (names e "names")) (second r))) tBool) (typeAt c (names e "names"))
+def ruleBudget : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c quiet (boolIf (textEq (txt e "part") "spent") tNumber (tMaybe tNumber))
+
+-- Texts with slots.
+def putNames : Flow -> Name -> List Name := fun (e : Flow) (key : Name) => map (fun (p : Flow) => txt p "name") (filter (isKind "put") (items e key))
+def putShown : Check -> Ctx -> Flow -> List Complaint := fun (check : Check) (c : Ctx) (p : Flow) => (fun (o : Out) => listAppend (csOf o) (boolIf (clean (csOf o)) (wantShown c (isPathOf (part p "value")) (nameOf (part p "value")) (tyIn o)) quiet)) (inClass ["put"] check p c)
+def putsShown : Check -> Flow -> Ctx -> List Complaint := fun (check : Check) (e : Flow) (c : Ctx) => listAppend (badKeys c (putNames e "puts")) (bind (items e "puts") (putShown check c))
+def here : Ctx -> Text := fun (c : Ctx) => boolIf (textEq "" (placeOf c)) "workflow" (placeOf c)
+def slotShown : Ctx -> Name -> List Complaint := fun (c : Ctx) (s : Name) => (fun (r : Typed) => boolIf (clean (first r)) (wantShown c true s (second r)) (first r)) (typeAt c (textSplit "." s))
+def ruleFill : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (puts : List Name) => (fun (paths : List Name) => gives c (listAppend (putsShown check e c) (listAppend (slotFaults (here c) "text" (txt e "text") (listAppend puts paths)) (bind paths (slotShown c)))) tText) (filter (fun (s : Name) => boolNot (member puts s)) (slotsOf (txt e "text")))) (putNames e "puts")
+def fileShown : Ctx -> Name -> List Name -> List Complaint := fun (c : Ctx) (f : Name) (puts : List Name) => lazyIf (List Complaint) (isFileName f) (fun (_ : Unit) => option (told c "there is no prompt file {f}") (fun (t : Text) => slotFaults (here c) f t puts) (mapLookup (filesIn c) f)) (fun (_ : Unit) => told c "the prompt file name {f} is not permitted; use letters, digits, - and _ before .txt, without a folder")
+def ruleFile : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (listAppend (putsShown check e c) (fileShown c (txt e "name") (putNames e "puts"))) tText
+
+-- Records, lists and tables.
+def rulePut : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => anyValue check (part e "value") c
+def ruleSpread : CheckRule := simple [pair "of" (tObj nil)] (byTypes (fun (ts : List Ty) => gets ts 0))
+def ruleGet : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (o : Out) => boolIf (clean (csOf o)) (typed c (fieldAt c (isPathOf (part e "of")) (nameOf (part e "of")) (tyIn o) (txt e "field"))) (gives c (csOf o) tNever)) (anyValue check (part e "of") c)
+def ruleTrust : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (listAppend (typeFaults c "this trust" (part e "ty")) (csOf (anyValue check (part e "of") c))) (part e "ty")
+-- A later field replaces the type, but an optional one can be absent, so the earlier type stays possible.
+def addField : List Flow -> Flow -> List Flow := fun (fs : List Flow) (f : Flow) => (fun (same : Flow -> Bool) => boolIf (fold (fun (g : Flow) (rest : Bool) => boolOr (same g) rest) false fs) (map (fun (g : Flow) => boolIf (same g) (boolIf (isOn f "must") f (wfField (isOn g "must") (txt g "name") (joinTy (part g "ty") (part f "ty")))) g) fs) (listAppend fs [f])) (fun (g : Flow) => textEq (txt g "name") (txt f "name"))
+-- The parts of an obj as objects. A put is a closed object with one field.
+def Part : Type 0 := Prod Flow Ty
+def partTy : Part -> Ty := fun (p : Part) => boolIf (isKind "put" (first p)) (closed (tObj [wfField true (txt (first p) "name") (second p)])) (second p)
+-- What a spread that is not closed can replace: each earlier field that it does not name can have any value then.
+def mayReplace : Ty -> List Flow -> List Flow := fun (t : Ty) (fs : List Flow) => boolIf (isOn t "closed") nil (map (fun (f : Flow) => wfField false (txt f "name") (tHidden (txt f "name"))) (filter (fun (f : Flow) => boolNot (member (fieldNames t) (txt f "name"))) fs))
+def addPart : Ty -> Ty -> Ty := fun (before t : Ty) => boolIf (boolAnd (isOn before "closed") (isOn t "closed")) closed (fun (r : Ty) => r) (tObj (leftFold Flow (List Flow) addField (items before "fields") (listAppend (mayReplace t (items before "fields")) (items t "fields"))))
+-- C25. After a spread a name can be there again: JavaScript keeps its first place and its last value.
+def seePart : Ctx -> Seen -> Flow -> Seen := fun (c : Ctx) (s : Seen) (p : Flow) => boolIf (isKind "spread" p) (pair nil (second s)) (boolIf (isKind "put" p) (seeName c s (txt p "name")) s)
+def badParts : Ctx -> Flow -> List Complaint := fun (c : Ctx) (e : Flow) => listAppend (second (leftFold Flow Seen (seePart c) noSeen (items e "parts"))) (badNames c (putNames e "parts"))
+def ruleObj : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (os : List (Prod Flow Out)) => gives c (listAppend (badParts c e) (bind os (fun (o : Prod Flow Out) => csOf (second o)))) (boolIf (fold (fun (o : Prod Flow Out) (rest : Bool) => boolOr (boolAnd (isKind "spread" (first o)) (isKind "never" (tyIn (second o)))) rest) false os) tNever (leftFold Ty Ty addPart (closed (tObj nil)) (map (fun (o : Prod Flow Out) => partTy (pair (first o) (tyIn (second o)))) os)))) (map (fun (p : Flow) => pair p (inClass ["put", "spread"] check p c)) (items e "parts"))
+def allJoined : List Out -> Ty := fun (os : List Out) => leftFold Ty Ty joinTy tNever (map tyIn os)
+def ruleListOf : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (os : List Out) => gives c (bind os csOf) (unlessNever (map tyIn os) (tList (allJoined os)))) (map (fun (i : Flow) => anyValue check i c) (items e "items"))
+def ruleTable : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (os : List Out) => gives c (listAppend (badKeys c (putNames e "rows")) (bind os csOf)) (wfNode "table" [pair "keys" (wfTexts (putNames e "rows")), pair "of" (allJoined os)])) (map (fun (r : Flow) => inClass ["put"] check r c) (items e "rows"))
+def noRow : Ctx -> Flow -> Ty -> List Text -> Typed := fun (c : Ctx) (e : Flow) (t : Ty) (keys : List Text) => pair (bind keys (fun (k : Text) => toldIf (boolNot (member (names t "keys") k)) c "the table has no row for \"{k}\"; {nameOf (part e "key")} can have that value")) (part t "of")
+def lookIn : Answer := fun (c : Ctx) (e : Flow) (ts : List Ty) => (fun (t : Ty) => boolIf (isKind "never" t) (good tNever) (boolIf (isKind "table" t) (option (good (unlessNever (cons (gets ts 1) (boolIf (textEq "" (textJoin "" (names t "keys"))) nil [part t "of"])) (orNull (part t "of")))) (noRow c e t) (choicesOf (gets ts 1))) (good (orNull (part t "of"))))) (gets ts 0)
+def ruleLook : CheckRule := simple [pair "of" (tMap tAny), pair "key" tText] lookIn

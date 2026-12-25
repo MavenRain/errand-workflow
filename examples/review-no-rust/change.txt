@@ -1,0 +1,10 @@
+THE CHANGE. The user asked that the token-count targets of these repos stop compiling Rust. Each repo compares the size of a program in its own language with the same program in Rust and in Python. Before, the token target compiled and ran the Rust programs to show that their outputs were the same. Now it must not start cargo or rustc.
+DECISIONS THAT ARE FIXED (not findings):
+- The Rust and Cargo files stay byte for byte as they were. They are still counted as text. A hash check covers them.
+- The docs say when the Rust outputs were last compared, and do not claim that they are compared now.
+- Python and langc programs still run and their outputs are still compared.
+- Dated history (records of past runs, old mutant lists, closed milestone rows) is not rewritten.
+- In signet-lang, warrant-lang and barter-lang the hash check runs only with the token comparison, not in 'make check'.
+- quotient-lang: halo2-check, plonky3-check and CARGO_TEST are outside the task and stay.
+- warrant-lang: two outdated text lines stay (the comment at Makefile:471-475 and one sentence at docs/TRUST.md:49), because the release lock kernel/LOCK.sha256 covers those files.
+- The edits are uncommitted in the main checkouts, on purpose.

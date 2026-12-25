@@ -1,0 +1,53 @@
+-- The step inTurn (one item after the other) and the value rowsOf (the rows of a map): what the checker says, and the printed text.
+-- langc check test/turn-laws.lang
+import "../flow.lang"
+import "../print.lang" (jsOf, usesOf)
+import "check-base-laws.lang"
+
+def turn : List Flow -> Flow := inTurn "t" "x" 3 (v "xs")
+def many : List (List Flow) -> List (List Complaint) := map after
+
+-- An agent, a stop and a set of a variable from outside are permitted. The index is there for each item.
+def lawTurnGood : Path (List (List Complaint)) (many [
+  [turn [go "u", ifNull "u" [stop], set "last" (v "u")]],
+  [inTurn "t" "x i" 56 (v "xs") [log (say "[[i]] [[x.status]]"), whenElse cond [stop] [log (lit "on")]]],
+  [turn [par [branch "b" [done (v "x")]]], turn [done (v "x")]]]) [nil, nil, nil] := refl
+
+-- The cap counts items as in fanOut, and the list must be a list.
+def capOf : Int -> List Flow := fun (n : Int) => ([inTurn "t" "x" n (v "xs") [log (v "x.status")]])
+def capText : Int -> Complaint := fun (n : Int) => "inTurn t: the cap is {intToText n}, but it must be 1 to 56"
+def lawTurnCap : Path (List (List Complaint)) (map (fun (n : Int) => after (capOf n)) [0, 1, 56, 57]) [[capText 0], nil, nil, [capText 57]] := refl
+def lawTurnList : Path (List Complaint) (after [inTurn "t" "x" 3 (num 1) [stop]]) ["inTurn t: this num is a whole number, but a list is necessary"] := refl
+
+-- Names. The name of the step is no variable, and a name from the body ends with it.
+def unknown : Name -> Complaint := fun (x : Name) => "log: unknown variable {x}; the names here are args, run, r, xs, last"
+def lawTurnNames : Path (List (List Complaint)) (map (fun (x : Name) => after [turn [val "a" (v "x.status")], log (v x)]) ["t", "x", "a"]) [[unknown "t"], [unknown "x"], [unknown "a"]] := refl
+def lawTurnTwice : Path (List Complaint) (after [inTurn "t" "x x" 3 (v "xs") [stop]]) ["inTurn t: \"x\" is there two times"] := refl
+
+-- A stop belongs to the loop around it, not to one outside a function.
+def lawTurnStop : Path (List Complaint) (after [turn [par [branch "b" [stop, out]]]]) ["inTurn t > par > branch b > stop: there is no rounds or inTurn to stop", "inTurn t > par > branch b > stop: the steps after stop never run"] := refl
+def lawTurnLabel : Path (List Complaint) (after [turn [ask "u" [label (lit "build"), phase "A", ok] (lit "go")]]) ["inTurn t > ask u: the label \"build\" is the same for each item; write a part that changes in it, with say"] := refl
+
+-- The body can run again, so what it sets to null is not sure at its start and not after it.
+def filled : Flow := ifNull "last" [set "last" (v "r")]
+def lastNull : Text -> Complaint := fun (place : Text) => "{place}: last can be null here; add ifNull \"last\" before it, or use orElse"
+def lawTurnNull : Path (List (List Complaint)) (many [
+  [filled, turn [log (v "x.status")], log (v "last.status")], [filled, turn [set "last" noValue], log (v "last.status")], [filled, turn [log (v "last.status"), set "last" noValue]]])
+  [nil, [lastNull "log"], [lastNull "inTurn t > log"]] := refl
+-- A done in the body is a result of the helper.
+def lawTurnDone : Path (List Complaint) (after [helper "h" nil [inTurn "t" "x" 3 one [done noValue], done (num 1)], call "c" "h" nil, keep "k" tInt (v "c")]) ["keep k: c can be null here; add ifNull \"c\" before it, or use orElse"] := refl
+
+-- rowsOf: a list of objects with key and value.
+def mapped : Ty -> Flow -> List Flow -> List Flow := fun (t : Ty) (e : Flow) => cons (keep "m" (tMap t) (mapOf "x" (v "xs") (v "x.status") e))
+def lawRows : Path (List (List Complaint)) (many [
+  mapped tInt (num 1) [val "a" (each "w" (rowsOf (v "m")) (lower (v "w.key"))), val "b" (divUp (sumOf "w" (rowsOf (v "m")) (v "w.value")) 2)],
+  mapped (tMaybe tText) (v "x.note") [val "a" (each "w" (rowsOf (v "m")) (lower (v "w.value")))],
+  [val "a" (rowsOf (v "xs"))]])
+  [nil, ["val a: w.value can be null here; use orElse, or ifNull \"w.value\" in eachDo"], ["val a: xs is a list, but a map is necessary"]] := refl
+
+-- The printed text.
+def lines : List Text -> JsText := textJoin "\n"
+def lawTurnJs : Path (List JsText) (map jsOf [turn [stop], inTurn "chain" "s i" 2 (v "xs") [stop]]) [
+  lines ["for (const x of wfCapped(\"t\", 3, xs)) \{", "  break;", "}"], lines ["for (const [i, s] of wfCapped(\"chain\", 2, xs).entries()) \{", "  break;", "}"]] := refl
+def lawRowsJs : Path JsText (jsOf (countOf (rowsOf (v "m")))) "Object.entries(m).map(([key, value]) => (\{ key, value })).length" := refl
+def lawTurnUses : Path (List Name) (usesOf (turn [stop])) ["wfCapped"] := refl

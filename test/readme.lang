@@ -1,0 +1,74 @@
+-- Tests the code in README.md. langc run /ABS/test/readme.lang main      Exit 0: all passed, 1: a FAIL line tells what is wrong.
+-- A block "errand NAME.lang" is a program: check, generate, node --check, and the comparison when a block NAME.json is there.
+-- The block common.lang has the variables of the tables. Each example of the tables goes into a program of its own and must have no complaint.
+-- Each author word of flow.lang must occur in an example or in a block. All files go to build/readme, which stands for /ABS.
+import "run.lang" (onInt)
+import "../compare/split.lang" (plain)
+import "../compare/compare.lang" (readText, writeText)
+import "compare-files.lang" (root)
+import "steps.lang"
+import "markdown.lang"
+
+def work : Text := "{root}/build/readme"
+def langc : Text := "/Users/oobi/.local/bin/langc"
+def commonFile : FileName := "common.lang"
+def placed : Text -> Text := fun (t : Text) => textReplace "/ABS/" "{work}/" t
+
+-- A step without a command: passed when there are no faults.
+def fact : StepName -> List Fault -> Script Checked := fun (n : StepName) (fs : List Fault) => told (pair n (boolIf (textEq (textJoin "" fs) "") none (some (textJoin "\n" fs))))
+def unless : Bool -> Fault -> List Fault := fun (good : Bool) (f : Fault) => boolIf good nil [f]
+def writes : Text -> Text -> Script Checked := fun (f t : Text) => andThen Bool (writeText f t) (fun (ok : Bool) => fact "write {textReplace "{work}/" "" f}" (unless ok "cannot write {f}"))
+def withFile : Text -> (Text -> Script Checked) -> Script Checked := fun (f : Text) (next : Text -> Script Checked) => andThen (Option Text) (readText f) (option (fact "read {f}" ["cannot read {f}"]) next)
+
+-- node reads a copy, because a workflow script has an export and a return outside a function.
+def syntax : Text -> List (Script Checked) := fun (f : Text) => ([withFile f (fun (t : Text) => writes "{f}.check.js" (plain t)), command "node --check {textReplace "{work}/" "" f}" (exitIs 0) ["/usr/bin/env", "node", "--check", "{f}.check.js"]])
+
+def ends : Text -> Block -> Bool := fun (e : Text) (b : Block) => textEq (ending (first b)) e
+def isProgram : Block -> Bool := fun (b : Block) => boolAnd (ends "lang" b) (boolNot (textEq (first b) commonFile))
+def flat : List (List (Script Checked)) -> List (Script Checked) := fun (ss : List (List (Script Checked))) => fold (fun (s rest : List (Script Checked)) => listAppend s rest) nil ss
+def stemOf : Block -> Text := fun (b : Block) => textReplace ".{ending (first b)}" "" (first b)
+
+def testOf : Text -> List (Script Checked) := fun (stem : Text) => cons (command "{stem}: compare.lang alone" (exitIs 0) [langc, "run", "{root}/compare/compare.lang", "alone", "{work}/{stem}.js", "{work}/{stem}.json", "{work}/{stem}-test.js"]) (syntax "{work}/{stem}-test.js")
+def programSteps : List Block -> Block -> List (Script Checked) := fun (bs : List Block) (b : Block) => (fun (stem : Text) => listAppend [
+  command "{stem}: main check" (exitIs 0) [langc, "run", "{work}/{first b}", "main", "check"],
+  command "{stem}: main" (exitIs 0) [langc, "run", "{work}/{first b}", "main"]]
+  (listAppend (syntax "{work}/{stem}.js") (flat (map (fun (_ : Block) => testOf stem) (filter (fun (x : Block) => textEq (first x) "{stem}.json") bs))))) (stemOf b)
+
+-- The block complaint.txt: what langc prints for the program without its ifNull line.
+def complaintFile : FileName := "complaint.txt"
+def named : FileName -> List Block -> List Block := fun (f : FileName) (bs : List Block) => filter (fun (b : Block) => textEq (first b) f) bs
+def brokenSteps : Text -> Block -> List (Script Checked) := fun (wanted : Text) (b : Block) => ([
+  writes "{work}/broken-{first b}" (placed (dropLines "    ifNull " (second b))),
+  command "{stemOf b} without ifNull: the complaint of the README" (exitSays 1 wanted) [langc, "run", "{work}/broken-{first b}", "main", "check"]])
+def complaintSteps : List Block -> List (Script Checked) := fun (bs : List Block) => flat (map (fun (c : Block) => flat (map (brokenSteps (second c)) (filter isProgram bs))) (named complaintFile bs))
+
+-- The program with all rows. It prints ROW: COMPLAINT for each complaint.
+def quoted : List Text -> Text := fun (ts : List Text) => textJoin ", " (map (fun (t : Text) => "\"{t}\"") ts)
+def rowLines : List Row -> List Text := fun (rs : List Row) => fold (fun (r : Row) (rest : List Text) => listAppend (map (fun (x : Example) => "  pair \"{first r}\" ({programOf x})") (second r)) rest) nil rs
+def rowsSource : Text -> List FileName -> List Row -> Text := fun (common : Text) (files : List FileName) (rs : List Row) => textJoin "\n" [
+  "import \"{root}/check.lang\" (complaints)", "import \"{root}/publish.lang\" (pubFiles, onInt)", common,
+  "def rows : List (Prod Text Flow) := [", textJoin ",\n" (rowLines rs), "]",
+  "def faults : Files -> List Text := fun (fs : Files) => fold (fun (r : Prod Text Flow) (rest : List Text) => listAppend (map (fun (c : Complaint) => \"\{first r}: \{c}\") (complaints fs (second r))) rest) nil rows",
+  "def shown : List Text -> Script ExitCode := fun (ts : List Text) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes (textJoin \"\" (map (fun (t : Text) => \"\{t}\\n\") ts)))) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (boolIf (textEq (textJoin \"\" ts) \"\") (exitCodeOf 0) (exitCodeOf 1)))",
+  "def main : Entry := entryOf 100000000 0 (pubFiles \"{work}/rows.lang\" [{quoted files}] (fun (fs : Files) => shown (faults fs))) onInt\n"]
+
+def contents : List Block -> Text := fun (bs : List Block) => textJoin "" (map (fun (b : Block) => second b) bs)
+def rowSteps : List Block -> List Row -> List (Script Checked) := fun (bs : List Block) (rs : List Row) => ([
+  writes "{work}/rows.lang" (rowsSource (contents (filter (fun (b : Block) => textEq (first b) commonFile) bs)) (map (fun (b : Block) => first b) (filter (ends "txt") bs)) rs),
+  command "{count Text (rowLines rs)} examples of the tables: langc check" (exitIs 0) [langc, "check", "{work}/rows.lang"],
+  command "{count Text (rowLines rs)} examples of the tables: no complaint" (exitIs 0) [langc, "run", "{work}/rows.lang", "main"]])
+
+def usedIn : List Block -> List Row -> List Text := fun (bs : List Block) (rs : List Row) => listAppend (map (fun (b : Block) => second b) bs) (rowLines rs)
+def allWords : List Block -> List Row -> Script Checked := fun (bs : List Block) (rs : List Row) => withFile "{root}/flow.lang" (fun (t : Text) => fact "each of the {count Word (wordsOf t)} words of flow.lang has an example" (map (fun (w : Word) => "no example: {w}") (missing (wordsOf t) (usedIn bs rs))))
+
+def known : Block -> Bool := fun (b : Block) => boolOr (ends "lang" b) (boolOr (ends "txt" b) (ends "json" b))
+def shape : Markdown -> List Block -> Script Checked := fun (t : Markdown) (bs : List Block) => fact "README.md: at most 200 lines, each block has a file name" (listAppend
+  (unless (intLt (natToInt (listLen (textSplit "\n" t))) 202) "README.md has more than 200 lines") (listAppend
+  (unless (allNamed t) "a code block has no file name after its fence word") (map (fun (b : Block) => "the block {first b} is no .lang, .txt or .json file") (filter (fun (b : Block) => boolNot (known b)) bs))))
+def readmeSteps : Markdown -> List (Script Checked) := fun (t : Markdown) => (fun (bs : List Block) (rs : List Row) => flat [
+  [shape t bs, command "folder" (exitIs 0) ["/bin/mkdir", "-p", work], command "no output of an older run" (exitIs 0) ["/bin/rm", "-f", "{work}/build-rounds.js"]],
+  map (fun (b : Block) => writes "{work}/{first b}" (placed (second b))) bs,
+  flat (map (programSteps bs) (filter isProgram bs)), complaintSteps bs,
+  rowSteps bs rs, [allWords bs rs]]) (blocksOf t) (rowsOf t)
+
+def main : Entry := entryOf 40000000 0 (scriptBind (Option Text) ExitCode (readText "{root}/README.md") (fun (t : Option Text) => allSteps "{root}/README.md" (option [fact "README.md" ["cannot read {root}/README.md"]] readmeSteps t))) onInt

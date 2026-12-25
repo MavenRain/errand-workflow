@@ -1,0 +1,17 @@
+-- Laws of narrow.lang (design/11-check-laws.md section 7). langc check test/narrow-laws.lang
+import "../flow.lang" (Flow, Name, allTrue, anyTrue, branch, done, given, helper, isNot, noValue, num, par, rounds, same, set, stop, v, val, when, whenElse)
+import "../narrow.lang" (dropPaths, ends, facts, setsOf)
+
+def cond : Flow := same (v "n") (num 1)
+def out : Flow := done noValue
+def factOf : Prod Bool Flow -> List Text := fun (p : Prod Bool Flow) => facts (first p) (second p)
+
+def lawFacts : Path (List (List Text)) (map factOf [pair true (given "last.check"), pair false (given "last"), pair false (isNot (given "last")), pair true (isNot (given "last")), pair true (isNot (isNot (given "a"))), pair true cond]) [["last.check"], nil, ["last"], nil, ["a"], nil] := refl
+def lawFactsMany : Path (List (List Text)) (map factOf [pair true (allTrue [given "a", cond, given "b"]), pair false (allTrue [isNot (given "a")]), pair false (anyTrue [isNot (given "a"), isNot (given "b")]), pair true (anyTrue [given "a"])]) [["a", "b"], nil, ["a", "b"], nil] := refl
+
+-- A set in a nested body counts; one in a helper does not, because a helper cannot see outer variables.
+def lawSetsOf : Path (List Name) (setsOf [set "a" noValue, val "x" noValue, whenElse cond [set "b" noValue] [set "c" noValue], rounds "r" 3 [when cond [set "d" noValue]], helper "h" nil [set "no" noValue], par [branch "p" [set "e" noValue]]]) ["a", "b", "c", "d", "e"] := refl
+
+def lawEnds : Path (List Bool) (map ends [[out], [stop], [out, val "x" noValue], nil, [whenElse cond [out] [stop]], [when cond [out]], [whenElse cond [out] [whenElse cond [stop] [out]]]]) [true, true, false, false, true, false, true] := refl
+
+def lawDropPaths : Path (List Text) (dropPaths ["last", "x"] ["last", "last.check", "lastly", "a.last", "x.y.z", "b"]) ["lastly", "a.last", "b"] := refl

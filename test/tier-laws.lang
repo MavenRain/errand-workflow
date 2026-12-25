@@ -1,0 +1,33 @@
+-- Laws of tier.lang (design/10-check.md section 2 and C31, C32, C36 of section 5). langc check test/tier-laws.lang
+import "../flow.lang" (Complaint, Name, wfPiece)
+import "../tier.lang" (tierOf, tierFaults)
+
+-- Agent type and the words of the label.
+def Call : Type 0 := Prod Name Text
+def tiersOf : List Call -> List Name := map (fun (c : Call) => tierOf (first c) (second c))
+def lawTiers : Path (List Name) (tiersOf [pair "wf-builder" "port the module", pair "wf-mechanical" "scan:x", pair "wf-reviewer" "", pair "wf-closer" "close", pair "wf-verifier" "check it", pair "wf-mechanical" "list files", pair "wf-verifier" "judge:x"]) ["builder", "finder", "reviewer", "closer", "verifier", "mechanical", "judge"] := refl
+-- Labels that fit more than one row: the first row wins.
+def lawTierOrder : Path (List Name) (tiersOf [pair "wf-builder" "find the review", pair "wf-closer" "audit", pair "wf-closer" "fix the audit", pair "wf-mechanical" "judge", pair "wf-reviewer" "find and review", pair "wf-reviewer" "fix the review", pair "wf-verifier" "verify:x", pair "wf-verifier" "plan", pair "wf-verifier" "review the plan", pair "wf-reviewer" "design", pair "wf-mechanical" "verify findings"]) ["builder", "reviewer", "closer", "mechanical", "finder", "judge", "verifier", "judge", "reviewer", "reviewer", "mechanical"] := refl
+
+-- Remarks, crew as type, model and effort, words of the label.
+def noMarks : List Text := nil
+def Ask : Type 0 := Prod (List Text) (Prod Text Text)
+def faults : Ask -> List Complaint := fun (a : Ask) => tierFaults (first a) (wfPiece " " 0 (first (second a))) (wfPiece " " 1 (first (second a))) (wfPiece " " 2 (first (second a))) (second (second a))
+def plain : Prod Text Text -> Ask := fun (p : Prod Text Text) => pair noMarks p
+def marked : Text -> Prod Text Text -> Ask := fun (m : Text) (p : Prod Text Text) => pair [m] p
+
+def lawPairs : Path (List Complaint) (bind (map plain [pair "wf-builder opus xhigh" "port the module", pair "wf-mechanical sonnet high" "scan:x", pair "wf-reviewer opus xhigh" "", pair "wf-closer sonnet high" "close", pair "wf-verifier opus xhigh" "check it", pair "wf-mechanical opus medium" "list files", pair "wf-verifier opus xhigh" "judge:x"]) faults) nil := refl
+
+def find : Prod Text Text := pair "wf-reviewer opus xhigh" "find:bounds"
+def lawFinder : Path (List Complaint) (faults (plain find)) ["this call is a finder call because of find; use crew \"wf-reviewer\" \"sonnet\" \"high\", or add remark \"[finder-tier-explicit]\""] := refl
+def lawBecause : Path (List Complaint) (bind (map plain [pair "wf-builder opus high" "port", pair "wf-reviewer sonnet high" "", pair "wf-closer sonnet high" "audit:x", pair "wf-closer opus xhigh" "close", pair "wf-verifier opus high" "check it", pair "wf-mechanical sonnet high" "list files"]) faults) ["this call is a builder call because of wf-builder; use crew \"wf-builder\" \"opus\" \"xhigh\", or add remark \"[builder-tier-explicit]\"", "this call is a reviewer call because of wf-reviewer; use crew \"wf-reviewer\" \"opus\" \"xhigh\", or add remark \"[reviewer-tier-explicit]\"", "this call is a reviewer call because of audit; use crew \"wf-closer\" \"opus\" \"xhigh\", or add remark \"[reviewer-tier-explicit]\"", "this call is a closer call because of wf-closer; use crew \"wf-closer\" \"sonnet\" \"high\", or add remark \"[closer-tier-explicit]\"", "this call is a verifier call because of wf-verifier; use crew \"wf-verifier\" \"opus\" \"xhigh\", or add remark \"[verifier-tier-explicit]\"", "this call is a mechanical call because of wf-mechanical; use crew \"wf-mechanical\" \"opus\" \"medium\", or add remark \"[mechanical-tier-explicit]\""] := refl
+-- The last row has no marker, so the text does not name one.
+def panel : Prod Text Text := pair "wf-verifier opus high" "panel:x"
+def lawJudge : Path (List Complaint) (bind [plain panel, marked "[judge-tier-explicit]" panel, plain (pair "wf-reviewer sonnet high" "fix:x")] faults) ["this call is a judge call because of panel; use crew \"wf-verifier\" \"opus\" \"xhigh\"", "this call is a judge call because of panel; use crew \"wf-verifier\" \"opus\" \"xhigh\"", "this call is a judge call because of fix; use crew \"wf-reviewer\" \"opus\" \"xhigh\""] := refl
+
+def close : Prod Text Text := pair "wf-closer opus xhigh" "close"
+def lawMark : Path (List Complaint) (bind [marked "[finder-tier-explicit]" find, pair ["a note", "a trial [finder-tier-explicit] of one week"] find, marked "[finder-tier-explicit]" (pair "wf-reviewer sonnet high" ""), marked "[reviewer-tier-explicit]" (pair "wf-reviewer sonnet high" ""), marked "[closer-tier-explicit]" close] faults) nil := refl
+-- A marker for another tier changes nothing.
+def lawOtherMark : Path (List Complaint) (bind [marked "[reviewer-tier-explicit]" find, marked "[builder-tier-explicit]" close] faults) (bind [plain find, plain close] faults) := refl
+def lawNoSonnet : Path (List Complaint) (bind [marked "[builder-tier-explicit]" (pair "wf-builder sonnet high" "port"), marked "[verifier-tier-explicit]" (pair "wf-verifier sonnet high" "check it"), plain (pair "wf-verifier sonnet high" "judge:x")] faults) ["a builder call never runs on sonnet; no marker permits it; use crew \"wf-builder\" \"opus\" \"xhigh\"", "a verifier call never runs on sonnet; no marker permits it; use crew \"wf-verifier\" \"opus\" \"xhigh\"", "a verifier call never runs on sonnet; no marker permits it; use crew \"wf-verifier\" \"opus\" \"xhigh\""] := refl
+def lawVerifierWord : Path (List Complaint) (bind [plain (pair "wf-verifier opus xhigh" "check findings"), marked "[finder-tier-explicit]" (pair "wf-verifier sonnet high" "scan")] faults) ["the word find in the label makes this a finder call, but wf-verifier never runs on sonnet; use another label or type", "the word scan in the label makes this a finder call, but wf-verifier never runs on sonnet; use another label or type"] := refl

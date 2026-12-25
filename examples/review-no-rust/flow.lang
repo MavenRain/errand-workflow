@@ -1,0 +1,55 @@
+-- P2 (design/40-author.md section 3): four reviewers at once, then up to three verifiers over the first seven findings.
+-- original.js is the real script.
+import "../../flow.lang"
+import "../../publish.lang" (onInt, publish)
+
+def tRepo : Ty := tObj [need "repo" tText, need "state" (tEnum ["ok", "findings", "incomplete"]),
+  need "rust_still_started_by" (about "targets or files that still start Rust, or none" tText),
+  need "rust_files" tInt, need "hash_rows" tInt, need "hash_check_runs_in" tText, need "note" tText]
+def tFinding : Ty := tObj [need "repo" tText, need "file" tText, need "line" tInt,
+  need "severity" (tEnum ["broken", "weaker-test", "false-text", "minor"]), need "claim" tText, need "evidence" tText, need "fix" tText]
+def tReview : Ty := tObj [need "repos" (tList tRepo), need "findings" (maxItems 7 (tList tFinding))]
+def tVerdict : Ty := tObj [need "id" tInt, need "verdict" (tEnum ["confirmed", "refuted", "unsure"]), need "reason" tText,
+  need "fix" (about "the smallest correct fix, or none" tText)]
+
+def shared : List Flow := [put "change" (file "change.txt" nil), put "tools" (file "tools.txt" nil)]
+def group : Text -> Text -> Flow := fun (key : Text) (name : Text) => obj [put "key" (lit key), put "text" (file name nil)]
+def rank : Flow := table [put "broken" (num 0), put "weaker-test" (num 1), put "false-text" (num 2), put "minor" (num 3)]
+
+def reviewOne : List Flow := [
+  ask "review" [label (say "review:[[g.key]]"), phase "Review", crew "wf-reviewer" "opus" "xhigh", schema tReview]
+    (file "review.txt" (listAppend shared [put "group" (v "g.text"), put "checks" (file "checks.txt" nil)])),
+  done (v "review")]
+def verifyOne : List Flow := [
+  ask "verdict" [label (fill "verify:[[n]]" [put "n" (add (v "i") (num 1))]), phase "Verify", crew "wf-verifier" "opus" "xhigh",
+      schema (tObj [need "verdicts" (tList tVerdict)])]
+    (file "verify.txt" (listAppend shared [put "findings" (jsonWide 1 (v "b"))])),
+  done (v "verdict")]
+
+def flow : Flow := workflow "review-no-rust-token-targets"
+  "Review the uncommitted diffs that stop token targets from compiling Rust in 13 repos, then try to refute each finding"
+  [title "Review" "four read-only reviewers, three or four repos each", title "Verify" "at most three verifiers over at most seven findings"]
+  noArgs [
+  startPhase "Review",
+  val "groups" (listOf [group "cairn-lien-relay" "group1.txt", group "permit-accrue-ratify" "group2.txt",
+    group "pontoon-gavel-tranche" "group3.txt", group "quotient-signet-barter-warrant" "group4.txt"]),
+  fanOut "reviews" "g" 4 (v "groups") reviewOne,
+  val "dead" (notNull (eachDo "g i" (v "groups") [val "r" (itemAt (v "reviews") (v "i")), done (choose (given "r") noValue (v "g.key"))])),
+  when (gt (countOf (v "dead")) (num 0)) [log (fill "No result from: [[names]]" [put "names" (joinWith ", " (v "dead"))])],
+  val "good" (notNull (v "reviews")),
+  val "rank" rank,
+  -- id two times: the first gives the place in the prompt, the last wins over an id from an agent.
+  val "all" (each "f id" (sortBy "x" (flatEach "r" (v "good") (v "r.findings")) (look (v "rank") (v "x.severity")))
+    (obj [own "id", spread (v "f"), own "id"])),
+  val "picked" (take 7 (v "all")),
+  val "rest" (drop 7 (v "all")),
+  when (gt (countOf (v "rest")) (num 0)) [log (fill "[[n]] findings are over the limit of 7 and were not verified; they are returned as they are" [put "n" (countOf (v "rest"))])],
+  startPhase "Verify",
+  fanOut "checked" "b i" 3 (shards (minOf (num 3) (divUp (countOf (v "picked")) 3)) (v "picked")) verifyOne,
+  val "verdicts" (flatEach "c" (notNull (v "checked")) (v "c.verdicts")),
+  done (obj [own "dead", put "repos" (flatEach "r" (v "good") (v "r.repos")),
+    put "verified" (each "f" (v "picked") (obj [spread (v "f"),
+      put "check" (orElse (findIn "x" (v "verdicts") (same (v "x.id") (v "f.id"))) (lit "no verdict"))])),
+    put "not_verified" (v "rest")])]
+
+def main : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/examples/review-no-rust/flow.lang" flow) onInt

@@ -1,0 +1,42 @@
+-- What a type may hold: the keys of schemaKey, the names of fields, empty tEither and tEnum. And the numbers that JavaScript keeps.
+-- langc check test/check-shape-laws.lang
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def on : Ty -> List Flow -> List Complaint := fun (t : Ty) (ss : List Flow) => cs (workflow "p" "w" nil t ss)
+def lowerA : List Flow := [done (lower (v "args.a"))]
+
+-- An inferred empty list can have item type tNever. An external schema cannot promise that type.
+def noNever : Place -> List Complaint := fun (p : Place) => (["{p}: a has type tNever, which cannot describe input; use a value type"])
+def impossible : Ty := tObj [need "a" tNever]
+def lawNeverInput : Path (List (List Complaint)) [on impossible lowerA, on (tObj [opt "a" (tList tNever)]) [out], faults [ask "r" (listAppend good [schema impossible]) (lit "go")], faults [child "c" (byName "sub") 1 impossible (obj nil)], on (tObj [need "a" (tList tInt)]) [keep "xs" (tList tInt) (listOf nil), out]] [noNever "workflow", noNever "workflow", noNever "ask r", noNever "child c", nil] := refl
+
+-- C39. A key of the schema that the library writes itself, or that changes the type, is refused at each depth.
+def badKey : Text -> Text -> Complaint := fun (x k : Text) => "workflow: {x} has the schema key {k}, but schemaKey takes only pattern, minLength, maxLength, minimum, maximum, format, minItems, uniqueItems, title, default, examples; say the rest with the type"
+def lawKeyRefused : Path (List (List Complaint)) [
+  on (schemaKey "required" (jsonArray nil) (tObj [need "a" tText])) lowerA,
+  on (tObj [need "a" (schemaKey "anyOf" (jsonArray [tInt]) tText)]) lowerA,
+  on (tObj [need "a" (tMaybe (tList (schemaKey "minLength" (jsonInt 1) (schemaKey "type" (jsonText "null") tText))))]) [done noValue]]
+  [[badKey "args" "required"], [badKey "a" "anyOf"], [badKey "a" "type"]] := refl
+-- All allowed schema keys survive on a reply. The same keys on args each require a diagnostic.
+def allowed : List Name := textSplit " " "pattern minLength maxLength minimum maximum format minItems uniqueItems title default examples"
+def keyed : Ty := tObj [need "a" (fold (fun (k : Name) (t : Ty) => schemaKey k (jsonInt 1) t) tText allowed)]
+def argsKey : Name -> Complaint := fun (k : Name) => "workflow: args.a has the schema key {k}, but args are checked for their type only; use maxOf or when in the program"
+def lawKeyKept : Path (Prod (List Complaint) (List Complaint)) (pair (faults [ask "r" (listAppend good [schema keyed]) (lit "go"), ifNull "r" [out], done (lower (v "r.a"))]) (on keyed lowerA)) (pair nil (map argsKey (textSplit " " "examples default title uniqueItems minItems format maximum minimum maxLength minLength pattern"))) := refl
+
+-- C40. A tEither with no types would fit every wanted type, and no text fits a tEnum with no texts.
+def lawEmptyType : Path (List (List Complaint)) [on (tObj [need "a" (tEither nil)]) lowerA, on (tObj [need "a" (tList (tEnum nil))]) [done noValue], on (tObj [need "a" (tEither [tText]), need "b" (tEnum ["x"])]) [done noValue]]
+  [["workflow: a has a tEither with no types; write at least one type"], ["workflow: a has a tEnum with no texts; write at least one text"], nil] := refl
+
+-- C9. Each JavaScript object has these names, so an absent field with such a name is never null.
+def inherited : List Name := textSplit " " "constructor toString valueOf toLocaleString hasOwnProperty isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__"
+def everyObject : Text -> Name -> Complaint := fun (p : Text) (x : Name) => "{p}: {x} cannot be a name, because every JavaScript object has it from the start; use another name"
+def lawInheritedField : Path (List Complaint) (on (tObj (map (fun (x : Name) => opt x tText) inherited)) [done noValue]) (map (everyObject "workflow") inherited) := refl
+def lawInheritedPut : Path (List (List Complaint)) [on (tObj nil) [done (obj [put "valueOf" (num 1)])], on (tObj nil) [log (fill "[[toString]]" [put "toString" (lit "x")]), done noValue]] [[everyObject "done" "valueOf"], [everyObject "log" "toString"]] := refl
+
+-- C9. wfCap and the other names with wf at the start belong to the library, which takes them out of the args.
+def lawArgsOfLibrary : Path (List Complaint) (on (tObj [opt "wfCap" tInt, need "wf_x" tText, need "awf" tText]) [done noValue]) ["workflow: wfCap cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start", "workflow: wf_x cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"] := refl
+
+-- C41. JavaScript keeps each whole number up to 2^53 - 1 on both sides of 0.
+def tooBig : Text -> Complaint := fun (n : Text) => "done: the number {n} is not in -9007199254740991 to 9007199254740991, so JavaScript cannot keep it; use a smaller number or a text"
+def lawBigNumber : Path (List (List Complaint)) (map (fun (n : Int) => on (tObj nil) [done (num n)]) [9007199254740991, 9007199254740992, intSub 0 9007199254740991, intSub 0 9007199254740992]) [nil, [tooBig "9007199254740992"], nil, [tooBig "-9007199254740992"]] := refl

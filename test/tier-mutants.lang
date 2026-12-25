@@ -1,0 +1,25 @@
+-- Changes one word of tier.lang for each law and tells if this law fails. Then the checks. langc run test/tier-mutants.lang main
+import "run.lang" (Ran, onInt, job, every, lib, all, check)
+import "mutants.lang" (Mutant, quietly, told, tidy, after)
+
+def dir : Text -> Bytes := fun (rel : Text) => lib "build/mutant-tier/{rel}"
+def modules : List Bytes := map (fun (m : Text) => lib "{m}.lang") ["flow", "sets", "read", "tier"]
+def tryTier : Mutant -> Script Bool := fun (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", dir "test"], cons b"/bin/cp" (listAppend modules [dir ""]), [b"/bin/cp", lib "test/tier-laws.lang", dir "test"], [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), dir "{first (first m)}.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", dir "test/tier-laws.lang"]) (told (second (first m))))
+
+def inTier : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "tier" l) (pair old new)
+def mutants : List Mutant := [
+  inTier "lawTiers" "\"wf-mechanical\") \"mechanical\"" "\"wf-mechanical\") \"mechanic\"",
+  inTier "lawTierOrder" "(boolAnd (boolNot (trAny \"strong\" label)) (trAny \"finder\" label))" "(trAny \"finder\" label)",
+  inTier "lawTierOrder" "pair (textEq type \"wf-closer\") \"closer\"" "pair (boolAnd (textEq type \"wf-closer\") (boolNot (trAny \"strong\" label))) \"closer\"",
+  inTier "lawPairs" "(textJoin \" \" got)" "(textJoin \"-\" got)",
+  inTier "lawFinder" "use crew" "use the crew",
+  inTier "lawBecause" "\") type (trWord" "\") tier (trWord",
+  inTier "lawJudge" "(textEq tier \"judge\") \"\"" "(textEq tier \"judges\") \"\"",
+  inTier "lawJudge" "(textEq tier \"judge\") nil" "(textEq tier \"judges\") nil",
+  inTier "lawJudge" "\"strong\" tier)" "tier tier)",
+  inTier "lawMark" "[trMarker \"finder\"]" "[trMarker \"reviewer\"]",
+  inTier "lawOtherMark" "boolIf (trHas w m)" "boolIf (trHas \"-tier-explicit]\" m)",
+  inTier "lawNoSonnet" "[\"wf-builder\", \"wf-verifier\"]" "[\"wf-builder\"]",
+  inTier "lawVerifierWord" "(tierOf type label) \"finder\"" "(tierOf type label) \"finders\""
+]
+def main : Entry := entryOf 4000000 0 (after (tidy (dir "") (every Mutant tryTier mutants)) (all (map check ["tier.lang", "test/tier-laws.lang"]))) onInt

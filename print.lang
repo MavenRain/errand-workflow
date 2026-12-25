@@ -1,0 +1,213 @@
+-- Prints a program without complaints as JavaScript (design/20-print.md, 21-print-rest.md). It knows no types and no variables.
+import "flow.lang" (Files, Flow, JsText, Name, Ty, closed, done, given, isNot, noValue, num, obj, put, spread, stage, tNull, wfPiece, wfRow, wfWith, when)
+import "read.lang" (flat, has, isOn, items, kind, lazyIf, member, names, nodesOf, optOf, part, quote, rdRow, txt, whole)
+import "prompt.lang" (Chunk, Named, filesOf, linesOf, prIsIn, prIsName, prSame, prStart, promptName, schemasOf, slotsOf)
+import "runtime.lang" (mentions, runtimeJs, withCap)
+
+-- The indentation of the line on which a node starts.
+def Pad : Type 0 := Text
+def Print : Type 0 := Flow -> Pad -> JsText
+def Rule : Type 0 := Print -> Print
+def noTexts : List Text := nil
+def joined: List (List Text) -> JsText := fun (ts : List (List Text)) => textJoin "" (flat ts)
+
+-- Names and paths.
+def isPlain : Text -> Bool := fun (t : Text) => boolAnd (prIsName t) (boolNot (mentions "-" t))
+def keyJs : Name -> JsText := fun (f : Name) => boolIf (isPlain f) f (quote f)
+def dot : Name -> JsText := fun (f : Name) => boolIf (isPlain f) ".{f}" "[{quote f}]"
+def rootJs : Name -> JsText := fun (x : Name) => boolIf (textEq x "args") "wfInput" (boolIf (textEq x "run") "wfRun" x)
+def noPath : Prod Text Text := pair "" ""
+def pathJs : List Name -> JsText := fun (ns : List Name) => first (fold (fun (x : Name) (s : Prod Text Text) => pair (textConcat (rootJs x) (second s)) (textConcat (dot x) (second s))) noPath ns)
+
+-- One line up to 80 characters, else one entry on each line.
+def isNone : List Text -> Bool := fun (ts : List Text) => intEq (natToInt (listLen ts)) 0
+def deeper : Pad -> Pad := fun (pad : Pad) => "{pad}  "
+def manyJs : JsText -> JsText -> List JsText -> Pad -> JsText := fun (lo hi : JsText) (ts : List JsText) (pad : Pad) => joined[[lo, "\n"], map (fun (t : JsText) => "{pad}  {t},\n") ts, [pad, hi]]
+def isShort : JsText -> Bool := fun (t : JsText) => boolAnd (intLe (natToInt (textLen t)) 80) (boolNot (mentions "\n" t))
+def entries : JsText -> JsText -> Text -> List JsText -> Pad -> JsText := fun (lo hi gap : JsText) (ts : List JsText) (pad : Pad) => (fun (one : JsText) => boolIf (isShort one) one (manyJs lo hi ts pad)) (boolIf (isNone ts) "{lo}{hi}" (textJoin "" [lo, gap, textJoin ", " ts, gap, hi]))
+def recordJs : List JsText -> Pad -> JsText := entries "\{" "}" " "
+def listJs : List JsText -> Pad -> JsText := entries "[" "]" ""
+def bodyJs : List JsText -> Pad -> JsText := fun (ts : List JsText) (pad : Pad) => boolIf (isNone ts) "\{}" (joined[["\{\n"], map (fun (t : JsText) => "{pad}  {t}\n") ts, [pad, "}"]])
+
+-- Levels (20-print.md section 2). A trust, and an allTrue or anyTrue of one item, print as the part in them.
+def isOne : Flow -> Bool := fun (e : Flow) => intEq (natToInt (listLen (items e "items"))) 1
+def isWrap : Flow -> Bool := fun (e : Flow) => boolOr (textEq (kind e) "trust") (boolAnd (member ["allTrue", "anyTrue"] (kind e)) (isOne e))
+def inner : Flow -> Flow := fun (e : Flow) => option (part e "of") (fun (x : Flow) => x) (listGet (items e "items") 0)
+def bare : Flow -> Flow := fold (fun (again : Flow -> Flow) (e : Flow) => lazyIf Flow (isWrap e) (fun (_ : Unit) => again (inner e)) (fun (_ : Unit) => e)) (fun (e : Flow) => e) 64
+def levels : List (Prod Name Int) := [pair "choose" 1, pair "orElse" 2, pair "anyTrue" 3, pair "allTrue" 4, pair "given" 5, pair "===" 5, pair "!==" 5, pair "<" 6, pair "<=" 6, pair ">" 6, pair ">=" 6, pair "fill" 7, pair "+" 7, pair "-" 7, pair "*" 8, pair "modOf" 8, pair "isNot" 9]
+def hasSlot : Flow -> Bool := fun (e : Flow) => mentions "[[" (txt e "text")
+def isEmptyLogic : Flow -> Bool := fun (e : Flow) => boolAnd (member ["allTrue", "anyTrue"] (kind e)) (intEq (natToInt (listLen (items e "items"))) 0)
+def levelWord : Flow -> Name := fun (e : Flow) => boolIf (textEq (kind e) "op") (txt e "op") (boolIf (boolOr (isEmptyLogic e) (boolAnd (textEq (kind e) "fill") (boolNot (hasSlot e)))) "lit" (boolIf (boolAnd (textEq (kind e) "isNot") (textEq (kind (part e "of")) "given")) "given" (kind e)))
+def levelIn : Name -> Int := fun (w : Name) => fold (fun (r : Prod Name Int) (rest : Int) => boolIf (textEq (first r) w) (second r) rest) 10 levels
+def levelOf : Flow -> Int := fun (e : Flow) => levelIn (levelWord (bare e))
+def paren : Int -> Flow -> JsText -> JsText := fun (need : Int) (e : Flow) (t : JsText) => boolIf (intLt (levelOf e) need) "({t})" t
+def at : Print -> Int -> Flow -> Name -> Pad -> JsText := fun (p : Print) (need : Int) (e : Flow) (key : Name) (pad : Pad) => paren need (part e key) (p (part e key) pad)
+
+-- A value that can be undefined gets ?? null (section 4). The whole record run prints as a copy, so it is never undefined.
+def isRun : Flow -> Bool := fun (e : Flow) => boolAnd (textEq (kind e) "v") (textEq (textJoin "." (names e "names")) "run")
+def sure : Flow -> Bool := fun (e : Flow) => boolOr (isRun (bare e)) (boolNot (member ["v", "get", "look", "choose", "orElse"] (kind (bare e))))
+def orNull : Print -> Flow -> Pad -> JsText := fun (p : Print) (e : Flow) (pad : Pad) => (fun (t : JsText) => boolIf (sure e) t "{paren 5 e t} ?? null") (p e pad)
+
+-- Texts with slots. The pieces are the plain text before the first value, and the rest.
+def Pieces : Type 0 := Prod Text (List JsText)
+def noPieces : Pieces := pair "" nil
+def flush : Pieces -> List JsText := fun (s : Pieces) => boolIf (textEq (first s) "") (second s) (cons (quote (first s)) (second s))
+def piece : (Name -> JsText) -> Chunk -> Pieces -> Pieces := fun (value : Name -> JsText) (c : Chunk) (s : Pieces) => either (fun (t : Text) => pair (textConcat t (first s)) (second s)) (fun (x : Name) => pair "" (cons (value x) (flush s))) c
+def lineBreak : Chunk := inl "\n"
+def slotText : (Name -> JsText) -> List (List Chunk) -> JsText := fun (value : Name -> JsText) (ls : List (List Chunk)) => (fun (s : Pieces) => textJoin " + " (cons (quote (textSlice (first s) 1 (textLen (first s)))) (second s))) (fold (piece value) noPieces (bind ls (fun (l : List Chunk) => cons lineBreak l)))
+def putIn : List Json -> Name -> Option Json := fun (ps : List Json) (x : Name) => fold (fun (q : Json) (found : Option Json) => boolIf (textEq (txt q "name") x) (jsonField q "value") found) none ps
+def fillJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => slotText (fun (x : Name) => option (pathJs (textSplit "." x)) (fun (j : Json) => paren 8 j (p j pad)) (putIn (items e "puts") x)) (linesOf (textConcat (txt e "text") "\n"))
+-- A fold and not a map: langc gives the memory of a step back only in a fold (SPEC.md of Errand, fold arena reclamation).
+def printAll : (Flow -> JsText) -> List Flow -> List JsText := fun (f : Flow -> JsText) (es : List Flow) => fold (fun (x : Flow) (ts : List JsText) => cons (f x) ts) noTexts es
+def partsJs : Print -> Flow -> Name -> Pad -> List JsText := fun (p : Print) (e : Flow) (key : Name) (pad : Pad) => printAll (fun (x : Flow) => p x (deeper pad)) (items e key)
+def fileJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => (fun (ts : List JsText) => textConcat (promptName (txt e "name")) (boolIf (isNone ts) "" "({recordJs ts pad})")) (partsJs p e "puts" pad)
+
+-- Templates. $HOW KEY$ prints the part KEY of the node; HOW is the level that its place needs, or a word of slotRules.
+def At : Type 0 := Name -> Rule
+-- One search for each type: langc run refuses a function type as an argument.
+def ruleIn : Rule -> List (Prod Name Rule) -> Name -> Rule := fun (other : Rule) (rows : List (Prod Name Rule)) (k : Name) => fold (fun (r : Prod Name Rule) (rest : Rule) => boolIf (textEq (first r) k) (second r) rest) other rows
+def notBlank : List Text -> List Text := fun (ts : List Text) => filter (fun (t : Text) => boolNot (textEq t "")) ts
+def paramsJs : Flow -> Name -> JsText := fun (e : Flow) (key : Name) => textJoin ", " (notBlank [txt e key, txt e "i"])
+def arrowJs : JsText -> JsText -> JsText := fun (ps t : JsText) => boolIf (textStartsWith "\{" t) "({ps}) => ({t})" "({ps}) => {t}"
+-- A word in a regular expression: other than letters, digits and spaces get a backslash; quote knows the escape of a line break.
+def isWordChar : Text -> Bool := fun (c : Text) => boolAnd (prIsIn " {prStart}0123456789" c) (boolNot (member ["_", "$"] c))
+def escaped : Text -> Text -> JsText := fun (c t : Text) => boolIf (isWordChar c) c (boolIf (intLt 1 (natToInt (textLen t))) t (textConcat "\\" c))
+def wordStep : Prod Text Text -> Prod Text Text := fun (s : Prod Text Text) => pair (textConcat (first s) ((fun (c : Text) => escaped c (textReplace "\"" "" (quote c))) (textSlice (second s) 0 1))) (textSlice (second s) 1 (textLen (second s)))
+def wordJs : Text -> JsText := fun (t : Text) => first (fold wordStep (pair "" t) (textLen t))
+
+def fromText : (Text -> JsText) -> At := fun (f : Text -> JsText) (key : Name) (_ : Print) (e : Flow) (_ : Pad) => f (txt e key)
+def fromParts : (List JsText -> Pad -> JsText) -> At := fun (f : List JsText -> Pad -> JsText) (key : Name) (p : Print) (e : Flow) (pad : Pad) => f (partsJs p e key pad) pad
+def atLevel : Int -> Prod Name At := fun (n : Int) => pair (intToText n) (fun (key : Name) (p : Print) (e : Flow) (pad : Pad) => at p n e key pad)
+def slotRules : List (Prod Name At) := listAppend (map atLevel [0, 1, 2, 5, 7, 8, 9, 10]) [
+  pair "text" (fromText (fun (t : Text) => t)), pair "quote" (fromText quote), pair "key" (fromText keyJs), pair "dot" (fromText dot), pair "word" (fromText wordJs),
+  pair "body" (fromParts bodyJs), pair "list" (fun (key : Name) (p : Print) (e : Flow) (pad : Pad) => listJs (partsJs (orNull p) e key pad) pad), pair "record" (fromParts recordJs), pair "args" (fromParts (fun (ts : List JsText) (_ : Pad) => textJoin ", " ts)),
+  pair "int" (fun (key : Name) (_ : Print) (e : Flow) (_ : Pad) => intToText (whole e key)),
+  pair "path" (fun (key : Name) (_ : Print) (e : Flow) (_ : Pad) => pathJs (names e key)),
+  pair "params" (fun (key : Name) (_ : Print) (e : Flow) (_ : Pad) => paramsJs e key),
+  pair "sure" (fun (key : Name) (p : Print) (e : Flow) (pad : Pad) => orNull p (part e key) pad),
+  pair "arrow" (fun (key : Name) (p : Print) (e : Flow) (pad : Pad) => arrowJs (paramsJs e "x") (p (part e key) pad)),
+  pair "surearrow" (fun (key : Name) (p : Print) (e : Flow) (pad : Pad) => arrowJs (paramsJs e "x") (orNull p (part e key) pad))
+]
+def plainJs : Text -> Rule := fun (t : Text) (_ : Print) (_ : Flow) (_ : Pad) => t
+def noAt : At := fun (_ : Name) => plainJs ""
+def atIn : List (Prod Name At) -> Name -> At := fun (rows : List (Prod Name At)) (k : Name) => fold (fun (r : Prod Name At) (rest : At) => boolIf (textEq (first r) k) (second r) rest) noAt rows
+def slotRule : Text -> Rule := fun (w : Text) => atIn slotRules (wfPiece " " 0 w) (wfPiece " " 1 w)
+-- The pieces between the $ signs are by turns plain and a slot; the last one is plain.
+def Cut : Type 0 := Prod Bool (List Rule)
+def noCut : Cut := pair false nil
+def cutStep : Text -> Cut -> Cut := fun (w : Text) (s : Cut) => pair (boolNot (first s)) (cons (boolIf (first s) (slotRule w) (plainJs w)) (second s))
+def like : Text -> Rule := fun (t : Text) => (fun (rs : List Rule) (p : Print) (e : Flow) (pad : Pad) => textJoin "" (map (fun (r : Rule) => r p e pad) rs)) (second (fold cutStep noCut (textSplit "$" t)))
+
+-- A choice between rules reads the node only, so one rule prints and not two.
+def Row : Type 0 := Prod Name Rule
+def row : Name -> Text -> Row := fun (k : Name) (t : Text) => pair k (like t)
+def byWord : Name -> Rule -> List Row -> Rule := fun (key : Name) (other : Rule) (rows : List Row) (p : Print) (e : Flow) => ruleIn other rows (txt e key) p e
+def ifRule : (Flow -> Bool) -> Rule -> Rule -> Rule := fun (c : Flow -> Bool) (yes no : Rule) (p : Print) (e : Flow) => boolIf (c e) yes no p e
+def isKind : Name -> Name -> Flow -> Bool := fun (key k : Name) (e : Flow) => textEq (kind (part e key)) k
+def isZero : Name -> Flow -> Bool := fun (key : Name) (e : Flow) => intEq (whole e key) 0
+def isBlank : Name -> Flow -> Bool := fun (key : Name) (e : Flow) => textEq (txt e key) ""
+def opJs : Rule := byWord "op" (like "$7 a$ $text op$ $7 b$") [row "+" "$7 a$ + $8 b$", row "-" "$7 a$ - $8 b$", row "*" "$8 a$ * $9 b$"]
+def logicJs : Text -> Int -> JsText -> Rule := fun (word : Text) (need : Int) (empty : JsText) (p : Print) (e : Flow) (pad : Pad) => (fun (ts : List JsText) => boolIf (isNone ts) empty (textJoin word ts)) (map (fun (x : Flow) => paren (boolIf (isOne e) 0 need) x (p x pad)) (items e "items"))
+def overJs : Rule := byWord "fn" (like "$10 list$.$text fn$($arrow by$)") [row "map" "$10 list$.map($surearrow by$)", row "find" "($10 list$.find($arrow by$) ?? null)", row "sort" "$10 list$.toSorted(wfByKey($arrow by$))", row "sortDown" "$10 list$.toSorted(wfByKey($arrow by$, -1))", row "unique" "wfUnique($0 list$, $surearrow by$)", row "countBy" "wfCountBy($0 list$, $surearrow by$)", row "sum" "$10 list$.reduce((wfSum, $params x$) => wfSum + $8 by$, 0)"]
+def clipJs : Rule := ifRule (isBlank "mark") (byWord "end" (like "wfHead($0 of$, $int n$)") [row "tail" "wfTail($0 of$, $int n$)"]) (like "wfClip($0 of$, $int n$, $quote mark$)")
+def isNotJs : Rule := ifRule (isKind "of" "given") (fun (_ : Print) (e : Flow) (_ : Pad) => textConcat (pathJs (names (part e "of") "names")) " == null") (like "!$9 of$")
+def budgetJs : Rule := byWord "part" (like "budget.spent()") [row "total" "(budget.total ?? null)", row "left" "(budget.total == null ? null : budget.remaining())"]
+def whenJs : Rule := ifRule (fun (e : Flow) => intEq 0 (natToInt (listLen (items e "other")))) (like "if ($0 if$) $body then$") (like "if ($0 if$) $body then$ else $body other$")
+
+-- Steps with parts that a template cannot say.
+def someJs : (Json -> JsText) -> Option Json -> List JsText := fun (f : Json -> JsText) (j : Option Json) => option noTexts (fun (x : Json) => ([f x])) j
+def field : Name -> JsText -> List JsText := fun (key : Name) (t : JsText) => boolIf (textEq t "") noTexts ["{key}: {t}"]
+def said : Name -> Name -> Flow -> List JsText := fun (key from : Name) (e : Flow) => boolIf (isBlank from e) noTexts (field key (quote (txt e from)))
+def oneLine : Text -> Text := fun (t : Text) => fold (fun (c rest : Text) => textReplace c " " rest) t ["\n", "\r", "\u{2028}", "\u{2029}"]
+def remarkJs : Pad -> Json -> JsText := fun (pad : Pad) (r : Json) => textJoin "" ["// ", oneLine (txt r "text"), "\n", pad]
+def schemaName : List Named -> Ty -> Name := fun (ns : List Named) (t : Ty) => fold (fun (s : Named) (rest : Name) => boolIf (prSame (second s) t) (first s) rest) "argsSchema" ns
+-- The call reserves a slot before evaluating its options. Snapshot volatile label values before that change.
+-- Keep the first literal of a fill at the call site for the launch hook.
+def LabelCode : Type 0 := Prod JsText JsText
+def snapshotLabel : Print -> Flow -> Pad -> Name -> LabelCode := fun (p : Print) (l : Flow) (pad : Pad) (x : Name) =>
+  (fun (head t : Text) => (fun (value : JsText) => pair "const {x} = {value};\n{pad}" (boolIf (textEq head "") x "{quote head} + {x}"))
+    (p (boolIf (textEq head "") l (wfWith "text" (jsonText (textSlice t (textLen head) (textLen t))) l)) pad))
+  (boolIf (textEq (kind l) "fill") (wfPiece "[[" 0 (txt l "text")) "") (txt l "text")
+def readsRun : Flow -> Bool := fun (e : Flow) => boolOr (textEq (kind e) "budget") (boolOr
+  (boolAnd (member ["v", "given"] (kind e)) (option false (textEq "run") (listGet (names e "names") 0)))
+  (boolAnd (textEq (kind e) "fill") (fold (fun (s : Name) (r : Bool) => boolOr (textEq "run" (wfPiece "." 0 s)) r) false (slotsOf (txt e "text")))))
+def labelCode : Print -> Flow -> Pad -> LabelCode := fun (p : Print) (e : Flow) (pad : Pad) => option (pair "" "") (fun (l : Flow) =>
+  lazyIf LabelCode (fold (fun (n : Flow) (r : Bool) => boolOr (readsRun n) r) false (nodesOf l))
+    (fun (_ : Unit) => snapshotLabel p l pad "wfLabel_{txt e "x"}") (fun (_ : Unit) => pair "" (p l pad))) (optOf e "label")
+def askOpts : List Named -> Print -> Flow -> Pad -> JsText -> List JsText := fun (ns : List Named) (p : Print) (e : Flow) (pad : Pad) (label : JsText) => flat [
+  field "label" label, bind (textSplit " " "phase agentType model effort") (fun (x : Name) => someJs (fun (j : Json) => "{x}: {p j pad}") (optOf e x)),
+  someJs (fun (t : Ty) => "schema: {schemaName ns t}") (optOf e "schema"), someJs (fun (_ : Json) => "isolation: \"worktree\"") (optOf e "worktree")]
+def askJs : List Named -> Rule := fun (ns : List Named) (p : Print) (e : Flow) (pad : Pad) => (fun (l : LabelCode) => textJoin "" (flat [
+  [first l], someJs (remarkJs pad) (optOf e "remark"), ["const ", txt e "x", " = await ", boolIf (isOn e "why") "wfStart(" "wfAsk(",
+    boolIf (textEq (second l) "") (quote (txt e "x")) (second l), ", async () => agent(", p (part e "prompt") pad, ", ",
+    manyJs "\{" "}" (askOpts ns p e (deeper pad) (second l)) pad, "));"]])) (labelCode p e pad)
+-- Our own workflows get their share of the agents as wfCap; for others a line in the log says that nobody holds them to it.
+def shareOf : Flow -> Flow := fun (e : Flow) => obj (listAppend (boolIf (textEq (kind (bare (part e "args"))) "obj") (items (bare (part e "args")) "parts") [spread (part e "args")]) [put "wfCap" (num (whole e "share"))])
+def shareLog : Rule := fun (_ : Print) (e : Flow) (pad : Pad) => textJoin "" ["log(", quote (textJoin "" ["child ", txt e "x", ": its share of ", intToText (whole e "share"), " agents is declared, not enforced"]), ");\n", pad]
+def childJs : List Named -> Rule := fun (ns : List Named) (p : Print) (e : Flow) (pad : Pad) => (fun (ours : Bool) => textJoin "" [boolIf ours "" (shareLog p e pad), like "const $text x$ = await wfChild($quote x$, $int share$, " p e pad, schemaName ns (part e "ty"), ", async () => workflow(", p (part e "target") pad, ", ", p (boolIf ours (shareOf e) (part e "args")) pad, "));"]) (isOn (part e "target") "ours")
+def xsOf : Flow -> Name -> Name -> JsText := fun (e : Flow) (key x : Name) => textJoin ", " (map (fun (n : Json) => txt n x) (items e key))
+def parJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => textJoin "" ["const [", xsOf e "branches" "x", "] = await parallel(", manyJs "[" "]" (partsJs p e "branches" pad) pad, ");"]
+def helperJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => textJoin "" ["const ", txt e "x", " = async (", xsOf e "params" "name", ") => ", like "$body body$;" p e pad]
+-- The first stage gets the item two times: as its previous value and as the item.
+def stageParams : Flow -> Name -> JsText := fun (e : Flow) (before : Name) => textJoin ", " (notBlank [before, txt e "item", boolIf (boolOr (isBlank "i" e) (boolNot (textEq before ""))) "" "wf1", txt e "i"])
+-- The runtime skips the later stages only after a throw, so a later stage gives a null of the stage before it back at once.
+def guarded : Name -> Flow -> Flow := fun (before : Name) (s : Flow) => boolIf (textEq before "") s (stage (txt s "x") (cons (when (isNot (given before)) [done noValue]) (items s "body")))
+def stagesJs : Print -> Flow -> Pad -> List JsText := fun (p : Print) (e : Flow) (pad : Pad) => fold (fun (s : Flow) (rest : Name -> List JsText) (before : Name) => cons "async ({stageParams e before}) => {p (guarded before s) pad}" (rest (txt s "x"))) (fun (_ : Name) => noTexts) (items e "stages") ""
+def pipeJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => manyJs (like "const $text x$ = await pipeline(wfCapped($quote x$, $int cap$, $0 list$)," p e pad) ");" (stagesJs p e (deeper pad)) pad
+def titleJs : Rule := fun (_ : Print) (e : Flow) (pad : Pad) => recordJs (flat [said "title" "title" e, said "detail" "detail" e, said "model" "model" e]) pad
+def phasesJs : Rule := ifRule (fun (e : Flow) => intEq 0 (natToInt (listLen (items e "phases")))) (plainJs "") (like "$list phases$")
+def metaJs : Rule := fun (p : Print) (e : Flow) (pad : Pad) => manyJs "export const meta = \{" "};" (flat [said "name" "name" e, said "description" "what" e, said "whenToUse" "whenToUse" e, field "phases" (phasesJs p e (deeper pad))]) pad
+
+-- One rule for each kind, in the order of wfKeys. The row of workflow prints its meta, and programJs the rest.
+def printRules : List Named -> List Row := fun (ns : List Named) => ([
+  row "lit" "$quote text$", row "num" "$int value$", pair "flag" (fun (_ : Print) (e : Flow) (_ : Pad) => boolIf (isOn e "value") "true" "false"), row "noValue" "null",
+  pair "v" (ifRule isRun (plainJs "(\{ ...wfRun })") (like "$path names$")), row "get" "$10 of$$dot field$", row "trust" "$0 of$",
+  pair "fill" fillJs, pair "file" fileJs, row "put" "$key name$: $sure value$", row "spread" "...$10 of$", row "obj" "$record parts$", row "table" "$record rows$", row "listOf" "$list items$",
+  row "look" "wfLook($0 of$, $0 key$)", pair "op" opJs, pair "allTrue" (logicJs " && " 4 "true"), pair "anyTrue" (logicJs " || " 3 "false"), pair "isNot" isNotJs, row "given" "$path names$ != null",
+  row "choose" "$2 if$ ? $1 a$ : $1 b$", row "orElse" "$5 of$ ?? $5 other$", row "best" "Math.$text fn$($0 a$, $0 b$)", row "divUp" "Math.ceil($8 of$ / $int by$)", row "modOf" "$8 of$ % $int by$",
+  pair "over" overJs, row "mapOf" "Object.fromEntries($10 list$.map(($params x$) => [$0 key$, $sure value$]))", row "rowsOf" "Object.entries($0 of$).map(([key, value]) => (\{ key, value }))", row "eachDo" "$10 list$.map(($params x$) => $body body$)",
+  row "notNull" "$10 of$.filter((x) => x != null)", row "countOf" "$10 of$.length",
+  pair "slice" (ifRule (isKind "to" "noValue") (like "$10 of$.slice($0 from$)") (like "$10 of$.slice($0 from$, $0 to$)")), row "itemAt" "($10 of$.at($0 at$) ?? null)",
+  row "append" "[...$10 a$, ...$10 b$]", row "hasItem" "$10 of$.includes($sure item$)", row "shards" "wfShards($0 n$, $0 of$)", row "joinWith" "$10 of$.join($quote sep$)", row "splitOn" "$10 of$.split($quote sep$)",
+  pair "json" (ifRule (isZero "indent") (like "JSON.stringify($sure of$)") (like "JSON.stringify($sure of$, null, $int indent$)")), pair "clip" clipJs, row "textFn" "$10 of$.$text fn$()",
+  row "hasText" "$10 of$.includes($quote part$)", row "hasCount" "/[1-9][0-9]* $word word$/.test($0 of$)", pair "budget" budgetJs,
+  pair "ask" (askJs ns), row "val" "const $text x$ = $0 e$;", row "keep" "let $text x$ = $0 e$;", row "set" "$text x$ = $0 e$;", pair "when" whenJs,
+  row "rounds" "for (let $text x$ = 1; $text x$ <= $int cap$; $text x$ += 1) $body body$", row "stop" "break;", row "done" "return $sure e$;", row "startPhase" "phase($quote title$);", row "log" "log($0 e$);",
+  pair "par" parJs, row "branch" "async () => $body body$", row "fanOut" "const $text x$ = await parallel(wfCapped($quote x$, $int cap$, $0 list$).map(($params item$) => async () => $body body$));",
+  pair "inTurn" (ifRule (isBlank "i") (like "for (const $text item$ of wfCapped($quote x$, $int cap$, $0 list$)) $body body$") (like "for (const [$text i$, $text item$] of wfCapped($quote x$, $int cap$, $0 list$).entries()) $body body$")),
+  pair "pipe" pipeJs, row "stage" "$body body$", pair "helper" helperJs, row "call" "const $text x$ = await $text helper$($args values$);", pair "child" (childJs ns),
+  pair "target" (byWord "by" (like "$quote to$") [row "path" "\{ scriptPath: $quote to$ }"]), pair "title" titleJs, pair "workflow" metaJs
+])
+def printer : List Named -> Print := fun (ns : List Named) => (fun (rs : List Row) => fold (fun (again : Print) (e : Flow) => ruleIn (plainJs "") rs (kind e) again e) (fun (_ : Flow) (_ : Pad) => "") 64) (printRules ns)
+def jsOf : Flow -> JsText := fun (e : Flow) => printer (schemasOf e) e ""
+
+-- Schemas. The keys have a fixed order (20-print.md section 2), then come those of schemaKey.
+def typeRows : List (Prod Name Text) := [pair "text" "string", pair "int" "integer", pair "number" "number", pair "bool" "boolean", pair "null" "null", pair "phase" "string", pair "list" "array", pair "map" "object", pair "object" "object"]
+def typeJs : Ty -> JsText := fun (t : Ty) => (fun (w : Text) => boolIf (textEq w "") "" (quote w)) (fold (fun (r : Prod Name Text) (rest : Text) => boolIf (textEq (first r) (kind t)) (second r) rest) "" typeRows)
+def noNode : Option Json := none
+def noNodes : List Json := nil
+def partOf : Name -> Ty -> Option Ty := fun (k : Name) (t : Ty) => boolIf (textEq (kind t) k) (jsonField t "of") noNode
+def choicesOf : Ty -> List Ty := fun (t : Ty) => listAppend (option noNodes (fun (x : Ty) => ([x, tNull])) (partOf "maybe" t)) (items t "items")
+def listField : Name -> Pad -> List JsText -> List JsText := fun (key : Name) (pad : Pad) (ts : List JsText) => boolIf (isNone ts) noTexts (field key (listJs ts pad))
+def schemaParts : Print -> Ty -> Pad -> List JsText := fun (again : Print) (t : Ty) (pad : Pad) => flat [
+  field "type" (typeJs t), said "description" "about" t, boolIf (has t "enum") (field "enum" (listJs (map quote (names t "enum")) pad)) noTexts,
+  someJs (fun (x : Ty) => "items: {again x pad}") (partOf "list" t), boolIf (has t "max") (field "maxItems" (intToText (whole t "max"))) noTexts,
+  boolIf (textEq (kind t) "object") (field "properties" (recordJs (map (fun (f : Json) => textJoin "" [keyJs (txt f "name"), ": ", again (part f "ty") (deeper pad)]) (items t "fields")) pad)) noTexts,
+  listField "required" pad (map (fun (f : Json) => quote (txt f "name")) (filter (fun (f : Json) => isOn f "must") (items t "fields"))),
+  boolIf (isOn t "closed") ["additionalProperties: false"] noTexts, someJs (fun (x : Ty) => "additionalProperties: {again x pad}") (partOf "map" t),
+  listField "anyOf" pad (map (fun (x : Ty) => again x (deeper pad)) (choicesOf t)), map (fun (m : Json) => textJoin "" [keyJs (txt m "name"), ": ", jsonPrint (part m "value")]) (items t "more")
+]
+def schemaPrint : Print := fold (fun (again : Print) (x : Ty) (pad : Pad) => recordJs (schemaParts again x (deeper pad)) pad) (fun (_ : Ty) (_ : Pad) => "\{}") 64
+def schemaJs : Ty -> JsText := fun (t : Ty) => schemaPrint t ""
+
+-- The run-time helpers that the nodes need; runtime.lang adds those that they need.
+def useRows : List (Prod Name (List Name)) := map wfRow (textSplit ";" "over sort:wfByKey;over sortDown:wfByKey;over unique:wfUnique;over countBy:wfCountBy;shards:wfShards;clip head:wfHead;clip tail:wfTail;clip head mark:wfClip;look:wfLook;ask:wfAsk;ask why:wfStart;child:wfChild;fanOut:wfCapped;inTurn:wfCapped;pipe:wfCapped")
+def useKey : Flow -> Name := fun (e : Flow) => textJoin " " (notBlank [kind e, txt e "fn", txt e "end",boolIf (isOn e "why") "why" "", boolIf (isBlank "mark" e) "" "mark"])
+def usesOf : Flow -> List Name := fun (e : Flow) => fold (fun (n : Flow) (rest : List Name) => listAppend (rdRow useRows noTexts (useKey n)) rest) noTexts (nodesOf e)
+
+-- The whole file, without a line break after the last line.
+def constJs : Named -> JsText := fun (s : Named) => textJoin "" ["const ", first s, " = ", schemaJs (second s), ";"]
+def slotJs : Name -> JsText := fun (x : Name) => textConcat "slots" (dot x)
+def promptJs : Files -> Name -> JsText := fun (fs : Files) (f : Name) => (fun (t : Text) => manyJs (textJoin "" ["const ", promptName f, " = ", boolIf (isNone (slotsOf t)) "" "(slots) => ", "["]) "].join(\"\\n\");" (map (fun (l : List Chunk) => slotText slotJs [l]) (linesOf t)) "") (option "" (fun (t : Text) => t) (mapLookup fs f))
+def lastLine : Text -> JsText := fun (path : Text) => "// Generated from {oneLine path}. Change that file, not this one."
+def programJs : Files -> Text -> Flow -> JsText := fun (fs : Files) (path : Text) (e : Flow) => (fun (p : Print) => textJoin "\n" (flat [[p e ""], withCap (whole e "cap") (runtimeJs (usesOf e)), [constJs (pair "argsSchema" (closed (part e "args")))], map constJs (schemasOf e), map (promptJs fs) (filesOf e), ["const wfInput = wfArgs(argsSchema, args);"], printAll (fun (s : Flow) => p s "") (items e "body"), [lastLine path]])) (printer (schemasOf e))

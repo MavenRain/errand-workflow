@@ -1,0 +1,64 @@
+-- Laws of flow.lang: each constructor gives the node of design/00-common.md section 1.
+import "../flow.lang"
+
+def tx : Text -> Json := jsonText
+def arr : List Json -> Json := jsonArray
+def words : List Text -> Json := fun (ts : List Text) => jsonArray (map jsonText ts)
+def quiet : List Name := nil
+def a : Flow := wfNode "num" [pair "value" (jsonInt 1)]
+def b : Flow := wfNode "noValue" nil
+def x : Flow := wfNode "v" [pair "names" (words ["x"])]
+def text : Ty := wfNode "text" nil
+
+def lawNode : Path (Prod (Option Json) (Option Json)) (pair (jsonField (lit "t") "k") (jsonField (lit "t") "text")) (pair (some (tx "lit")) (some (tx "t"))) := refl
+
+def twice : List Name -> List Name := fun (ks : List Name) => filter (fun (k : Name) => intLt 1 (natToInt (listLen (filter (textEq k) ks)))) ks
+def lawKinds : Path (Prod (List Name) (List Name)) (pair (twice wfKinds) (twice wfTyKinds)) (pair quiet quiet) := refl
+
+def lawPlainTypes : Path (List Ty) [tText, tInt, tNumber, tBool, tNull, tAny, tNever, tPhase] (map (fun (k : Name) => wfNode k nil) ["text", "int", "number", "bool", "null", "any", "never", "phase"]) := refl
+def lawTypes : Path (List Ty) [tEnum ["A", "B"], tList tText, tMap tText, tMaybe tText, tEither [tText], maxItems 7 (tList tText), about "one" tText] [wfNode "text" [pair "enum" (words ["A", "B"])], wfNode "list" [pair "of" text], wfNode "map" [pair "of" text], wfNode "maybe" [pair "of" text], wfNode "either" [pair "items" (arr [text])], wfNode "list" [pair "of" text, pair "max" (jsonInt 7)], wfNode "text" [pair "about" (tx "one")]] := refl
+def field : Name -> Bool -> Flow := fun (n : Name) (must : Bool) => wfNode "field" [pair "name" (tx n), pair "ty" text, pair "must" (jsonBool must)]
+def object : List Flow -> Bool -> Ty := fun (fs : List Flow) (shut : Bool) => wfNode "object" [pair "fields" (arr fs), pair "closed" (jsonBool shut)]
+def lawObjects : Path (List Ty) [tObj [need "z" tText, opt "a" tText], closed (tObj [need "z" tText]), noArgs] [object [field "z" true, field "a" false] false, object [field "z" true] true, object nil true] := refl
+def lawMore : Path Ty (schemaKey "maxLength" (jsonInt 9) (schemaKey "minLength" (jsonInt 1) tText)) (wfNode "text" [pair "more" (arr [put "minLength" (jsonInt 1), put "maxLength" (jsonInt 9)])]) := refl
+
+def lawShort : Path (List Flow) [own "task", own "p.status", say "a [[x.y]]", take 7 x, drop 7 x, firstOf x, lastOf x, ifNull "r.s" [stop], title "T" "d"] [put "task" (v "task"), put "status" (v "p.status"), fill "a [[x.y]]" nil, slice (num 0) (num 7) x, slice (num 7) noValue x, itemAt x (num 0), itemAt x (num (intNeg 1)), when (isNot (given "r.s")) [stop], titleOn "T" "d" ""] := refl
+def lawPaths : Path (List Flow) [v "a.b", given "a.b", put "n" a, spread a, get "f" a, trust tText a, fill "t" [put "n" a], file "f" nil] [wfNode "v" [pair "names" (words ["a", "b"])], wfNode "given" [pair "names" (words ["a", "b"])], wfNode "put" [pair "name" (tx "n"), pair "value" a], wfNode "spread" [pair "of" a], wfNode "get" [pair "field" (tx "f"), pair "of" a], wfNode "trust" [pair "ty" text, pair "of" a], wfNode "fill" [pair "text" (tx "t"), pair "puts" (arr [put "n" a])], wfNode "file" [pair "name" (tx "f"), pair "puts" (arr nil)]] := refl
+
+def op : Text -> Flow := fun (o : Text) => wfNode "op" [pair "op" (tx o), pair "a" a, pair "b" b]
+def lawOps : Path (List Flow) [same a b, differ a b, lt a b, le a b, gt a b, ge a b, add a b, sub a b, mul a b] (map op ["===", "!==", "<", "<=", ">", ">=", "+", "-", "*"]) := refl
+def over : Text -> Text -> Flow := fun (f i : Text) => wfNode "over" [pair "fn" (tx f), pair "x" (tx "x"), pair "i" (tx i), pair "list" a, pair "by" b]
+def lawOver : Path (List Flow) [each "x i" a b, each "x" a b, flatEach "x" a b, keepIf "x" a b, someOf "x" a b, every "x" a b, findIn "x" a b, sortBy "x" a b, sortDown "x" a b, uniqueBy "x" a b, sumOf "x" a b, countBy "x" a b] (cons (over "map" "i") (map (fun (f : Text) => over f "") ["map", "flatMap", "filter", "some", "every", "find", "sort", "sortDown", "unique", "sum", "countBy"])) := refl
+def cut : Text -> Text -> Flow := fun (end mark : Text) => wfNode "clip" [pair "n" (jsonInt 4), pair "of" a, pair "end" (tx end), pair "mark" (tx mark)]
+def lawText : Path (List Flow) [clip 4 a, clipTail 4 a, clipMark 4 "!" a, json a, jsonWide 1 a, lower a, trim a, budgetTotal, budgetSpent, budgetLeft] [cut "head" "", cut "tail" "", cut "head" "!", wfNode "json" [pair "of" a, pair "indent" (jsonInt 0)], wfNode "json" [pair "of" a, pair "indent" (jsonInt 1)], wfNode "textFn" [pair "fn" (tx "toLowerCase"), pair "of" a], wfNode "textFn" [pair "fn" (tx "trim"), pair "of" a], wfNode "budget" [pair "part" (tx "total")], wfNode "budget" [pair "part" (tx "spent")], wfNode "budget" [pair "part" (tx "left")]] := refl
+
+def lawAsk : Path Flow (ask "r" [label a, phase "P", crew "t" "m" "e", schema tText, worktree, remark "[k]"] b) (wfNode "ask" [pair "x" (tx "r"), pair "why" (jsonBool false), pair "opts" (arr [put "label" a, put "phase" (lit "P"), put "agentType" (lit "t"), put "model" (lit "m"), put "effort" (lit "e"), put "schema" tText, put "worktree" (flag true), put "remark" (lit "[k]")]), pair "prompt" b]) := refl
+def target : Text -> Text -> Bool -> Flow := fun (by to : Text) (ours : Bool) => wfNode "target" [pair "by" (tx by), pair "to" (tx to), pair "ours" (jsonBool ours)]
+def lawTargets : Path (List Flow) [byName "n", byPath "/p", foreign (byPath "/p")] [target "name" "n" true, target "path" "/p" true, target "path" "/p" false] := refl
+def lawProgram : Path Flow (agentCap 20 (whenToUse "u" (workflow "n" "w" [title "T" ""] noArgs [stop]))) (wfNode "workflow" [pair "name" (tx "n"), pair "what" (tx "w"), pair "whenToUse" (tx "u"), pair "phases" (arr [title "T" ""]), pair "args" noArgs, pair "body" (arr [stop]), pair "cap" (jsonInt 20)]) := refl
+
+def of : Name -> List (Prod Name Json) -> Flow := fun (k : Name) (more : List (Prod Name Json)) => wfNode k (cons (pair "of" a) more)
+def ab : Name -> List (Prod Name Json) -> Flow := fun (k : Name) (more : List (Prod Name Json)) => wfNode k (listAppend [pair "a" a, pair "b" b] more)
+def lawLogic : Path (List Flow) [isNot a, allTrue [a], anyTrue [a], choose x a b, orElse a b, minOf a b, maxOf a b, divUp a 3, modOf a 3] [of "isNot" nil, wfNode "allTrue" [pair "items" (arr [a])], wfNode "anyTrue" [pair "items" (arr [a])], ab "choose" [pair "if" x], of "orElse" [pair "other" b], ab "best" [pair "fn" (tx "min")], ab "best" [pair "fn" (tx "max")], of "divUp" [pair "by" (jsonInt 3)], of "modOf" [pair "by" (jsonInt 3)]] := refl
+def lawData : Path (List Flow) [obj [put "n" a, spread b], listOf [a, b], table [put "n" a], look a b] [wfNode "obj" [pair "parts" (arr [put "n" a, spread b])], wfNode "listOf" [pair "items" (arr [a, b])], wfNode "table" [pair "rows" (arr [put "n" a])], of "look" [pair "key" b]] := refl
+def mapped : Text -> Flow := fun (i : Text) => wfNode "mapOf" [pair "x" (tx "x"), pair "i" (tx i), pair "list" a, pair "key" b, pair "value" x]
+def lawLists : Path (List Flow) [mapOf "x i" a b x, mapOf "x" a b x, rowsOf a, eachDo "x i" a [stop], notNull a, countOf a, slice b x a, itemAt a b, append a b, hasItem a b, shards b a] [mapped "i", mapped "", of "rowsOf" nil, wfNode "eachDo" [pair "x" (tx "x"), pair "i" (tx "i"), pair "list" a, pair "body" (arr [stop])], of "notNull" nil, of "countOf" nil, of "slice" [pair "from" b, pair "to" x], of "itemAt" [pair "at" b], ab "append" nil, of "hasItem" [pair "item" b], of "shards" [pair "n" b]] := refl
+def lawWords : Path (List Flow) [joinWith ", " a, splitOn "," a, hasText "B" a, hasCount "wrong" a] [of "joinWith" [pair "sep" (tx ", ")], of "splitOn" [pair "sep" (tx ",")], of "hasText" [pair "part" (tx "B")], of "hasCount" [pair "word" (tx "wrong")]] := refl
+
+def named : Name -> List (Prod Name Json) -> Flow := fun (k : Name) (more : List (Prod Name Json)) => wfNode k (cons (pair "x" (tx "n")) more)
+def one : Prod Name Json := pair "body" (arr [stop])
+def lawAskWhy : Path Flow (askWhy "n" [phaseFrom "p"] b) (named "ask" [pair "why" (jsonBool true), pair "opts" (arr [put "phase" (v "p")]), pair "prompt" b]) := refl
+def lawSteps : Path (List Flow) [val "n" a, set "n" a, keep "n" tText a, when x [a], whenElse x [a] [b], rounds "n" 3 [stop], stop, done a, log a, startPhase "B"] [named "val" [pair "e" a], named "set" [pair "e" a], named "keep" [pair "ty" text, pair "e" a], wfNode "when" [pair "if" x, pair "then" (arr [a]), pair "other" (arr nil)], wfNode "when" [pair "if" x, pair "then" (arr [a]), pair "other" (arr [b])], named "rounds" [pair "cap" (jsonInt 3), one], wfNode "stop" nil, wfNode "done" [pair "e" a], wfNode "log" [pair "e" a], wfNode "startPhase" [pair "title" (tx "B")]] := refl
+def fan : Name -> Prod Name Json -> Flow := fun (k : Name) (last : Prod Name Json) => named k [pair "item" (tx "f"), pair "i" (tx "j"), pair "cap" (jsonInt 7), pair "list" a, last]
+def lawFans : Path (List Flow) [par [branch "n" [stop]], branch "n" [stop], stage "n" [stop], fanOut "n" "f j" 7 a [stop], inTurn "n" "f j" 7 a [stop], pipe "n" "f j" 7 a [stage "n" [stop]]] [wfNode "par" [pair "branches" (arr [branch "n" [stop]])], named "branch" [one], named "stage" [one], fan "fanOut" one, fan "inTurn" one, fan "pipe" (pair "stages" (arr [stage "n" [stop]]))] := refl
+def lawCalls : Path (List Flow) [helper "n" [need "p" tPhase] [stop], call "n" "relay" [a, b], child "n" (byPath "/p") 10 tText a, titleOn "T" "d" "opus"] [named "helper" [pair "params" (arr [need "p" tPhase]), one], named "call" [pair "helper" (tx "relay"), pair "values" (arr [a, b])], named "child" [pair "target" (byPath "/p"), pair "share" (jsonInt 10), pair "ty" text, pair "args" a], wfNode "title" [pair "title" (tx "T"), pair "detail" (tx "d"), pair "model" (tx "opus")]] := refl
+def lawPlainProgram : Path Flow (workflow "n" "w" nil noArgs nil) (agentCap 56 (whenToUse "" (workflow "n" "w" nil noArgs nil))) := refl
+
+-- Each constructor uses the keys of its row in wfKeys, all of them and no others. The samples have the order of the table.
+def shape : Flow -> Flow := fun (e : Flow) => jsonObject (option wfBlank (mapFold (fun (key : Text) (j : Json) (m : Map Text Json) => mapInsert m key (boolIf (textEq key "k") j jsonNull)) wfBlank) (jsonAsObject e))
+def rowShape : Prod Name (List Name) -> Flow := fun (r : Prod Name (List Name)) => wfNode (first r) (map (fun (key : Name) => pair key jsonNull) (second r))
+def samples : List Flow := [lit "t", num 1, flag true, noValue, v "x", get "f" a, trust tText a, fill "t" nil, file "f" nil, put "n" a, spread a, obj nil, table nil, listOf nil, look a b, same a b, allTrue nil, anyTrue nil, isNot a, given "x", choose a a b, orElse a b, minOf a b, divUp a 2, modOf a 2, each "x" a b, mapOf "x" a a b, rowsOf a, eachDo "x" a nil, notNull a, countOf a, slice a b a, itemAt a b, append a b, hasItem a b, shards a b, joinWith "" a, splitOn "" a, json a, clip 1 a, lower a, hasText "" a, hasCount "" a, budgetTotal, ask "r" nil a, val "x" a, keep "x" tText a, set "x" a, when a nil, rounds "r" 1 nil, stop, done a, startPhase "P", log a, par nil, branch "x" nil, fanOut "x" "i" 1 a nil, inTurn "x" "i" 1 a nil, pipe "x" "i" 1 a nil, stage "x" nil, helper "x" nil nil, call "x" "h" nil, child "x" (byName "n") 1 tText a, byName "n", title "T" "", workflow "n" "w" nil noArgs nil]
+def lawKeys : Path (List Flow) (map shape samples) (map rowShape wfKeys) := refl
+def inside : List Name := ["table", "helper"]
+def forAuthors : List (Prod Name (List Name)) := filter (fun (r : Prod Name (List Name)) => boolNot (fold (fun (k : Name) (rest : Bool) => boolOr (textEq k (first r)) rest) false inside)) wfTyKeys
+def lawTyKeys : Path (List Ty) (map shape [tEnum nil, tInt, tNumber, tBool, tNull, tAny, tNever, tPhase, maxItems 1 (tList tText), tMap tText, tMaybe tText, tEither nil, tObj nil, need "x" tText]) (map rowShape forAuthors) := refl

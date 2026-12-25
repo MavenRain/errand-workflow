@@ -1,0 +1,43 @@
+-- Checks runtime.lang, and changes one word of it for each law. langc run test/runtime-mutants.lang main
+-- Entries: laws (the checks), js (node --check on all helpers together, and on a broken copy), main (all of it).
+import "run.lang" (Ran, onInt, job, shown, every, inOrder, ended, lib, all, check)
+import "mutants.lang" (Mutant, quietly, told, tidy, after)
+import "../runtime.lang" (helperNames, runtimeJs, withCap)
+
+def runtimeFiles : Script ExitCode := all (map check ["runtime.lang", "test/runtime-laws.lang"])
+
+def store : Text -> Text -> Script Bool := fun (rel t : Text) => option (scriptPure Bool false) (fun (p : FsPath) => scriptBind (Result FsErr Unit) Bool (fsReplace p (textToBytes t)) (fun (r : Result FsErr Unit) => scriptPure Bool (resultCase FsErr Unit Bool (fun (_ : FsErr) => false) (fun (_ : Unit) => true) r))) (fsPath (lib rel))
+-- The first Bool is what node must say about the file. A file that was not written is always bad.
+def node : Bool -> Text -> Text -> Script Bool := fun (want : Bool) (rel t : Text) => scriptBind Bool Bool (store rel t) (fun (saved : Bool) => scriptBind Ran Bool (job [b"/usr/bin/env", b"node", b"--check", lib rel]) (fun (r : Ran) => scriptBind Bool Bool (shown "node --check {rel}" r) (fun (ok : Bool) => scriptPure Bool (boolAnd saved (boolIf want ok (boolNot ok))))))
+def allJs : Text := textJoin "\n" (withCap 56 (runtimeJs helperNames))
+def nodeCheck : Script Bool := scriptBind Unit Bool (quietly [[b"/bin/rm", b"-rf", lib "build/runtime"], [b"/bin/mkdir", b"-p", lib "build/runtime"]]) (fun (_ : Unit) => inOrder [node true "build/runtime/helpers.js" "{allJs}\n", node false "build/runtime/broken.js" "{allJs}\n}\n"])
+
+def inRuntime : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "runtime" l) (pair old new)
+def mutants : List Mutant := [
+  inRuntime "lawAlways" "\"wfTake\", \"wfSettle\"" "\"wfTake\"",
+  inRuntime "lawUsed" "await wfStart(" "await wfBegin(",
+  inRuntime "lawAdds" "(Object.hasOwn(m, k)" "(wfClip(m, k)",
+  inRuntime "lawAll" "map rtName helpers" "cons \"wfOther\" (map rtName helpers)",
+  inRuntime "lawTwice" "map rtName (runtimeJs xs)" "listAppend (map rtName (runtimeJs xs)) (filter (fun (x : Name) => boolNot (member helperNames x)) xs)",
+  inRuntime "lawOrder" "+ mark)" "+ wfLook)",
+  inRuntime "lawCap" "textReplace \"CAP\"" "textReplace \"Cap\"",
+  inRuntime "lawCapOnce" "over the cap of" "over the CAP of",
+  inRuntime "lawWords" "agent cap of" "agent(",
+  inRuntime "lawStart" "' failed: '" "' broke: '",
+  inRuntime "lawFresh" "wfRun.dropped = [...wfRun.dropped, text];" "wfRun.dropped.push(text);",
+  inRuntime "lawOwn" "(Object.hasOwn(x, k) ? x[k] : undefined)" "x[k]",
+  inRuntime "lawFilled" ".map((k) => [k, null])), ...input }" ".map((k) => [k, null])) }",
+  inRuntime "lawFilled" "return \\\{ ...Object.fromEntries(Object.keys(schema.properties ?? \\\{}).map((k) => [k, null])), ...input }" "return input",
+  inRuntime "lawNoSilence" "message || e" "message ?? e",
+  inRuntime "lawNoLoss" "Math.floor(n) || 1" "Math.floor(n)",
+  inRuntime "lawNoLoss" "Math.floor(n) || 1" "n || 1",
+  inRuntime "lawNoLoss" "if (seen.has(k))" "if (k === k && seen.has(k))",
+  inRuntime "lawNoLoss" "counts.get(k) ?? 0" "counts.get(k) ?? 1",
+  inRuntime "lawNoLoss" "xs[s + i * k]" "xs[i * k]"
+]
+def tryIn : Mutant -> Script Bool := fun (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", lib "build/mutant-runtime/test"], [b"/bin/cp", lib "flow.lang", lib "sets.lang", lib "read.lang", lib "runtime.lang", lib "build/mutant-runtime"], [b"/bin/cp", lib "test/runtime-laws.lang", lib "build/mutant-runtime/test"], [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), lib "build/mutant-runtime/runtime.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", lib "build/mutant-runtime/test/runtime-laws.lang"]) (told (second (first m))))
+def changed : Script ExitCode := tidy (lib "build/mutant-runtime") (every Mutant tryIn mutants)
+
+def laws : Entry := entryOf 4000000 0 runtimeFiles onInt
+def js : Entry := entryOf 4000000 0 (ended nodeCheck) onInt
+def main : Entry := entryOf 4000000 0 (after (ended nodeCheck) (after changed runtimeFiles)) onInt

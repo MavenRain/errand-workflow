@@ -1,0 +1,42 @@
+-- Laws of read.lang and of the class table in sets.lang.
+import "../flow.lang"
+import "../read.lang"
+
+def tx : Text -> Json := jsonText
+def a : Flow := num 1
+def b : Flow := lit "B"
+def node : Flow := wfNode "clip" [pair "n" (jsonInt 4), pair "mark" (tx "m"), pair "names" (jsonArray [tx "x", tx "y"]), pair "on" (jsonBool true), pair "off" (jsonBool false)]
+
+-- What the readers see under one key.
+def Seen : Type 0 := Prod Json (Prod Text (Prod Int (Prod (List Text) (Prod Bool Bool))))
+def seen : Json -> Name -> Seen := fun (j : Json) (key : Name) => pair (part j key) (pair (txt j key) (pair (whole j key) (pair (names j key) (pair (has j key) (isOn j key)))))
+def blank : Json -> Bool -> Seen := fun (j : Json) (there : Bool) => pair j (pair "" (pair 0 (pair nil (pair there false))))
+def lawMissing : Path (List Seen) [seen node "gone", seen (tx "word") "k", seen jsonNull "k", seen node "off"] [blank jsonNull false, blank jsonNull false, blank jsonNull false, blank (jsonBool false) true] := refl
+def lawPresent : Path (List Seen) [seen node "n", seen node "mark", seen node "names", seen node "on"] [pair (jsonInt 4) (pair "" (pair 4 (pair nil (pair true false)))), pair (tx "m") (pair "m" (pair 0 (pair nil (pair true false)))), pair (jsonArray [tx "x", tx "y"]) (pair "" (pair 0 (pair ["x", "y"] (pair true false)))), pair (jsonBool true) (pair "" (pair 0 (pair nil (pair true true))))] := refl
+def lawItems : Path (List (List Json)) [items node "names", items node "gone", items node "n"] [[tx "x", tx "y"], nil, nil] := refl
+def lawKind : Path (List Name) [kind node, kind (tx "word"), kind jsonNull] ["clip", "", ""] := refl
+def lawWithKey : Path (List Flow) [withKey "value" (jsonInt 2) a, withKey "k" (tx "v") jsonNull] [num 2, wfNode "v" nil] := refl
+
+def call1 : Flow := ask "r" [label a, crew "t" "m" "e", worktree] b
+def lawOptOf : Path (List (Option Json)) (map (optOf call1) ["label", "effort", "worktree", "schema"]) [some a, some (lit "e"), some (flag true), none] := refl
+def lawLists : Path (Prod (List Text) (List Bool)) (pair (flat [["x"], nil, ["y", "z"]]) [member ["x", "y"] "y", member ["x"] "z", member nil "x", allOf Text (textEq "x") ["x", "x"], allOf Text (textEq "x") ["x", "y"], allOf Text (textEq "x") nil]) (pair ["x", "y", "z"] [true, false, false, true, false, true]) := refl
+def lawLazyIf : Path (List Text) [lazyIf Text true (fun (_ : Unit) => "yes") (fun (_ : Unit) => "no"), lazyIf Text false (fun (_ : Unit) => "yes") (fun (_ : Unit) => "no")] ["yes", "no"] := refl
+def lawQuote : Path (List JsText) [quote "a\"b\\c", quote "a\nb", quote "\u{2028}-\u{2029}", quote ""] ["\"a\\\"b\\\\c\"", "\"a\\nb\"", "\"\\u2028-\\u2029\"", "\"\""] := refl
+def lawJsName : Path (List Bool) (map isJsName ["a", "$x_1", "Zz9", "1a", "", "a-b", "a.b", "a b", "\u{e9}"]) [true, true, true, false, false, false, false, false, false] := refl
+
+def lawMakers : Path (List Name) (map makerOf [each "x" a b, flatEach "x" a b, keepIf "x" a b, someOf "x" a b, every "x" a b, findIn "x" a b, sortBy "x" a b, sortDown "x" a b, uniqueBy "x" a b, sumOf "x" a b, countBy "x" a b, same a b, differ a b, lt a b, le a b, gt a b, ge a b, add a b, sub a b, mul a b, minOf a b, maxOf a b, lower a, trim a, budgetTotal, budgetSpent, budgetLeft, byName "n", byPath "p"]) (textSplit " " "each flatEach keepIf someOf every findIn sortBy sortDown uniqueBy sumOf countBy same differ lt le gt ge add sub mul minOf maxOf lower trim budgetTotal budgetSpent budgetLeft byName byPath") := refl
+def lawTyMakers : Path (List Name) (map makerOf [need "x" tText, opt "x" tText, tText, tEnum ["A"], tInt, tNumber, tBool, tNull, tAny, tNever, tPhase, tList tText, tMap tText, tMaybe tText, tEither [tText], noArgs]) (textSplit " " "need opt tText tEnum tInt tNumber tBool tNull tAny tNever tPhase tList tMap tMaybe tEither tObj") := refl
+def lawOtherMakers : Path (List Name) (map makerOf [a, json a, hasText "x" a, divUp a 2, call1, table nil, tx "word"]) ["num", "json", "hasText", "divUp", "ask", "table", ""] := refl
+def lawNameOf : Path (List Text) (map nameOf [v "x", v "x.y", findIn "x" a b, same a b, get "f" a, given "x.y"]) ["x", "x.y", "this findIn", "this same", "this get", "this given"] := refl
+
+def rowsTwice : List (Prod Name (List Name)) := [pair "a" ["x", "y"], pair "b" nil, pair "a" ["z"], pair "c" ["y"]]
+def lawKindMap : Path (List (Option Name)) (map (mapLookup (rdKinds rowsTwice)) ["x", "y", "z", "a"]) [some "a", some "a", some "a", none] := refl
+def lawClassOf :Path (List Name) (map classOf [a, stop, put "n" a, spread a, branch "x" nil, stage "x" nil, need "x" tText, title "T" "", byName "n", tText, workflow "n" "w" nil noArgs nil, table nil, helper "x" nil nil, tx "word", wfNode "nosuch" nil]) ["value", "step", "put", "spread", "branch", "stage", "field", "title", "target", "type", "program", "value", "step", "", ""] := refl
+def lawEveryKind : Path (List Name) (filter (fun (k : Name) => textEq (classOf (wfNode k nil)) "") (listAppend wfKinds wfTyKinds)) nil := refl
+
+-- The tables as maps: of two rows with one name the first counts, and no row of wfKeys is lost.
+def lawRowMap : Path (List (Option (List Name))) (map (mapLookup (rdMap rowsTwice)) ["a", "b", "c", "d"]) [some ["x", "y"], some nil, some ["y"], none] := refl
+def lawKeyMap : Path (List (Option (List Name))) (map (fun (r : Prod Name (List Name)) => mapLookup rdKeys (first r)) wfKeys) (map (fun (r : Prod Name (List Name)) => some (second r)) wfKeys) := refl
+
+def lawPartsOf :Path (List (List Flow)) (map partsOf [slice a noValue b, call1, keep "x" (tList tText) a, helper "x" [need "p" tText] [stop], ask "r" [schema tText] a, b, tx "word"]) [[a, noValue, b], [put "label" a, put "agentType" (lit "t"), put "model" (lit "m"), put "effort" (lit "e"), put "worktree" (flag true), b], [a], [need "p" tText, stop], [put "schema" tText, a], nil, nil] := refl
+def lawNodesOf : Path (List Name) (map kind (nodesOf (workflow "n" "w" [title "T" ""] noArgs [when (given "args") [log b], par [branch "x" [stop]], done (obj [put "n" a, spread (v "x")])]))) (textSplit " " "workflow title when given log lit par branch stop done obj put num spread v") := refl

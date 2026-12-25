@@ -1,0 +1,41 @@
+-- The tier of an agent call and its complaints: a mirror of the launch hook (design/10-check.md section 2). check.lang tests C6 first,
+-- so the agent type is one of agentTypes here, and it gives the words of the label in small letters.
+import "flow.lang" (Complaint, Name, wfPiece)
+import "read.lang" (member)
+import "sets.lang" (tierWords, tiers)
+
+def trHas : Text -> Text -> Bool := fun (word t : Text) => option false (fun (_ : Nat) => true) (textFind word t)
+-- The names of a row in a table of sets.lang.
+def trRow : List (Prod Name (List Name)) -> Name -> List Name := fun (rows : List (Prod Name (List Name))) (x : Name) => bind rows (fun (r : Prod Name (List Name)) => boolIf (textEq (first r) x) (second r) nil)
+-- The first word of a row of tierWords that is in the label, else the given text.
+def trWord : Name -> Text -> Text -> Text := fun (row label other : Text) => fold (fun (w rest : Text) => boolIf (trHas w label) w rest) other (trRow tierWords row)
+def trAny : Name -> Text -> Bool := fun (row label : Text) => boolNot (textEq "" (trWord row label ""))
+
+-- The rows of the table in their order. The first that is true wins.
+def trRules : Name -> Text -> List (Prod Bool Name) := fun (type label : Text) => ([
+  pair (textEq type "wf-builder") "builder",
+  pair (boolAnd (boolNot (trAny "strong" label)) (trAny "finder" label)) "finder",
+  pair (boolAnd (boolNot (trAny "strong" label)) (boolOr (trAny "reviewer" label) (textEq type "wf-reviewer"))) "reviewer",
+  pair (textEq type "wf-closer") "closer",
+  pair (boolAnd (textEq type "wf-verifier") (boolNot (trAny "judge" label))) "verifier",
+  pair (textEq type "wf-mechanical") "mechanical"
+])
+def tierOf : Name -> Text -> Name := fun (type label : Text) => fold (fun (r : Prod Bool Name) (rest : Name) => boolIf (first r) (second r) rest) "judge" (trRules type label)
+
+-- The word or type that puts a call in its tier. A type that names its tier comes before a word.
+def trBecause : Name -> Name -> Text -> Text := fun (tier type label : Text) => boolIf (textEq type "wf-{tier}") type (trWord (boolIf (boolAnd (textEq tier "judge") (textEq type "wf-reviewer")) "strong" tier) label type)
+
+def trMarker : Name -> Text := fun (tier : Name) => "[{tier}-tier-explicit]"
+-- The markers that permit another pair. The judge row has none, and the marker of a finder is enough for a reviewer.
+def trMarkers : Name -> List Text := fun (tier : Name) => boolIf (textEq tier "judge") nil (cons (trMarker tier) (boolIf (textEq tier "reviewer") [trMarker "finder"] nil))
+def trPermits : List Text -> Name -> Bool := fun (marks : List Text) (tier : Name) => member (bind marks (fun (m : Text) => map (fun (w : Text) => boolIf (trHas w m) "yes" "no") (trMarkers tier))) "yes"
+
+-- What to write for a call of a tier with this agent type.
+def trCrew : Name -> Name -> Text := fun (tier type : Name) => "use crew {textJoin " " (map (fun (t : Text) => jsonPrint (jsonText t)) (cons type (trRow tiers tier)))}"
+def trPair : List Text -> Name -> Name -> List Name -> Text -> List Complaint := fun (marks : List Text) (tier type : Name) (got : List Name) (label : Text) => boolIf (boolOr (textEq (textJoin " " got) (textJoin " " (trRow tiers tier))) (trPermits marks tier)) nil ["this call is a {tier} call because of {trBecause tier type label}; {trCrew tier type}{boolIf (textEq tier "judge") "" (textJoin (trMarker tier) [", or add remark \"", "\""])}"]
+
+-- At most one complaint: C36, then C32, then C31.
+def tierFaults : List Text -> Name -> Name -> Name -> Text -> List Complaint := fun (marks : List Text) (type model effort : Name) (label : Text) =>
+  boolIf (boolAnd (textEq type "wf-verifier") (textEq (tierOf type label) "finder")) ["the word {trWord "finder" label ""} in the label makes this a finder call, but wf-verifier never runs on sonnet; use another label or type"]
+  (boolIf (boolAnd (textEq model "sonnet") (member ["wf-builder", "wf-verifier"] type)) ["a {wfPiece "wf-" 1 type} call never runs on sonnet; no marker permits it; {trCrew (wfPiece "wf-" 1 type) type}"]
+  (trPair marks (tierOf type label) type [model, effort] label))

@@ -1,0 +1,33 @@
+-- A program with agents and a child, on the planned replies of test/agents.json, so no agent starts (design/30-publish.md section 3).
+-- langc run test/agents.lang main writes test/agents.js, a script that would start agents: do not launch it.
+-- langc run compare/compare.lang alone test/agents.js test/agents.json build/print/agents-run.js makes the file for the main session (absolute paths).
+-- A run is good only when the one scenario with differences is `wrong on purpose`.
+import "../publish.lang" (onInt, publish)
+import "../flow.lang" (Flow, Name, Opt, agentCap, append, ask, askWhy, byName, child, closed, crew, done, fanOut, given, inTurn, json, keep, label, listOf, lit, need, obj, opt, orElse, own, phase, put, same, say, set, startPhase, stop, tBool, tInt, tList, tObj, tText, title, v, when, workflow)
+import "../read.lang" (kind, member, nodesOf, txt)
+
+def small : Opt := crew "wf-mechanical" "opus" "medium"
+def program : Flow := agentCap 3 (workflow "selftest-agents" "Self-test of errand-workflow: agents on planned replies" [title "Agents" ""] (closed (tObj [need "who" tText, need "n" tInt, opt "note" tText, opt "turn" (tList tText)])) [
+  startPhase "Agents",
+  when (same (v "args.who") (lit "counter")) [
+    ask "counted" [label (say "counter:[[run.agents]]"), phase "Agents", small] (lit "Count this call."),
+    done (obj [own "run.agents", own "run.dead"])],
+  -- With `turn` only this part runs: an agent for each text, one after the other, until one says halt.
+  when (given "args.turn") [
+    keep "told" (tList tText) (listOf nil),
+    inTurn "chain" "s" 3 (v "args.turn") [
+      ask "got" [label (say "turn:[[s]]"), phase "Agents", small] (say "Say [[s]]."),
+      set "told" (append (v "told") (listOf [orElse (v "got") (lit "nothing")])),
+      when (same (v "got") (lit "halt")) [stop]],
+    done (obj [own "told", put "args" (json (v "args")), own "run.agents", own "run.dead", own "run.dropped"])],
+  ask "one" [label (say "one:[[args.who]]"), phase "Agents", small] (say "Say one to [[args.who]]."),
+  askWhy "two" [label (lit "two"), phase "Agents", small] (say "Say two, [[args.n]] times."),
+  child "kid" (byName "child-one") 1 (tObj [need "ok" tBool]) (obj [put "who" (v "args.who")]),
+  fanOut "more" "x" 3 (listOf [lit "a", lit "b"]) [ask "r" [label (say "more:[[x]]"), phase "Agents", small] (say "Say [[x]]."), done (v "r")],
+  done (obj [own "one", own "two", own "kid", own "more", own "run.agents", own "run.dead", own "run.dropped"])])
+
+-- The kinds that the programs of selftest-cases.lang cannot have.
+def lawKinds : Path (List Name) (filter (fun (k : Name) => boolNot (member (map kind (nodesOf program)) k)) ["ask", "child", "target"]) nil := refl
+def lawChangingLabel : Path (List Name) (map (fun (n : Flow) => txt n "text") (filter (fun (n : Flow) => boolAnd (textEq (kind n) "fill") (textStartsWith "counter:" (txt n "text"))) (nodesOf program))) ["counter:[[run.agents]]"] := refl
+
+def main : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/test/agents.lang" program) onInt

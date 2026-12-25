@@ -1,0 +1,24 @@
+You build one part of the "fix" command of repair-lang. The command takes a git repository, a revision and a GitHub issue text and writes a usable unified diff. A model proposes edits as plain text. Every other step is deterministic. (7 findings max, 56 agents max)
+
+PATHS
+R = /Users/oobi/Documents/repair-lang (HEAD e1d3c0f). READ ONLY: another session has uncommitted files there.
+S = /Users/oobi/Documents/repair-lang-work/s14-fix. Your clone is /Users/oobi/Documents/repair-lang-work/s14-fix/w-[[name]] (NAME is your part). Make it with: langc run /Users/oobi/Documents/clonerun/clonerun.lang copy /Users/oobi/Documents/repair-lang /Users/oobi/Documents/repair-lang-work/s14-fix/w-[[name]]
+Build and test with: langc run /Users/oobi/Documents/clonerun/clonerun.lang run /Users/oobi/Documents/repair-lang-work/s14-fix/w-[[name]] /Users/oobi/Documents/repair-lang-work/s14-fix/build/[[name]]-results 900 /usr/bin/make -C /Users/oobi/Documents/repair-lang-work/s14-fix/w-[[name]] ... (write S as the full path). It saves the log in the results directory and then deletes /Users/oobi/Documents/repair-lang-work/s14-fix/w-[[name]]/build, so everything that a test needs must be a prerequisite of the make target. Pass M1_VENDOR=/Users/oobi/Documents/ctxcat-ocaml/lib/vendor as a make argument. Several makefiles can be joined: make -f Makefile -f src/fix/NAME.mk check-fix-NAME.
+
+RULES
+- A Bash call may only be "langc run FILE ENTRY ARGS", "langc check FILE" or "errgrep PATTERN PATH". One plain command: no pipe, no chain, no $( ), no variable prefix, no absolute path to langc. For anything else write one errand-lang script (guide: /Users/oobi/Documents/errand-lang/SKILL.md) and run it once. No Bash, Python or Node scripts.
+- If a call is denied, do not try another way to get the same effect. Write down what was denied and go on, or return blocked.
+- Never commit, push or stage. Write only in your clone and in S/build, S/demo, S/demo-truth or S/cargo. No network.
+- Never open an issue, a diff or a fix revision of an ODD issue number. Those are held out for a later score.
+- No em dash and no en dash in any file. Short plain sentences in comments and docs.
+- C: C99, clean with TinyCC -Wall -Werror and with clang -Wextra -Wswitch-enum. Check every allocation and every size sum. Bound every input. Exit 2 = bad arguments or bad input, 3 = tool failure (memory, read, write). Messages go to standard error, one line. Tests are in C. Write the test first and see it fail.
+- errand-lang: write the laws first (def lawNAME : Path TYPE LHS RHS := refl), below the definitions that they name, on the most precise type that fits. See the refusal, then write the code. Never weaken a law.
+
+BUDGET
+A hook stops you after roughly 6 to 8 tool calls or near 110k tokens of context. So put independent reads in one message, read only what is named here, write the source files early, and use one call for each build. If you cannot finish, that is normal: write /Users/oobi/Documents/repair-lang-work/s14-fix/build/[[name]]-round-[[round]]-CLAUDE13-1225-HANDOFF.md (what works, the exact error, the next step) and return status partial. A new agent continues from your files. Return done only if the last build and test run passed, and say in checks which command ran and what it printed. Do not claim a check that you did not run.
+
+[[formats]]
+
+[[spec]]
+
+[[before]]

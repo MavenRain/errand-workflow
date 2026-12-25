@@ -1,0 +1,36 @@
+[
+  {
+    "name": "the changed prompt is expected, same",
+    "args": { "part": "a" },
+    "replies": {
+      "(no label)": ["one"],
+      "check:a": ["yes"],
+      "count": [{ "reject": "no count" }],
+      "workflow:child-one": [1],
+      "workflow:/flows/child-two.js": [2]
+    },
+    "expect": [
+      { "what": "prompt", "where": "count, call 1, character 6", "original": "Count the words.", "port": "Count all words." }
+    ]
+  },
+  {
+    "name": "two replies that no run uses, same",
+    "args": { "part": "a" },
+    "replies": { "(no label)": ["one"], "check:a": ["yes", "later"], "count": [2], "never": [3] },
+    "expect": [
+      { "what": "prompt", "where": "count, call 1, character 6", "original": "Count the words.", "port": "Count all words." }
+    ]
+  },
+  {
+    "name": "both stop, same",
+    "replies": {}
+  },
+  {
+    "name": "wrong on purpose: one difference left, one entry not seen",
+    "args": { "part": "a" },
+    "replies": { "(no label)": ["one"], "count": [{ "reject": "no count" }] },
+    "expect": [
+      { "what": "log", "where": "sorted lines, character 2", "original": "part a", "port": "agent count failed: no count" }
+    ]
+  }
+]

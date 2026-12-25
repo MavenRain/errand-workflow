@@ -1,0 +1,77 @@
+-- Checks print.lang and its laws, and changes one word of it for each law. langc run test/print-mutants.lang main
+-- Entries: checks (the three files), values (print-laws), steps (print-step-laws), main (all of it).
+import "run.lang" (Ran, onInt, job, every, lib, all, check)
+import "mutants.lang" (Mutant, quietly, told, tidy, after)
+
+def checked : Script ExitCode := all (map check ["print.lang", "test/print-laws.lang", "test/print-step-laws.lang"])
+def dir : Text -> Bytes := fun (rel : Text) => lib "build/mutant-print/{rel}"
+def modules : List Bytes := map (fun (m : Text) => lib "{m}.lang") ["flow", "sets", "read", "prompt", "runtime", "print"]
+def tryIn : Text -> Mutant -> Script Bool := fun (laws : Text) (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", dir "test"], cons b"/bin/cp" (listAppend modules [dir ""]), [b"/bin/cp", lib "test/{laws}.lang", dir "test"], [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), dir "{first (first m)}.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", dir "test/{laws}.lang"]) (told (second (first m))))
+
+def inPrint : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "print" l) (pair old new)
+-- CAP is replaced in one more part of the program.
+def capToo : Text -> Text -> Mutant := fun (l old : Text) => inPrint l old "withCap (whole e \"cap\") ({old})"
+def valueMutants : List Mutant := [
+  inPrint "lawData" "\"...$10 of$\"" "\"..$10 of$\"",
+  inPrint "lawRecords" "\"$record rows$\"" "\"$list rows$\"",
+  inPrint "lawLong" "(natToInt (textLen t)) 80)" "(natToInt (textLen t)) 81)",
+  inPrint "lawArgs" "(textEq x \"run\") \"wfRun\"" "(textEq x \"run\") \"run\"",
+  inPrint "lawOps" "Math.ceil(" "Math.floor(",
+  inPrint "lawParen" "$7 a$ - $8 b$" "$7 a$ - $7 b$",
+  inPrint "lawAddRight" "$7 a$ + $8 b$" "$7 a$ + $7 b$",
+  inPrint "lawAddRight" "wfSum + $8 by$" "wfSum + $7 by$",
+  inPrint "lawOrAnd" "\" || \" 3" "\" || \" 2",
+  inPrint "lawNull" "\" == null\"" "\" === null\"",
+  inPrint "lawOver" "$arrow by$, -1" "$arrow by$, 1",
+  inPrint "lawArrow" "=> (\{t})\"" "=> \{t}\"",
+  inPrint "lawLists" ".at($0 at$) ?? null)" ".at($0 at$))",
+  inPrint "lawWords" "\"wfTail($0 of$" "\"wfHead($0 of$",
+  inPrint "lawBreak" "(intLt 1 (natToInt (textLen t))) t" "(intLt 1 (natToInt (textLen t))) c",
+  inPrint "lawText" "paren 8 j" "paren 7 j",
+  inPrint "lawFile" "(isNone ts) \"\" \"(\{recordJs" "(isNone ts) \"()\" \"(\{recordJs",
+  pair (pair "read" "lawQuote") (pair "\"\\\\u2028\"" "\"\\\\u2029\""),
+  inPrint "lawRunCopy" "boolOr (isRun (bare e)) (boolNot" "boolOr (isRun (part e \"e\")) (boolNot",
+  inPrint "lawRunCopy" "(plainJs \"(\\\{ ...wfRun })\")" "(plainJs \"wfRun\")",
+  inPrint "lawData" "$key name$: $sure value$" "$key name$: $0 value$",
+  inPrint "lawRecords" "listJs (partsJs (orNull p) e key pad) pad" "listJs (partsJs p e key pad) pad",
+  inPrint "lawOver" ".map($surearrow by$)" ".map($arrow by$)",
+  inPrint "lawArrow" "=> [$0 key$, $sure value$]" "=> [$0 key$, $0 value$]",
+  inPrint "lawLists" ".includes($sure item$)" ".includes($0 item$)",
+  inPrint "lawMissing" "\"choose\", \"orElse\"] (kind (bare e))" "\"choose\"] (kind (bare e))"
+]
+def stepMutants : List Mutant := [
+  inPrint "lawKindsPrint" "pair \"workflow\" metaJs" "pair \"flow\" metaJs",
+  inPrint "lawSteps" "\"phase($quote title$);\"" "\"phase($quote title$)\"",
+  inPrint "lawRounds" "$text x$ <= $int cap$" "$text x$ < $int cap$",
+  inPrint "lawAsk" "\"wfStart(\" \"wfAsk(\"" "\"wfAsk(\" \"wfStart(\"",
+  inPrint "lawLabelSnapshot" "(nodesOf l)" "(items l \"empty\")",
+  inPrint "lawReadsRun" "(listGet (names e \"names\") 0)" "(listGet (names e \"names\") 1)",
+  inPrint "lawLabelLiteral" "pair \"\" (p l pad)" "pair \"\" (textReplace \"wfRun\" \"run\" (p l pad))",
+  inPrint "lawShare" "put \"wfCap\"" "put \"wfMax\"",
+  inPrint "lawPar" "] = await parallel(" "] = await pipeline(",
+  inPrint "lawFanOut" "($params item$) => async" "($text item$) => async",
+  inPrint "lawPipe" "\"\" \"wf1\"" "\"\" \"\"",
+  inPrint "lawHelper" "= await $text helper$(" "= $text helper$(",
+  inPrint "lawSchema" "pair \"int\" \"integer\"" "pair \"int\" \"number\"",
+  inPrint "lawMeta" "said \"detail\"" "said \"details\"",
+  inPrint "lawUsed" "clip head mark:wfClip" "clip mark:wfClip",
+  inPrint "lawClipUse" "clip tail:wfTail" "clip tail:wfHead",
+  inPrint "lawSmall" "wfArgs(argsSchema, args)" "args",
+  inPrint "lawFiles" "(slots) => " "slots => ",
+  inPrint "lawFiles" "boolIf (prSame (second s) t) (first s) rest) \"argsSchema\"" "boolIf (prSame t t) (first s) rest) \"argsSchema\"",
+  inPrint "lawSlotNames" "textConcat \"slots\" (dot x)" "textConcat \"slots.\" x",
+  inPrint "lawSmall" "withCap (whole e \"cap\") (runtimeJs (usesOf e))" "runtimeJs (usesOf e)",
+  capToo "lawFiles" "map (promptJs fs) (filesOf e)",
+  capToo "lawCapOnly" "[p e \"\"]",
+  capToo "lawCapOnly" "[constJs (pair \"argsSchema\" (closed (part e \"args\")))]",
+  capToo "lawCapOnly" "map constJs (schemasOf e)",
+  capToo "lawCapOnly" "printAll (fun (s : Flow) => p s \"\") (items e \"body\")",
+  capToo "lawCapOnly" "[lastLine path]"
+]
+def onValues : Script ExitCode := tidy (dir "") (every Mutant (tryIn "print-laws") valueMutants)
+def onSteps : Script ExitCode := tidy (dir "") (every Mutant (tryIn "print-step-laws") stepMutants)
+
+def checks : Entry := entryOf 4000000 0 checked onInt
+def values : Entry := entryOf 4000000 0 onValues onInt
+def steps : Entry := entryOf 4000000 0 onSteps onInt
+def main : Entry := entryOf 4000000 0 (after checked (after onValues onSteps)) onInt

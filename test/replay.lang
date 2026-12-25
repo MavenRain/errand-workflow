@@ -1,0 +1,66 @@
+-- Local replay of the checked-in examples only. Use after test/ports.lang or the fast gate.
+-- Node executes the example bodies. The host provides planned replies and no connection to a live agent.
+import "../compare/harness.lang" (JsText, side)
+import "../compare/split.lang" (plain)
+import "../compare/build.lang" (swapOnce, Made, Complaint)
+import "../runtime.lang" (runtimeJs, withCap)
+import "compare-files.lang" (root, bad, report, withText, written)
+import "ports.lang" (portNames)
+import "selftest-cases.lang" (valueCases, stepCases)
+import "run.lang" (onInt, ended, inOrder, every)
+
+-- Validate the planned, non-null agent replies with the same checker used at workflow boundaries.
+def audit : JsText := textReplace "    return reply;" (textJoin "\n" [
+  "    if (schema && reply != null) \{",
+  "      const fault = wfFault(schema, reply, scenario.name + ' / ' + label);",
+  "      if (fault) problems.add(fault);",
+  "    }",
+  "    return reply;"])
+  (textReplace "pairText(options, true)," "pairText(options, true), options?.schema,"
+    (textReplace "(label, prompt, options) =>" "(label, prompt, options, schema) =>" side))
+def copies : JsText -> JsText -> Int := fun (part body : JsText) => intSub (natToInt (listLen (textSplit part body))) 1
+def lawReplySchema : Path (List Int) (map (fun (part : JsText) => copies part audit) ["(label, prompt, options, schema) =>", "options?.schema,", "if (schema && reply != null)", "wfFault(schema, reply,", "throw new Error(reply.reject);", "return reply;"]) [1, 1, 1, 1, 1, 1] := refl
+
+def selfGuard : Nat -> JsText := fun (n : Nat) => "result.count === {intToText (natToInt n)} && result.failed.length === 1 && result.failed[0].name === 'wrong on purpose'"
+def lawSelfGuard : Path JsText (selfGuard 2) "result.count === 2 && result.failed.length === 1 && result.failed[0].name === 'wrong on purpose'" := refl
+def afterWrite : Script Bool -> Script Bool -> Script Bool := fun (saved launch : Script Bool) => scriptBind Bool Bool saved (fun (ok : Bool) => boolIf ok launch (scriptPure Bool false))
+def lawSkipStale : Path (List (Script Bool)) (map (fun (ok : Bool) => afterWrite (scriptPure Bool ok) (bad "node")) [true, false]) [bad "node", scriptPure Bool false] := refl
+
+-- All inputs are trusted local fixtures. A job rejection produces a null in that slot, including in a pipeline.
+def host : JsText := textJoin "\n" [
+  "const problems = new Set();",
+  "const forbidden = () => \{ problems.add('unexpected host call'); throw new Error('no live calls'); };",
+  "const parallel = (jobs) => Promise.all(jobs.map((job) => Promise.resolve().then(job).catch(() => null)));",
+  "const pipeline = (xs, ...stages) => parallel(xs.map((x, i) => async () => \{",
+  "  let value = x;",
+  "  for (const stage of stages) value = await stage(value, x, i);",
+  "  return value;",
+  "}));",
+  "const quiet = () => \{};",
+  "const budget = \{ total: null, spent: () => 0, remaining: () => Infinity };",
+  "run(\{}, forbidden, forbidden, parallel, pipeline, quiet, quiet, budget).then((result) => \{"]
+def rows : JsText := textJoin "\n" [
+  "  const failures = result.rows.filter((r) => !(r.same ?? r.good));",
+  "  const unexpected = failures.filter((r) => !('good' in result) || r.name !== 'wrong on purpose');",
+  "  if ('good' in result && !failures.some((r) => r.name === 'wrong on purpose')) problems.add('missing failing control');",
+  "  console.error(JSON.stringify(\{ count: result.rows.length, problems: [...problems], unexpected }));",
+  "  if (!result.rows.length || problems.size || unexpected.length) process.exitCode = 1;",
+  "});"]
+
+def selfReport : Nat -> JsText := fun (n : Nat) => textJoin "\n" [
+  "  console.error(JSON.stringify(result));",
+  "  if (problems.size || !({selfGuard n})) process.exitCode = 1;",
+  "});"]
+
+def execute : Text -> Text -> JsText -> JsText -> Script Bool := fun (dir name : Text) (body finish : JsText) => (fun (out : Text) =>
+  afterWrite (written out (textJoin "\n" [body, host, finish])) (report name ["/usr/bin/env", "node", out])) "{dir}/{name}.replay.cjs"
+def replay : Text -> Text -> Script Bool := fun (dir name : Text) => withText "{dir}/{name}.js" (fun (t : Text) =>
+  either bad (fun (js : JsText) => execute dir name (textJoin "\n" [textJoin "\n" (withCap 56 (runtimeJs nil)), plain js]) rows) (swapOnce side audit t))
+def self : Text -> Text -> Nat -> Script Bool := fun (dir name : Text) (n : Nat) => withText "{root}/test/{name}.js" (fun (js : JsText) =>
+  execute dir name (plain js) (selfReport n))
+def examples : Text -> Text -> Script Bool := fun (dir prefix : Text) => inOrder [
+  self dir "selftest" (listLen valueCases),
+  self dir "selftest-steps" (listLen stepCases),
+  every Text (fun (name : Text) => replay dir "{prefix}{name}") (listAppend portNames ["agents"])]
+def main : Entry := entryOf 40000000 0 (ended (examples "{root}/build/ports" "")) onInt
+def gate : Entry := entryOf 40000000 0 (ended (examples "{root}/build/gate" "compare-")) onInt

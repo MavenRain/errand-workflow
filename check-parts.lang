@@ -1,0 +1,51 @@
+-- How the checker goes from a node to its parts: class (C37), types, a list of steps (C16), a function body (C15).
+-- design/11-check-laws.md sections 7, 8 and 10.
+import "flow.lang" (Complaint, Flow, Name, Ty, tNever)
+import "read.lang" (classOf, has, items, kind, lazyIf, makerOf, member, part, txt)
+import "sets.lang" (schemaKeys)
+import "types.lang" (joinTy)
+import "narrow.lang" (ends)
+import "check-base.lang" (Check, Ctx, Narrowed, Out, Var, badKeys, clean, csOf, ctxOf, donesIn, gives, inPlace, leftFold, narrowedIn, narrowedOf, noTypes, outOf, placeOf, quiet, scopeOf, told, toldIf, tyIn, varsIn, varsOf, want, withVars)
+
+-- C37 with its HINT.
+def hints : List (Prod Name Text) := [pair "put" "write put \"NAME\" VALUE", pair "branch" "write branch \"NAME\" [STEPS]", pair "stage" "write stage \"NAME\" [STEPS]", pair "field" "write need \"NAME\" TYPE", pair "title" "write title \"NAME\" \"\"", pair "target" "write byPath \"PATH\"", pair "type" "write a type, such as tText", pair "program" "write workflow NAME WHAT TITLES ARGS STEPS"]
+def hintOf : Name -> Flow -> Text := fun (wanted : Name) (e : Flow) => fold (fun (p : Prod Bool Text) (rest : Text) => boolIf (first p) (second p) rest) (fold (fun (p : Prod Name Text) (rest : Text) => boolIf (textEq (first p) wanted) (second p) rest) "" hints) (map (fun (p : Prod Bool Text) => pair (boolAnd (textEq wanted "value") (first p)) (second p)) [
+  pair (textEq (kind e) "keep") "to filter a list use keepIf",
+  pair (member ["ask", "val", "set", "fanOut", "pipe", "call", "child"] (kind e)) "write it as a step of its own, then use v \"{txt e "x"}\"",
+  pair (textEq (classOf e) "step") "write it as a step of its own",
+  pair (member ["put", "spread"] (classOf e)) "write obj [...] around it"])
+def stepHint : Name -> Flow -> Text := fun (wanted : Name) (e : Flow) => boolIf (boolAnd (textEq wanted "step") (textEq (classOf e) "value")) "give it a name with val, or return it with done" (hintOf wanted e)
+def misplaced : Ctx -> Name -> Flow -> List Complaint := fun (c : Ctx) (wanted : Name) (e : Flow) => told c (textJoin "; " (filter (fun (t : Text) => boolNot (textEq t "")) [textConcat (boolIf (textEq (classOf e) "") "this Json value is no node" "{makerOf e} is a {classOf e}") ", but a {wanted} is necessary here", stepHint wanted e]))
+-- The first class is the one that the text names.
+def inClass : List Name -> Check -> Check := fun (cs : List Name) (check : Check) (e : Flow) (c : Ctx) => lazyIf Out (member cs (classOf e)) (fun (_ : Unit) => check e c) (fun (_ : Unit) => gives c (misplaced c (option "" (fun (n : Name) => n) (listGet cs 0)) e) tNever)
+
+-- C39 for the keys of schemaKey, C40 for a type that has no items.
+def keyFaults : Ctx -> Name -> Ty -> List Complaint := fun (c : Ctx) (x : Name) (t : Ty) => bind (filter (fun (k : Name) => boolNot (member schemaKeys k)) (map (fun (p : Flow) => txt p "name") (items t "more"))) (fun (k : Name) => told c "{x} has the schema key {k}, but schemaKey takes only {textJoin ", " schemaKeys}; say the rest with the type")
+def emptyType : Ctx -> Name -> Ty -> Name -> Text -> List Complaint := fun (c : Ctx) (x : Name) (t : Ty) (key : Name) (what : Text) => toldIf (boolAnd (has t key) (fold (fun (_ : Ty) (_ : Bool) => false) true (items t key))) c "{x} has a {what}"
+-- A type: C37, C25, C39, C40 and the C4 for a phase title. The Name is the field that holds the type.
+def typeFaultsFor : Bool -> Ctx -> Name -> Ty -> List Complaint := fun (external : Bool) (c : Ctx) => fold (fun (again : Name -> Ty -> List Complaint) (x : Name) (t : Ty) => lazyIf (List Complaint) (textEq (classOf t) "type") (fun (_ : Unit) => listAppend (keyFaults c x t) (fold (fun (p : Prod Name (Unit -> List Complaint)) (rest : Unit -> List Complaint) => boolIf (textEq (first p) (kind t)) (second p) rest) (fun (_ : Unit) => boolIf (has t "of") (again x (part t "of")) quiet) [
+  pair "never" (fun (_ : Unit) => toldIf external c "{x} has type tNever, which cannot describe input; use a value type"),
+  pair "phase" (fun (_ : Unit) => told c "{x} is a phase title, but text is necessary"),
+  pair "text" (fun (_ : Unit) => emptyType c x t "enum" "tEnum with no texts; write at least one text"),
+  pair "either" (fun (_ : Unit) => listAppend (emptyType c x t "items" "tEither with no types; write at least one type") (listAppend (toldIf (fold (fun (u : Ty) (rest : Bool) => boolOr (member ["null", "maybe"] (kind u)) rest) false (items t "items")) c "{x} has null inside tEither; use tMaybe around the tEither") (bind (items t "items") (again x)))),
+  pair "object" (fun (_ : Unit) => listAppend (badKeys c (map (fun (f : Flow) => txt f "name") (items t "fields"))) (bind (items t "fields") (fun (f : Flow) => lazyIf (List Complaint) (textEq (classOf f) "field") (fun (_ : Unit) => again (txt f "name") (part f "ty")) (fun (_ : Unit) => misplaced c "field" f))))] unit)) (fun (_ : Unit) => misplaced c "type" t)) (fun (_ : Name) (_ : Ty) => told c "the nesting is deeper than 64") 64
+def typeFaults : Ctx -> Name -> Ty -> List Complaint := typeFaultsFor false
+def schemaFaults : Ctx -> Name -> Ty -> List Complaint := typeFaultsFor true
+
+-- A value that must fit a type.
+def valueOf : Check -> Ty -> Flow -> Ctx -> Out := fun (check : Check) (t : Ty) (e : Flow) (c : Ctx) => (fun (o : Out) => (fun (cs : List Complaint) => gives c cs (tyIn o)) (listAppend (csOf o) (boolIf (clean (csOf o)) (want c t e (tyIn o)) quiet))) (inClass ["value"] check e c)
+
+-- The place of a step: its kind and its name.
+def stepWord : Flow -> Text := fun (e : Flow) => boolIf (textEq "" (txt e "x")) (kind e) "{kind e} {txt e "x"}"
+-- A branch or a stage. A wrong node there is no step of the place, so its C37 stands at the par or the pipe.
+def ownPlace : Name -> Check -> Check := fun (cl : Name) (check : Check) => inClass [cl] (fun (e : Flow) (c : Ctx) => check e (inPlace (stepWord e) c))
+def goOn : Ctx -> Out -> Ctx := fun (c : Ctx) (o : Out) => ctxOf (placeOf c) (scopeOf c) (varsIn o) (narrowedIn o)
+-- The steps in their order. The Text is the step that ends the list, "" as long as there is none (C16).
+def Going : Type 0 := Prod Text Out
+def afterEnd : Ctx -> Text -> List Complaint := fun (c : Ctx) (ended : Text) => toldIf (boolNot (textEq ended "")) (inPlace ended c) "the steps after {ended} never run"
+def oneStep : Check -> Ctx -> Prod Bool Going -> Flow -> Prod Bool Going := fun (check : Check) (c : Ctx) (s : Prod Bool Going) (e : Flow) => (fun (before : Out) (ended : Text) => (fun (o : Out) => pair (boolOr (first s) (boolNot (textEq ended ""))) (pair (boolIf (textEq ended "") (boolIf (ends [e]) (stepWord e) "") ended) (outOf (listAppend (csOf before) (listAppend (boolIf (first s) quiet (afterEnd c ended)) (csOf o))) tNever (varsIn o) (narrowedIn o) (listAppend (donesIn before) (donesIn o))))) (lazyIf Out (textEq (classOf e) "step") (fun (_ : Unit) => check e (inPlace (stepWord e) (goOn c before))) (fun (_ : Unit) => gives (goOn c before) (misplaced c "step" e) tNever))) (second (second s)) (first (second s))
+def steps : Check -> List Flow -> Ctx -> Out := fun (check : Check) (ss : List Flow) (c : Ctx) => second (second (leftFold Flow (Prod Bool Going) (oneStep check c) (pair false (pair "" (gives c quiet tNever))) ss))
+
+-- A function body. The Text is the part of the place that it adds, or "". Outer variables cannot be set in it.
+def fixed : List Var -> List Var := fun (vs : List Var) => map (fun (w : Var) => pair (first w) (pair false (second (second w)))) (filter (fun (w : Var) => boolNot (member ["wf top", "wf rounds"] (first w))) vs)
+def fnBody : Check -> Text -> List Var -> List Flow -> Ctx -> Out := fun (check : Check) (w : Text) (new : List Var) (ss : List Flow) (c : Ctx) => (fun (inner : Ctx) => (fun (o : Out) => (fun (cs : List Complaint) => gives c cs (fold joinTy tNever (donesIn o))) (listAppend (csOf o) (toldIf (boolNot (ends ss)) inner "the last step must be done"))) (steps check ss inner)) (withVars new ((fun (d : Ctx) => ctxOf (placeOf d) (scopeOf d) (fixed (varsOf d)) (narrowedOf d)) (boolIf (textEq w "") c (inPlace w c))))

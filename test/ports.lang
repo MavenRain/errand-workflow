@@ -1,0 +1,34 @@
+-- Generates the three ports, the two self-tests and the agents program, gives each file to node --check,
+-- and makes the comparison files for the main session in build/ports: langc run test/ports.lang main
+-- Nothing here starts a workflow. node reads a copy without the export, in build/ports/check.
+import "run.lang" (onInt, every, inOrder, ended)
+import "../compare/split.lang" (plain)
+import "compare-files.lang" (report, root, tool, withText, written)
+
+def ports : Text := "{root}/build/ports"
+
+-- The folder of a port below examples/.
+def PortName : Type 0 := Text
+def portNames : List PortName := ["repair-fix-build", "review-no-rust", "depot-check"]
+
+-- The arguments of langc run which make a file, and the file.
+def Made : Type 0 := Prod (List Text) Text
+def madeFiles : List Made := listAppend (map (fun (p : PortName) => pair ["{root}/examples/{p}/flow.lang", "main"] "{root}/examples/{p}/flow.js") portNames) [
+  pair ["{root}/test/selftest.lang", "main"] "{root}/test/selftest.js",
+  pair ["{root}/test/selftest.lang", "steps", "{root}/test/selftest-steps.js"] "{root}/test/selftest-steps.js",
+  pair ["{root}/test/agents.lang", "main"] "{root}/test/agents.js"]
+
+def flatName : Text -> Text := fun (f : Text) => textReplace "/" "_" (textReplace "{root}/" "" f)
+def lawFlatName : Path Text (flatName "{root}/examples/a/flow.js") "examples_a_flow.js" := refl
+
+def syntax : Text -> Script Bool := fun (f : Text) => withText f (fun (t : Text) => (fun (copy : Text) => inOrder [written copy (plain t), report "node --check {flatName f}" ["/usr/bin/env", "node", "--check", copy]]) "{ports}/check/{flatName f}")
+def make : Made -> Script Bool := fun (m : Made) => inOrder [report "make" (listAppend ["/Users/oobi/.local/bin/langc", "run"] (first m)), syntax (second m)]
+
+def compared : PortName -> Script Bool := fun (p : PortName) => (fun (dir out : Text) => inOrder [report "compare {p}" (tool ["main", "{dir}/original.js", "{dir}/flow.js", "{dir}/cases.json", out]), syntax out]) "{root}/examples/{p}" "{ports}/{p}.js"
+def agentsAlone : Script Bool := inOrder [report "compare agents, alone" (tool ["alone", "{root}/test/agents.js", "{root}/test/agents.json", "{ports}/agents.js"]), syntax "{ports}/agents.js"]
+
+def folders : Script Bool := report "folders" ["/bin/mkdir", "-p", "{ports}/check"]
+-- The exit code is 1 when a step was bad; the steps after it are done.
+def generate : Entry := entryOf 20000000 0 (ended (inOrder [folders, every Made make madeFiles])) onInt
+def compare : Entry := entryOf 20000000 0 (ended (inOrder [folders, every PortName compared portNames, agentsAlone])) onInt
+def main : Entry := entryOf 20000000 0 (ended (inOrder [folders, every Made make madeFiles, every PortName compared portNames, agentsAlone])) onInt

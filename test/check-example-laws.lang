@@ -1,0 +1,13 @@
+-- The example review-no-rust gives no complaint. Each text here is short, but it has the slots of the real file.
+-- test/check-example.lang does the same with the real files.
+import "../flow.lang" (Complaint, Files, Name)
+import "../check.lang" (complaints)
+import "../examples/review-no-rust/flow.lang" (flow)
+
+def FileText : Type 0 := Prod Name Text
+def texts : List FileText := [pair "change.txt" "The change.", pair "tools.txt" "The tools.", pair "checks.txt" "The checks.", pair "group1.txt" "One.", pair "group2.txt" "Two.", pair "group3.txt" "Three.", pair "group4.txt" "Four.",
+  pair "review.txt" "Review.\n\n[[change]]\n\n[[group]]\n\n[[checks]]\n\n[[tools]]\n", pair "verify.txt" "Refute.\n\n[[change]]\n\nFINDINGS:\n[[findings]]\n\n[[tools]]\n"]
+def filesBut : Name -> Files := fun (left : Name) => fold (fun (t : FileText) (fs : Files) => boolIf (textEq (first t) left) fs (mapInsert fs (first t) (second t))) mapEmpty texts
+def lawClean : Path (List Complaint) (complaints (filesBut "") flow) nil := refl
+-- The checker reads the files: without one of them, each prompt that uses it tells so.
+def lawNoTools : Path (List Complaint) (complaints (filesBut "tools.txt") flow) ["fanOut reviews > ask review: there is no prompt file tools.txt", "fanOut checked > ask verdict: there is no prompt file tools.txt"] := refl

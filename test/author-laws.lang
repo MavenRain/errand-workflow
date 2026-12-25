@@ -1,0 +1,19 @@
+-- Laws of the checker for what a new author wrote first: prompt file names, schemaKey in args, splitOn.
+import "../flow.lang"
+import "../check.lang" (complaints)
+
+def disk : Files := mapInsert (mapInsert mapEmpty "a-b.txt" "x") "B.txt" "x"
+def fileIn : Name -> List Complaint := fun (n : Name) => complaints disk (workflow "w" "test" nil noArgs [val "x" (file n nil), done (v "x")])
+def notPermitted : Name -> Complaint := fun (n : Name) => "val x: the prompt file name {n} is not permitted; use letters, digits, - and _ before .txt, without a folder"
+def lawFileRule : Path (List (List Complaint)) (map fileIn ["a-b.txt", "B.txt", "a_b.txt", "prompts/a.txt", "a.md"]) [nil, nil, ["val x: there is no prompt file a_b.txt"], [notPermitted "prompts/a.txt"], [notPermitted "a.md"]] := refl
+
+def low : Ty -> Ty := schemaKey "minimum" (jsonInt 1)
+def argsOf : Ty -> List Complaint := fun (t : Ty) => complaints disk (workflow "w" "test" nil t [done noValue])
+def typeOnly : Name -> Complaint := fun (n : Name) => "workflow: args.{n} has the schema key minimum, but args are checked for their type only; use maxOf or when in the program"
+def lawArgKeys : Path (List (List Complaint)) (map argsOf [tObj [need "n" (low tInt)], tObj [need "xs" (tList (closed (tObj [need "n" (low tInt)])))], tObj [need "n" tInt]]) [[typeOnly "n"], [typeOnly "xs"], nil] := refl
+
+def splitBy : Text -> List Complaint := fun (sep : Text) => complaints disk (workflow "w" "test" nil noArgs [val "x" (splitOn sep (lit "a")), done (v "x")])
+-- The args type itself, a key two times, and a key deep in a type.
+def lawDeepKeys : Path (List (List Complaint)) (map argsOf [low (tObj nil), tObj [need "o" (tObj [need "n" (low tInt), opt "m" (tMaybe (low tInt))])], tObj [need "e" (tEither [tText, tMap (low tInt)])]]) [["workflow: args has the schema key minimum, but args are checked for their type only; use maxOf or when in the program"], [typeOnly "o"], [typeOnly "e"]] := refl
+
+def lawSplit : Path (List (List Complaint)) (map splitBy ["", ","]) [["val x: the separator of splitOn is empty; write at least one character"], nil] := refl

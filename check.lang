@@ -1,0 +1,60 @@
+-- The checker: complaints FILES PROGRAM gives one line for each fault, and nil for a good program (design/10-check.md).
+-- The rules are in check-values.lang, check-lists.lang, check-steps.lang and check-agents.lang; here is their table.
+import "flow.lang" (Complaint, Files, Flow, Name, Ty, closed, tAny, tBool, tEither, tInt, tList, tMap, tNever, tNull, tNumber, tObj, tText, wfField, wfNode)
+import "read.lang" (items, kind, member, nameOf, nodesOf, optOf, part, txt)
+import "types.lang" (accepts, canBeNull, checkedType, joinTy, orNull, withoutNull)
+import "prompt.lang" (derivedNames)
+import "check-base.lang" (Check, CheckRule, Ctx, Out, Var, csOf, ctxOf, gives, newVar, tShown, told, toldIf, wantShown)
+import "check-parts.lang" (inClass)
+import "check-values.lang" (always, byTypes, gets, itemOf, numberOf, ruleBudget, ruleFile, ruleFill, ruleGet, ruleGiven, ruleListOf, ruleLit, ruleLook, ruleObj, ruleOf, rulePut, ruleSpread, ruleTable, ruleTrust, ruleV, simple, unlessNever)
+import "check-lists.lang" (ruleAll, ruleChoose, ruleClip, ruleDivUp, ruleEachDo, ruleHasItem, ruleJson, ruleMapOf, ruleModOf, ruleOp, ruleOrElse, ruleOver, ruleShards, ruleSlice)
+import "check-steps.lang" (ruleBody, ruleCall, ruleDone, ruleFanOut, ruleHelper, ruleInTurn, ruleKeep, ruleLog, ruleNum, rulePar, rulePipe, ruleRounds, ruleSet, ruleStartPhase, ruleStop, ruleVal, ruleWhen)
+import "check-agents.lang" (ruleAsk, ruleChild, ruleTitle, ruleWorkflow)
+
+-- The values that need only the types of their parts.
+def tCounted : Ty := tEither [tList tAny, tText]
+def ruleBest : CheckRule := simple [pair "a" tNumber, pair "b" tNumber] (byTypes numberOf)
+def ruleNotNull : CheckRule := simple [pair "of" (tList tAny)] (byTypes (fun (ts : List Ty) => tList (withoutNull (itemOf (gets ts 0)))))
+-- The rows of a map or a table. The key "of" of both types is the type of the values.
+def ruleRowsOf : CheckRule := simple [pair "of" (tMap tAny)] (byTypes (fun (ts : List Ty) => unlessNever [gets ts 0] (tList (closed (tObj [wfField true "key" tText, wfField true "value" (part (gets ts 0) "of")])))))
+def ruleItemAt : CheckRule := simple [pair "of" (tList tAny), pair "at" tInt] (byTypes (fun (ts : List Ty) => unlessNever [gets ts 0] (orNull (itemOf (gets ts 0)))))
+def ruleAppend : CheckRule := simple [pair "a" (tList tAny), pair "b" (tList tAny)] (byTypes (fun (ts : List Ty) => unlessNever ts (tList (joinTy (itemOf (gets ts 0)) (itemOf (gets ts 1))))))
+-- A null in a joined list would give an empty text without a word, so notNull is necessary.
+def joined : Ctx -> Text -> Ty -> List Complaint := fun (c : Ctx) (xs : Text) (t : Ty) => boolIf (boolAnd (canBeNull t) (accepts tShown (withoutNull t))) (told c "an item of {xs} can be null here; put notNull around its list ({xs})") (wantShown c false "an item of {xs}" t)
+def ruleJoinWith : CheckRule := simple [pair "of" (tList tAny)] (fun (c : Ctx) (e : Flow) (ts : List Ty) => pair (joined c (nameOf (part e "of")) (itemOf (gets ts 0))) tText)
+def onText : Ty -> CheckRule := fun (t : Ty) => simple [pair "of" tText] (always t)
+-- JavaScript cuts a text at each half of a character when the separator is empty.
+def ruleSplitOn : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (o : Out) => gives c (listAppend (toldIf (textEq "" (txt e "sep")) c "the separator of splitOn is empty; write at least one character") (csOf o)) (tList tText)) (onText (tList tText) check e c)
+
+-- One row for each kind of wfKinds, in the same order.
+def checkRules : List (Prod Name CheckRule) := [
+  pair "lit" ruleLit, pair "num" ruleNum,pair "flag" (ruleOf tBool), pair "noValue" (ruleOf tNull),
+  pair "v" ruleV, pair "get" ruleGet, pair "trust" ruleTrust, pair "fill" ruleFill, pair "file" ruleFile,
+  pair "put" rulePut, pair "spread" ruleSpread, pair "obj" ruleObj, pair "table" ruleTable, pair "listOf" ruleListOf, pair "look" ruleLook,
+  pair "op" ruleOp, pair "allTrue" (ruleAll true), pair "anyTrue" (ruleAll false), pair "isNot" (simple [pair "of" tBool] (always tBool)),
+  pair "given" ruleGiven, pair "choose" ruleChoose, pair "orElse" ruleOrElse, pair "best" ruleBest, pair "divUp" ruleDivUp, pair "modOf" ruleModOf,
+  pair "over" ruleOver, pair "mapOf" ruleMapOf, pair "rowsOf" ruleRowsOf, pair "eachDo" ruleEachDo, pair "notNull" ruleNotNull, pair "countOf" (simple [pair "of" tCounted] (always tInt)),
+  pair "slice" ruleSlice, pair "itemAt" ruleItemAt, pair "append" ruleAppend, pair "hasItem" ruleHasItem, pair "shards" ruleShards,
+  pair "joinWith" ruleJoinWith, pair "splitOn" ruleSplitOn, pair "json" ruleJson, pair "clip" ruleClip,
+  pair "textFn" (onText tText), pair "hasText" (onText tBool), pair "hasCount" (onText tBool), pair "budget" ruleBudget,
+  pair "ask" ruleAsk, pair "val" ruleVal, pair "keep" ruleKeep, pair "set" ruleSet, pair "when" ruleWhen,
+  pair "rounds" ruleRounds, pair "stop" ruleStop, pair "done" ruleDone, pair "startPhase" ruleStartPhase, pair "log" ruleLog,
+  pair "par" rulePar, pair "branch" ruleBody, pair "fanOut" ruleFanOut, pair "inTurn" ruleInTurn, pair "pipe" rulePipe, pair "stage" ruleBody,
+  pair "helper" ruleHelper, pair "call" ruleCall, pair "child" ruleChild, pair "target" (ruleOf tNever), pair "title" ruleTitle, pair "workflow" ruleWorkflow]
+
+def tooDeep : Check := fun (_ : Flow) (c : Ctx) => gives c (told c "the nesting is deeper than 64") tNever
+def noRule : CheckRule := fun (_ : Check) => tooDeep
+-- A map, because the rule is found again for each node.
+def ruleMap : Map Text CheckRule := fold (fun (p : Prod Name CheckRule) (m : Map Text CheckRule) => mapInsert m (first p) (second p)) mapEmpty checkRules
+def ruleFor : Name -> CheckRule := fun (k : Name) => option noRule (fun (r : CheckRule) => r) (mapLookup ruleMap k)
+def step : Check -> Check := fun (again : Check) (e : Flow) (c : Ctx) => ruleFor (kind e) again e c
+
+-- run has the labels of dead agents and of dropped work, and the number of agents.
+def tRun : Ty := tObj [wfField true "dead" (tList tText), wfField true "dropped" (tList tText), wfField true "agents" tInt, wfField true "cap" tInt]
+def remarks : List Flow -> List Text := fun (ns : List Flow) => bind ns (fun (n : Flow) => option nil (fun (r : Flow) => ([txt r "text"])) (optOf n "remark"))
+-- derivedNames goes through its program two times. It gets a program with only the nodes and the fields that it reads.
+def derivedPart : Flow -> Flow := fun (n : Flow) => wfNode (kind n) (cons (pair "opts" (jsonArray (filter (fun (o : Json) => textEq (txt o "name") "schema") (items n "opts")))) (bind ["x", "name", "ty"] (fun (key : Name) => option nil (fun (j : Json) => ([pair key j])) (jsonField n key))))
+def derivedOnly : List Flow -> Flow := fun (ns : List Flow) => wfNode "eachDo" [pair "body" (jsonArray (map derivedPart (filter (fun (n : Flow) => member ["ask", "child", "file"] (kind n)) ns)))]
+def ctxFrom : Files -> Flow -> List Flow -> Ctx := fun (fs : Files) (e : Flow) (ns : List Flow) => ctxOf "" (pair (map (fun (t : Flow) => txt t "title") (items e "phases")) (pair fs (pair (remarks ns) (derivedNames fs (derivedOnly ns))))) [newVar "args" (closed (checkedType true (part e "args"))), newVar "run" (closed tRun)] nil
+def firstCtx : Files -> Flow -> Ctx := fun (fs : Files) (e : Flow) => ctxFrom fs e (nodesOf e)
+def complaints : Files -> Flow -> List Complaint := fun (fs : Files) (e : Flow) => csOf (inClass ["program"] (fold step tooDeep 64) e (firstCtx fs e))

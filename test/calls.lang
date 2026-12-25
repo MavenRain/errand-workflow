@@ -1,0 +1,39 @@
+-- Compares the options of each agent call of the three ports with the original script: label, phase, agent type, model, effort.
+-- langc run /ABS/test/calls.lang main      Each port must give "same options"; DIFFERENT shows both sides, and the exit code is 1.
+-- It reads the source text. The comparison files (ports.lang) compare the values of a run, with the schema and the prompt.
+import "run.lang" (ended, every, onInt, say)
+import "compare-files.lang" (withText)
+import "ports.lang" (PortName, portNames)
+import "../runtime.lang" (mentions)
+
+def Key : Type 0 := Text
+def Value : Type 0 := Text
+def CallText : Type 0 := Text
+def Options : Type 0 := List Value
+
+def keys : List Key := ["label", "phase", "agentType", "model", "effort"]
+def swap : Prod Text Text -> Value -> Value := fun (p : Prod Text Text) (t : Value) => textReplace (first p) (second p) t
+-- 'a' + x, "a" + x and `a$\{x}` get one form, without parentheses.
+def normal : Value -> Value := fun (t : Value) => swap (pair " + \"\"" "") (swap (pair "}" " + \"") (swap (pair "$\{" "\" + ") (swap (pair ")" "") (swap (pair "(" "") (swap (pair "`" "\"") (swap (pair "'" "\"") t))))))
+def upTo : Text -> Text -> Value := fun (by t : Text) => option "" (fun (x : Value) => x) (listGet (textSplit by t) 0)
+def optionsOf : CallText -> Options := fun (c : CallText) => map (fun (k : Key) => option "(missing)" (fun (after : Text) => normal (upTo "," after)) (listGet (textSplit "{k}: " c) 1)) keys
+def callsOf : Text -> List Options := fun (t : Text) => map optionsOf (filter (mentions "label: ") (textSplit "\n" t))
+-- A printed file has one option on each line.
+def portCalls : Text -> List Options := fun (t : Text) => callsOf (textReplace ",\n" ", " t)
+def shown : List Options -> Text := fun (os : List Options) => textJoin "\n" (map (textJoin " | ") os)
+def sameCalls : List Options -> List Options -> Bool := fun (a b : List Options) => boolAnd (textEq (shown a) (shown b)) (intLt 0 (natToInt (listLen a)))
+def verdict : PortName -> List Options -> List Options -> Text := fun (p : PortName) (a b : List Options) => (fun (n : Text) => boolIf (sameCalls a b) "{p}: {n} calls, same options\n{shown b}" "{p}: DIFFERENT\n{shown a}\nport:\n{shown b}") (intToText (natToInt (listLen a)))
+
+def lawNormal : Path (List Value) (map normal ["`a:$\{g.k}`", "'a:' + n + ':' + r", "`b:$\{i + 1}`", "\"b:\" + (i + 1)", "title"]) ["\"a:\" + g.k", "\"a:\" + n + \":\" + r", "\"b:\" + i + 1", "\"b:\" + i + 1", "title"] := refl
+def lawCalls : Path (Prod (List Options) (List Options)) (pair
+  (callsOf "x\n  \{ effort: 'high', model: 'opus', label: `a:$\{k}`, phase: 'P', agentType: 't', schema: S })\ny")
+  (portCalls "f(\{\n    label: \"a:\" + k,\n    phase: \"P\",\n    model: \"opus\",\n    schema: S,\n  })"))
+  (pair [["\"a:\" + k", "\"P\"", "\"t\"", "\"opus\"", "\"high\""]] [["\"a:\" + k", "\"P\"", "(missing)", "\"opus\"", "(missing)"]]) := refl
+def lawVerdict : Path (List Text) [verdict "p" [["a", "b"]] [["a", "b"]], verdict "p" [["a", "b"]] [["a", "c"]], verdict "p" nil nil] ["p: 1 calls, same options\na | b", "p: DIFFERENT\na | b\nport:\na | c", "p: DIFFERENT\n\nport:\n"] := refl
+
+-- No calls at all is a fault too: then the form of the source text changed.
+def lawSame : Path (List Bool) [sameCalls [["a", "b"]] [["a", "b"]], sameCalls [["a", "b"]] [["a", "c"]], sameCalls nil nil] [true, false, false] := refl
+
+def told : PortName -> List Options -> List Options -> Script Bool := fun (p : PortName) (a b : List Options) => scriptBind Unit Bool (say (verdict p a b)) (fun (_ : Unit) => scriptPure Bool (sameCalls a b))
+def compared : PortName -> Script Bool := fun (p : PortName) => (fun (dir : Text) => withText "{dir}/original.js" (fun (a : Text) => withText "{dir}/flow.js" (fun (b : Text) => told p (callsOf a) (portCalls b)))) "/Users/oobi/Documents/errand-workflow/examples/{p}"
+def main : Entry := entryOf 4000000 0 (ended (every PortName compared portNames)) onInt

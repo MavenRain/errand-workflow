@@ -1,0 +1,17 @@
+-- Laws of sets.lang: the closed sets and the tier table of design/10-check.md sections 1 and 2. The class table has its law in read-laws.lang.
+import "../flow.lang" (Name)
+import "../sets.lang"
+import "../read.lang" (member, isJsName)
+
+def Row : Type 0 := Prod Name (List Name)
+def ws : Text -> List Name := textSplit " "
+
+def lawSets : Path (List (List Name)) [models, efforts, agentTypes] [ws "opus sonnet", ws "low medium high xhigh", ws "wf-builder wf-reviewer wf-verifier wf-closer wf-mechanical"] := refl
+def lawTiers : Path (List Row) tiers [pair "builder" ["opus", "xhigh"], pair "finder" ["sonnet", "high"], pair "reviewer" ["opus", "xhigh"], pair "closer" ["sonnet", "high"], pair "verifier" ["opus", "xhigh"], pair "mechanical" ["opus", "medium"], pair "judge" ["opus", "xhigh"]] := refl
+def lawTierWords : Path (List Row) tierWords [pair "strong" (ws "verify refute adjudicat judge synth escalat fix build patch"), pair "finder" (ws "find lens hunt scan"), pair "reviewer" (ws "review audit critic"), pair "judge" (ws "judge synth escalat design plan panel arbit")] := refl
+
+-- Taken names: each is a JavaScript name, none is there twice, and the groups of the design are all there.
+def noNames : List Name := nil
+def twice : List Name -> List Name := fun (ns : List Name) => second (fold (fun (n : Name) (r : Prod (List Name) (List Name)) => pair (cons n (first r)) (boolIf (member (first r) n) (cons n (second r)) (second r))) (pair noNames noNames) ns)
+def lawTaken : Path (Prod (List Name) (List Name)) (pair (filter (fun (n : Name) => boolNot (isJsName n)) takenNames) (filter (fun (n : Name) => boolNot (member takenNames n)) (ws "await enum let static yield undefined NaN Infinity arguments eval agent args log phase parallel pipeline workflow budget meta run Math JSON Object Set Map Array String Number Error Promise"))) (pair nil nil) := refl
+def lawTakenOnce : Path (List Name) (twice takenNames) nil := refl

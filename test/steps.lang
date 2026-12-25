@@ -1,0 +1,46 @@
+-- Steps of a test program: each one gives one line, and one fault makes exit 1. For readme.lang and gate.lang.
+import "run.lang" (Ran, ran, say)
+
+def StepName : Type 0 := Text
+def Fault : Type 0 := Text
+-- A step that ran: none = it passed.
+def Checked : Type 0 := Prod StepName (Option Fault)
+
+def lineOf : Checked -> Text := fun (c : Checked) => option "ok   {first c}" (fun (f : Fault) => "FAIL {first c}\n{f}") (second c)
+def bad : Checked -> Bool := fun (c : Checked) => option false (fun (_ : Fault) => true) (second c)
+def count : (A : Type 0) -> List A -> Text := fun (A : Type 0) (xs : List A) => intToText (natToInt (listLen xs))
+def lastLine : List Checked -> Text := fun (cs : List Checked) => "{count Checked cs} steps, {count Checked (filter bad cs)} failed"
+
+-- The seconds and the text of a command that ran below /usr/bin/time -p.
+def Seconds : Type 0 := Text
+def Output : Type 0 := Prod Seconds Text
+def lastOfTexts : List Text -> Text := fun (ts : List Text) => option "" (fun (t : Text) => t) (fold (fun (x : Text) (rest : Option Text) => some (option x (fun (y : Text) => y) rest)) none ts)
+def firstLine : Text -> Text := fun (t : Text) => option "" (fun (x : Text) => x) (listGet (textSplit "\n" t) 0)
+def timedParts : Text -> List Text -> Output := fun (t : Text) (parts : List Text) => boolIf (intEq (natToInt (listLen parts)) 1) (pair "?" t) ((fun (end : Text) => (fun (before : Text) => pair (firstLine end) (textSlice before 1 (textLen before))) (textReplace "\nreal {end}" "" "\n{t}")) (lastOfTexts parts))
+def timed : Text -> Output := fun (t : Text) => timedParts t (textSplit "\nreal " "\n{t}")
+
+-- What a result must be. none = right.
+def Judge : Type 0 := Ran -> Option Fault
+def exitIs : Int -> Judge := fun (n : Int) (r : Ran) => option (some "no result: not started, too slow or too much output") (fun (p : Prod Nat Text) => boolIf (intEq (natToInt (first p)) n) none (some "exit {intToText (natToInt (first p))}, wanted {intToText n}\n{second p}")) r
+-- This exit code, and this part in the text. The last line can be without its line end.
+def textIn : Ran -> Text := fun (r : Ran) => option "" (fun (p : Prod Nat Text) => second p) r
+def has : Text -> Text -> Bool := fun (part t : Text) => option false (fun (_ : Nat) => true) (textFind part t)
+def exitSays : Int -> Text -> Judge := fun (n : Int) (part : Text) (r : Ran) => option (boolIf (has part "{textIn r}\n") none (some "the output does not have: {part}\n{textIn r}")) (fun (f : Fault) => some f) (exitIs n r)
+-- The output of a changed-word test: at least one law was seen to fail, and none was missed.
+-- "MISS:law" of check-mutants.lang is no fault when a second change made the same law fail; publish-mutants.lang has one try without a change.
+def seenLater : Text -> Text := fun (t : Text) => (fun (all : Text) => fold (fun (w rest : Text) => boolIf (boolAnd (textStartsWith "MISS:" w) (has " {textReplace "MISS:" "" w} " all)) (textReplace w "" rest) rest) (textReplace "MISS none (this must be ok): ok" "" t) (textSplit " " all)) " {textReplace "\n" " " t} "
+def missed : Text -> List Text := fun (t : Text) => filter (fun (l : Text) => boolOr (has "MISS" l) (has "no result" l)) (textSplit "\n" (seenLater t))
+def allSeen : Judge := fun (r : Ran) => (fun (t misses : Text) => option (boolIf (textEq misses "") (boolIf (has "seen to fail" t) none (some "no law was seen to fail\n{t}")) (some misses)) (fun (f : Fault) => some f) (exitIs 0 r)) (textIn r) (textJoin "\n" (missed (textIn r)))
+
+def andThen :(A : Type 0) -> Script A -> (A -> Script Checked) -> Script Checked := fun (A : Type 0) (s : Script A) (next : A -> Script Checked) => scriptBind A Checked s next
+def told : Checked -> Script Checked := fun (c : Checked) => scriptBind Unit Checked (say (lineOf c)) (fun (_ : Unit) => scriptPure Checked c)
+
+-- One command, at most 10 minutes and 4 MB of text. The judge sees the text without the times.
+def raw : List Text -> Script Ran := fun (c : List Text) => option (scriptPure Ran none) (fun (sp : CmdSpec) => scriptBind ProcResult Ran (procRun sp b"") (fun (r : ProcResult) => scriptPure Ran (ran r))) (cmdSpec (map textToBytes (listAppend ["/usr/bin/time", "-p"] c)) (durationOf 600000000000) 2000000 2000000)
+def judged : StepName -> Judge -> Ran -> Checked := fun (n : StepName) (j : Judge) (r : Ran) => (fun (o : Output) => pair "{n} ({first o} s)" (j (map (fun (p : Prod Nat Text) => pair (first p) (second o)) r))) (option (pair "?" "") (fun (p : Prod Nat Text) => timed (second p)) r)
+def command : StepName -> Judge -> List Text -> Script Checked := fun (n : StepName) (j : Judge) (c : List Text) => andThen Ran (raw c) (fun (r : Ran) => told (judged n j r))
+
+-- All steps in their order, then the last line and the exit code.
+def steps : List (Script Checked) -> Script (List Checked) := fun (ss : List (Script Checked)) => fold (fun (s : Script Checked) (rest : Script (List Checked)) => scriptBind Checked (List Checked) s (fun (c : Checked) => scriptBind (List Checked) (List Checked) rest (fun (cs : List Checked) => scriptPure (List Checked) (cons c cs)))) (scriptPure (List Checked) nil) ss
+def closing : Text -> List Checked -> Script ExitCode := fun (place : Text) (cs : List Checked) => scriptBind Unit ExitCode (say "{place}: {lastLine cs}") (fun (_ : Unit) => scriptPure ExitCode (boolIf (intEq (natToInt (listLen (filter bad cs))) 0) (exitCodeOf 0) (exitCodeOf 1)))
+def allSteps : Text -> List (Script Checked) -> Script ExitCode := fun (place : Text) (ss : List (Script Checked)) => scriptBind (List Checked) ExitCode (steps ss) (closing place)

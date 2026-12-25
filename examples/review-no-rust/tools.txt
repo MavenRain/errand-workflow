@@ -1,0 +1,12 @@
+HOW TO READ. Use the Read tool for files (offset and limit for a file over 150 lines). Each Bash call must be exactly one command of this form, with no pipe, no ';', no '&&', no '||', no environment prefix and no '$( )':
+  /Users/oobi/Documents/errand-lang/build/langc run /private/tmp/claude-501/s/646254277951/scratchpad/nrmain.lang VERB ARGS
+Verbs:
+  diff REPO            git status, changed Rust or Cargo files (want none), token block against HEAD, then git diff HEAD -U1. It shows only the LAST 420 lines, so use 'part' for files that are cut.
+  part REPO FILE...    the diff of only these files (last 260 lines of each)
+  old REPO PATH        the text of PATH at HEAD (last 400 lines)
+  log REPO PATH        the last 20 commits that changed PATH, with dates
+  search REPO PATTERN GLOB LIMIT    case-insensitive regex search in REPO. Quote PATTERN and GLOB. GLOB "*" means all files.
+  cites REPO           citations FILE:LINE of the changed files, and the line ranges that changed (slow)
+REPO is a bare folder name such as lien-lang; the folder is /Users/oobi/Documents/REPO. A call that moves to the background sends a notice when it ends; do not start a second copy.
+You are READ-ONLY. Change no file, run no make target, run no git command that writes, make no network call, start no agent. Direct grep, rg, awk, sed, cat and git commands are refused by hooks: do not look for a way around a refusal. Another workflow is editing errand-lang and rampart-lang now: do not review those two.
+Limits: (7 findings max, 56 agents max).

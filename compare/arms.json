@@ -1,0 +1,57 @@
+[
+  {
+    "name": "all arms, good",
+    "args": { "part": "a" },
+    "replies": {
+      "(no label)": ["one"],
+      "check:a": [{ "score": 0.5, "status": "PASS" }],
+      "count": [{ "reject": "no count" }],
+      "workflow:child-one": [{ "ok": true }],
+      "workflow:/flows/child-two.js": [[3]]
+    },
+    "want": {
+      "plain": "one",
+      "named": { "status": "PASS", "score": 0.5 },
+      "counted": { "failed": "no count" },
+      "byName": { "ok": true },
+      "byPath": [3],
+      "budget": [null, 0, true]
+    },
+    "wantLog": ["part a, budget null"],
+    "wantCalls": 5
+  },
+  {
+    "name": "labels without a plan, one reply not used, good",
+    "args": { "part": "b" },
+    "replies": { "(no label)": ["one", "two"], "count": [7] },
+    "want": { "plain": "one", "named": null, "counted": 7, "byName": null, "byPath": null, "budget": [null, 0, true] }
+  },
+  {
+    "name": "no args, the script stops, good",
+    "replies": {},
+    "want": { "threw": "args.part is not a text" },
+    "wantLog": [],
+    "wantCalls": 0
+  },
+  {
+    "name": "nothing comes back, good",
+    "args": { "part": "nothing" },
+    "replies": {},
+    "want": null
+  },
+  {
+    "name": "an uncaught rejected call stops the script, good",
+    "args": { "part": "c" },
+    "replies": { "(no label)": [{ "reject": "the first agent stopped" }] },
+    "want": { "threw": "the first agent stopped" },
+    "wantCalls": 1
+  },
+  {
+    "name": "wrong on purpose: three differences",
+    "args": { "part": "d" },
+    "replies": { "(no label)": ["one"] },
+    "want": { "plain": "two", "named": null, "counted": null, "byName": null, "byPath": null, "budget": [null, 0, true] },
+    "wantLog": ["part e, budget null"],
+    "wantCalls": 4
+  }
+]

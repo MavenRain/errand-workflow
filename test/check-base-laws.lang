@@ -1,0 +1,22 @@
+-- The programs that the laws of check.lang share (test/check-laws.lang, test/check-number-laws.lang).
+import "../flow.lang"
+import "../narrow.lang" (ends)
+import "../check.lang" (complaints)
+
+def noFiles : Files := mapEmpty
+def cs : Flow -> List Complaint := complaints noFiles
+-- done noValue stands at the end when the steps do not end.
+def prog : List Flow -> Flow := fun (ss : List Flow) => workflow "p" "w" [title "A" "", title "B" ""] (tObj [need "task" tText]) (boolIf (ends ss) ss (listAppend ss [done noValue]))
+def faults : List Flow -> List Complaint := fun (ss : List Flow) => cs (prog ss)
+
+def ok : Opt := crew "wf-builder" "opus" "xhigh"
+-- A label with a slot, because a fixed label can stand only one time (check-label-laws.lang).
+def good : List Opt := [label (say "build [[run.agents]]"), phase "A", ok]
+def tReply : Ty := tObj [need "status" (tEnum ["OK", "NO"]), opt "note" tText]
+def go : Name -> Flow := fun (x : Name) => ask x (listAppend good [schema tReply]) (lit "go")
+def out : Flow := done noValue
+-- r is a reply that cannot be null, xs a list of such replies, last can be null.
+def ready : List Flow := [go "r", ifNull "r" [out], val "xs" (listOf [v "r"]), keep "last" (tMaybe tReply) noValue]
+def after : List Flow -> List Complaint := fun (ss : List Flow) => faults (listAppend ready ss)
+def cond : Flow := same (v "args.task") (lit "x")
+def one : Flow := listOf [num 1]

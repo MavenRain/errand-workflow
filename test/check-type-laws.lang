@@ -1,0 +1,8 @@
+-- Laws of check.lang about types: null belongs in tMaybe, not in tEither.
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def withField : Ty -> List Complaint := fun (t : Ty) => faults [ask "r" (listAppend good [schema (tObj [need "a" t])]) (lit "go")]
+def nullInside : List Complaint := ["ask r: a has null inside tEither; use tMaybe around the tEither"]
+def lawEitherNull : Path (List (List Complaint)) (map withField [tEither [tText, tNull], tEither [tText, tMaybe tInt], tList (tEither [tNull, tMaybe tInt])]) [nullInside, nullInside, nullInside] := refl
+def lawMaybeGood : Path (List (List Complaint)) (map withField [tMaybe (tEither [tText, tInt]), tEither [tText, tList (tMaybe tInt)]]) [nil, nil] := refl

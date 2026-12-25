@@ -1,0 +1,80 @@
+-- The logic lines of each port and of its original (rule R7, at most 1.5). langc run test/lines.lang main
+-- `kept` shows the logic lines of the originals, to see that no code is lost and no prompt text is left.
+-- A logic line is not blank, not a comment and not an import. In an original it is also not prompt text:
+-- a constant that holds only prompt text (by name), a line that starts inside a template, a line that is only one text.
+-- A port has its prompt text in .txt files, so nothing is taken out of it.
+import "run.lang" (ended, every, inOrder, onInt, say)
+import "compare-files.lang" (bad, root, withText)
+import "ports.lang" (PortName, portNames)
+import "../runtime.lang" (mentions)
+
+def Name : Type 0 := Text
+def Line : Type 0 := Text
+-- The names that are not in the file, or the logic lines without their indentation.
+def Logic : Type 0 := Sum (List Name) (List Line)
+def Lines : Type 0 := Int
+def Chars : Type 0 := Int
+def Extent : Type 0 := Prod Lines Chars
+-- Hundredths, rounded up, or none when the original has nothing.
+def Percent : Type 0 := Option Int
+
+def starts : Text -> Line -> Bool := fun (by : Text) (l : Line) => textEq (textSlice l 0 (textLen by)) by
+def anyOf : (Line -> Bool) -> List Line -> Bool := fun (f : Line -> Bool) (ls : List Line) => fold (fun (l : Line) (rest : Bool) => boolOr (f l) rest) false ls
+def opens : Line -> Name -> Bool := fun (l : Line) (n : Name) => starts "const {n} = " l
+def oddTicks : Line -> Bool := fun (l : Line) => fold (fun (_ : Text) (odd : Bool) => boolNot odd) true (textSplit "`" (textReplace "\\`" "" l))
+def ends : Line -> Bool := fun (l : Line) => boolOr (textEndsWith "'" l) (textEndsWith "'," l)
+-- On the trimmed line.
+def noLogic : Text -> Line -> Bool := fun (comment : Text) (l : Line) => boolOr (textEq l "") (boolOr (starts comment l) (starts "import " l))
+def onlyText : Line -> Bool := fun (l : Line) => boolAnd (starts "'" l) (ends l)
+
+-- Before a line: in a prompt constant, in a template.
+def State : Type 0 := Prod Bool Bool
+def inPrompt : List Name -> Line -> State -> Bool := fun (names : List Name) (l : Line) (s : State) => boolIf (boolAnd (boolNot (second s)) (starts "const " l)) (anyOf (opens l) names) (first s)
+def step : List Name -> Line -> (State -> List Line) -> State -> List Line := fun (names : List Name) (l : Line) (rest : State -> List Line) (s : State) =>
+  (fun (prompt : Bool) (short : Line) => (fun (after : List Line) => boolIf (boolOr (boolOr prompt (second s)) (boolOr (noLogic "//" short) (onlyText short))) after (cons short after))
+    (rest (pair prompt (boolIf (oddTicks l) (boolNot (second s)) (second s))))) (inPrompt names l s) (textTrim l)
+
+def noNames : List Name -> Logic := fun (lost : List Name) => inl lost
+def atEnd : State -> List Line := fun (_ : State) => nil
+def logicLines : List Name -> List Line -> Logic := fun (names : List Name) (ls : List Line) => inr (fold (step names) atEnd ls (pair false false))
+def originalLogic : List Name -> Text -> Logic := fun (names : List Name) (t : Text) => (fun (ls : List Line) => (fun (lost : List Name) => boolIf (fold (fun (_ : Name) (_ : Bool) => false) true lost)
+  (logicLines names ls) (noNames lost)) (filter (fun (n : Name) => boolNot (anyOf (fun (l : Line) => opens l n) ls)) names)) (textSplit "\n" t)
+def portLogic : Text -> List Line := fun (t : Text) => filter (fun (l : Line) => boolNot (noLogic "--" l)) (map textTrim (textSplit "\n" t))
+
+def noProse : Text -> Text -> Text := fun (quote t : Text) => fold (fun (x : Text) (rest : Bool -> Text) => fun (quoted : Bool) => "{boolIf (boolAnd quoted (mentions " " x)) "" x}{rest (boolNot quoted)}") (fun (_ : Bool) => "") (textSplit quote t) false
+def codeOf : Line -> Text := fun (l : Line) => noProse "'" (noProse "`" (noProse "\"" l))
+def sizeOf : List Line -> Extent := fun (ls : List Line) => fold (fun (l : Line) (e : Extent) => pair (intAdd (first e) 1) (intAdd (second e) (natToInt (textLen (codeOf l))))) (pair 0 0) ls
+def percent : Int -> Int -> Percent := fun (port original : Int) => map (fun (d : NonZero Int) => first (intDivMod (intAdd (intMul port 100) (intSub original 1)) d)) (nonZero original)
+def withinLimit : Int -> Bool := fun (h : Int) => intLe h 150
+
+def sample : Text := "export const meta = \{\n}\n\nconst P = [\n  'text',\n  x,\n].join('\\n')\n// a comment\nconst Q = `First\nconst in the text\n\nlast`\n\nconst g = [\n  \{ key: 'a', text: `First\n  b(c)\n  last.` },\n]\nconst f = [\n  'only ' + x + ' text',\n  'mixed ' + f(x),\n].join('\\n')\n"
+def lawOriginal : Path Logic (originalLogic ["P", "Q"] sample) (inr ["export const meta = \{", "}", "const g = [", "\{ key: 'a', text: `First", "]", "const f = [", "'mixed ' + f(x),", "].join('\\n')"]) := refl
+def lawNotFound : Path Logic (originalLogic ["P", "R", "in"] sample) (inl ["R", "in"]) := refl
+def lawPort : Path (List Line) (portLogic "-- a comment\nimport \"a.lang\" (b)\n\ndef c : Flow := d [\n  -- a comment\n  \"text\" e]\n") ["def c : Flow := d [", "\"text\" e]"] := refl
+-- A text with a space in it is prose and does not count; the other texts are names and count without their quotes.
+def lawCode : Path (Prod Text Text) (pair (codeOf "log(name + ': the agent died', 'a')") (codeOf "ask \"got\" [label (say \"build: [[name]]\")]")) (pair "log(name + , a)" "ask got [label (say )]") := refl
+def lawSize : Path Extent (sizeOf ["ab", "c 'd e'"]) (pair 2 4) := refl
+def lawPercent : Path (List Percent) [percent 3 2, percent 1 3, percent 1 0] [some 150, some 34, none] := refl
+-- R7: 1.5 times is still permitted.
+def lawLimit : Path (List Bool) (map withinLimit [34, 150, 151]) [true, true, false] := refl
+
+def original : PortName -> List Name := fun (p : PortName) => boolIf (textEq p "repair-fix-build") ["COMMON", "FORMATS", "C_READS", "LOCATE", "REQUEST", "BIND", "DRIVER", "DEMO"]
+  (boolIf (textEq p "review-no-rust") ["TOOLS", "CHANGE", "CHECKS"] ["RULES", "CONTEXT"])
+
+def number : Int -> Text := intToText
+def ratio : Text -> Int -> Int -> Text := fun (cap : Text) (port original : Int) =>
+  "{cap} {number port} of {number original}, {option "no ratio" (fun (h : Int) => "{number h}% ({boolIf (withinLimit h) "within" "OVER"} the limit of 150%)") (percent port original)}"
+def compared : PortName -> Extent -> Extent -> Text := fun (p : PortName) (port original : Extent) =>
+  "{p}: {ratio "lines" (first port) (first original)}; {ratio "characters of code" (second port) (second original)}"
+
+-- The exit code is 1 when a file or a constant is not there. OVER is only shown.
+def told : Text -> Script Bool := fun (t : Text) => scriptBind Unit Bool (say t) (fun (_ : Unit) => scriptPure Bool true)
+def withLogic : PortName -> (List Line -> Script Bool) -> Script Bool := fun (p : PortName) (next : List Line -> Script Bool) =>
+  withText "{root}/examples/{p}/original.js" (fun (t : Text) => either (fun (lost : List Name) => bad "{p}: no count, the original has no constant {textJoin ", " lost}") next (originalLogic (original p) t))
+def counted : PortName -> Script Bool := fun (p : PortName) => withLogic p (fun (js : List Line) =>
+  withText "{root}/examples/{p}/flow.lang" (fun (t : Text) => told (compared p (sizeOf (portLogic t)) (sizeOf js))))
+def shown : PortName -> Script Bool := fun (p : PortName) => withLogic p (fun (js : List Line) => inOrder [told "== {p}", every Line (fun (l : Line) => told (textSlice l 0 46)) js])
+
+def all : (PortName -> Script Bool) -> Script ExitCode := fun (f : PortName -> Script Bool) => ended (every PortName f portNames)
+def main : Entry := entryOf 20000000 0 (all counted) onInt
+def kept : Entry := entryOf 20000000 0 (all shown) onInt

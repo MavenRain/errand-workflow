@@ -1,0 +1,34 @@
+-- Laws of the labels, C42 to C44 (check-labels.lang). A fixed label is a text without a slot.
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def named : Flow -> Name -> Flow := fun (l : Flow) (x : Name) => ask x [label l, phase "A", ok] (lit "go")
+def build : Name -> Flow := named (lit "build")
+def many : List (List Flow) -> List (List Complaint) := map faults
+
+def noWords : Complaint := "ask a: the label is empty; write what this agent does"
+def lawWhitespaceLabel : Path (List (List Complaint)) (many [[named (lit "\t ") "a"], [named (say " \n\t") "a"]]) [[noWords], [noWords]] := refl
+def lawUnmatchedLabel : Path (List (List Complaint)) (many [[named (lit "build:[[") "a", named (lit "build:[[") "b"], [rounds "i" 2 [named (lit "build:[[") "a"]], [rounds "i" 2 [named (say "build:[[i]]") "a"]], [named (say "build:[[") "b"]]) [["ask b: the label \"build:[[\" is there already, at ask a; give this ask another label"], ["rounds i > ask a: the label \"build:[[\" is the same for each round; write a part that changes in it, with say"], nil, ["ask b: text line 1: this [[ does not start a slot; write [[name]], or put \"open\" (lit \"[[\")"]] := refl
+def lawEmptyLabel : Path (List (List Complaint)) (many [[named (lit "") "a"], [named (lit "  ") "a"], [named (say "") "a"]]) [[noWords], [noWords], [noWords]] := refl
+
+-- The helper h has one ask with a fixed label.
+def help : Flow := helper "h" nil [build "a", done (v "a")]
+def use : Name -> Flow := fun (x : Name) => call x "h" nil
+
+-- Two asks that can run in one pass.
+def again : Place -> Place -> Complaint := fun (here before : Place) => "{here}: the label \"build\" is there already, at {before}; give this ask another label"
+def lawSameLabel : Path (List (List Complaint)) (many [[build "a", build "b"], [when cond [build "a"], build "b"], [help, use "c", build "b"]]) [[again "ask b" "ask a"], [again "ask b" "when > ask a"], [again "ask b" "call c > helper h > ask a"]] := refl
+-- The branches of a par run at the same time, and a done in one ends only that branch.
+def lawBranchLabel : Path (List (List Complaint)) (many [[par [branch "p" [build "a", out], branch "q" [build "b", out]]], [par [branch "p" [when cond [build "a", out], out]], build "b"]]) [[again "par > branch q > ask b" "par > branch p > ask a"], [again "ask b" "par > branch p > when > ask a"]] := refl
+-- An author chooses a tier with two arms, so only one of them runs.
+def lawArmLabel : Path (List (List Complaint)) (many [[whenElse cond [build "a"] [build "b"]], [when cond [build "a", out], build "b"], [build "a", named (lit "test") "b"]]) [nil, nil, nil] := refl
+
+-- One ask that runs many times.
+def each1 : Text -> Complaint := fun (t : Text) => "the label \"build\" is the same for each {t}; write a part that changes in it, with say"
+def lawLoopLabel : Path (List (List Complaint)) (many [[fanOut "o" "x" 3 one [build "a", out]], [pipe "o" "x" 3 one [stage "s" [build "a", out]]], [rounds "i" 3 [build "a"]], [fanOut "o" "x" 3 one [named (say "build [[x]]") "a", out]]]) [["fanOut o > ask a: {each1 "item"}"], ["pipe o > stage s > ask a: {each1 "item"}"], ["rounds i > ask a: {each1 "round"}"], nil] := refl
+
+-- The labels of a helper run at each call of it, not where it stands.
+def inHelp : Place -> Place := fun (p : Place) => "{p} > helper h > ask a"
+def lawCallTwice : Path (List (List Complaint)) (many [[help, use "c", use "d"], [help, helper "g" nil [use "c", done (v "c")], call "d" "g" nil, use "e"]]) [[again (inHelp "call d") (inHelp "call c")], [again (inHelp "call e") (inHelp "call d > helper g > call c")]] := refl
+def lawCallLoop : Path (List (List Complaint)) (many [[help, fanOut "o" "x" 3 one [use "c", out]], [help, pipe "o" "x" 3 one [stage "s" [use "c", out]]], [help, rounds "i" 3 [use "c"]]]) [["{inHelp "fanOut o > call c"}: {each1 "item"}"], ["{inHelp "pipe o > stage s > call c"}: {each1 "item"}"], ["{inHelp "rounds i > call c"}: {each1 "round"}"]] := refl
+def lawCallKept : Path (List (List Complaint)) (many [[help, use "c"], [help, whenElse cond [use "c"] [use "d"]], [help, whenElse cond [use "c"] [build "b"]], [helper "h" [need "n" tText] [named (say "build [[n]]") "a", done (v "a")], call "c" "h" [lit "x"], call "d" "h" [lit "y"]]]) [nil, nil, nil, nil] := refl

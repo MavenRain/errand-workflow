@@ -1,0 +1,48 @@
+-- Changes one word of a module for each law and tells if this law fails. langc run lib/test/mutants.lang main
+-- Entries: main (flow-laws), read (read-laws), sets (sets-laws), full (the checks of run.lang, then all three).
+import "run.lang" (Ran, onInt, say, job, each, lib, all, coreFiles, steps, ended)
+
+-- Module, law, the words, the words in their place.
+def Mutant : Type 0 := Prod (Prod Text Text) (Prod Text Text)
+def inFlow : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "flow" l) (pair old new)
+
+def quietly : List (List Bytes) -> Script Unit := each (List Bytes) (fun (c : List Bytes) => scriptBind Ran Unit (job c) (fun (_ : Ran) => scriptPure Unit unit))
+
+def verdict : Text -> Ran -> Text := fun (l : Text) (r : Ran) => option "MISS {l}: no result" (fun (p : Prod Nat Text) => option "MISS {l}: {textSlice (second p) 0 300}" (fun (_ : Nat) => "seen to fail: {l}") (textFind " {l}: " (second p))) r
+
+-- A verdict is good when the law was seen to fail.
+def seenIn : Text -> Bool := textStartsWith "seen to fail: "
+def lawSeen : Path (List Bool) (map (fun (r : Ran) => seenIn (verdict "lawA" r)) [some (pair 1 "X: lawA: Y"), some (pair 0 "ok"), some (pair 1 "X: lawB: Y"), none]) [true, false, false, false] := refl
+
+-- Shows the verdict on a law and tells if it is good. A copy without a change is not for this: use shown of run.lang.
+def told : Text -> Ran -> Script Bool := fun (l : Text) (r : Ran) => (fun (t : Text) => scriptBind Unit Bool (say t) (fun (_ : Unit) => scriptPure Bool (seenIn t))) (verdict l r)
+
+-- Does the steps, then takes the folder of the copies away. The exit code is that of the steps.
+def tidy : Bytes -> Script Bool -> Script ExitCode := fun (folder : Bytes) (s : Script Bool) => ended (scriptBind Bool Bool s (fun (ok : Bool) => scriptBind Unit Bool (quietly [[b"/bin/rm", b"-rf", folder]]) (fun (_ : Unit) => scriptPure Bool ok)))
+
+-- The first text is the law file without its ending, such as flow-laws.
+def tryIn : Text -> Mutant -> Script Bool :=fun (laws : Text) (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", lib "build/mutant/test"], [b"/bin/cp", lib "flow.lang", lib "sets.lang", lib "read.lang", lib "build/mutant"], [b"/bin/cp", lib "test/run.lang", lib "build/mutant/test"], [b"/bin/cp", lib "test/{laws}.lang", lib "build/mutant/test"], [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), lib "build/mutant/{first (first m)}.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", lib "build/mutant/test/{laws}.lang"]) (told (second (first m))))
+
+def flowMutants : List Mutant := [inFlow "lawNode" "wfNode \"lit\" [pair \"text\"" "wfNode \"lit\" [pair \"texts\"", inFlow "lawPlainTypes" "wfNode \"never\"" "wfNode \"any\"", inFlow "lawTypes" "pair \"enum\"" "pair \"enums\"", inFlow "lawObjects" "pair \"closed\" (jsonBool false)" "pair \"closed\" (jsonBool true)", inFlow "lawMore" "wfWith \"more\"" "wfWith \"mode\"", inFlow "lawShort" "slice (num 0) (num n)" "slice (num 1) (num n)", inFlow "lawPaths" "wfOf \"spread\"" "wfOf \"spred\"", inFlow "lawOps" "wfOp \"<=\"" "wfOp \"<\"", inFlow "lawOver" "wfOver \"flatMap\"" "wfOver \"map\"", inFlow "lawText" "wfBudget \"left\"" "wfBudget \"spent\"", inFlow "lawAsk" "pair \"why\" (jsonBool why)" "pair \"why\" (jsonBool true)", inFlow "lawTargets" "wfTarget \"path\"" "wfTarget \"name\"", inFlow "lawProgram" "pair \"phases\"" "pair \"phase\"", inFlow "lawLogic" "pair \"other\" other" "pair \"others\" other", inFlow "lawData" "\"table\" \"rows\"" "\"table\" \"parts\"", inFlow "lawLists" "pair \"from\" lo" "pair \"form\" lo", inFlow "lawWords" "\"splitOn\" \"sep\"" "\"splitOn\" \"by\"", inFlow "lawAskWhy" "pair \"phase\" (v x)" "pair \"phase\" (lit x)", inFlow "lawSteps" "wfNamed \"set\" x" "wfNamed \"val\" x", inFlow "lawFans" "\"pipe\" \"stages\"" "\"pipe\" \"body\"", inFlow "lawCalls" "pair \"share\"" "pair \"cap\"", inFlow "lawPlainProgram" "(jsonInt 56)" "(jsonInt 55)", inFlow "lawKeys" "flag:value;" "flag:values;", inFlow "lawTyKeys" "maybe:of;" "maybe:off;", inFlow "lawKinds" "\"lit:text;" "\"lit:text;lit:text;"]
+
+def run : Text -> List Mutant -> Script ExitCode := fun (laws : Text) (ms : List Mutant) => scriptBind ExitCode ExitCode (steps Mutant (tryIn laws) ms) (fun (c : ExitCode) => scriptBind Unit ExitCode (quietly [[b"/bin/rm", b"-r", lib "build/mutant"]]) (fun (_ : Unit) => scriptPure ExitCode c))
+def inRead : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "read" l) (pair old new)
+def readMutants : List Mutant := [inRead "lawMissing" "option jsonNull (fun (j : Json) => j)" "option (jsonText \"k\") (fun (j : Json) => j)", inRead "lawPresent" "(fun (i : Int) => i)" "(fun (i : Int) => 1)", inRead "lawKind" "txt n \"k\"" "txt n \"n\"", inRead "lawWithKey" ":= wfWith" ":= fun (_ : Name) (_ n : Json) => n", inRead "lawOptOf" "jsonField p \"value\"" "jsonField p \"name\"", inRead "lawLists" "boolAnd (f x) rest" "boolOr (f x) rest", inRead "lawLazyIf" "boolIf c yes no unit" "boolIf c no yes unit", inRead "lawQuote" "\"\\\\u2029\"" "\"\\\\u2028\"", inRead "lawJsName" "Z _ $\"" "Z _\"", inRead "lawMakers" "over sum:sumOf" "over sum:sum", inRead "lawTyMakers" "any :tAny" "any :tNull", inRead "lawOtherMakers" "rdRow rdMakers [kind n]" "rdRow rdMakers nil", inRead "lawNameOf" "textJoin \".\"" "textJoin \"/\"", inRead "lawClassOf" "option \"\" (fun (c : Name) => c)" "option \"value\" (fun (c : Name) => c)", inRead "lawRowMap" "mapInsert m (first r) (second r)" "mapInsert m (first r) nil", inRead "lawKindMap" "mapInsert n k (first r)" "mapInsert n (first r) k", inRead "lawKeyMap" "rdMap wfKeys" "rdMap classes", pair (pair "sets" "lawEveryKind") (pair "hasCount budget;" "hasCount;"), inRead "lawPartsOf" "member [\"\", \"type\"]" "member [\"\"]", inRead "lawNodesOf" "=> nil) 64" "=> nil) 2"]
+def inSets : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "sets" l) (pair old new)
+def setsMutants : List Mutant := [inSets "lawSets" "\"low\", \"medium\"" "\"low\", \"mid\"", inSets "lawTiers" "mechanical:opus medium" "mechanical:opus high", inSets "lawTierWords" "lens hunt scan" "lens hunt", inSets "lawTaken" "await break" "await 1x break", inSets "lawTaken" "meta run" "meta", inSets "lawTakenOnce" "await break" "await await break"]
+def main : Entry := entryOf 4000000 0 (run "flow-laws" flowMutants) onInt
+def read : Entry := entryOf 4000000 0 (run "read-laws" readMutants) onInt
+def sets : Entry := entryOf 4000000 0 (run "sets-laws" setsMutants) onInt
+-- Does both. The exit code is the first one that is not 0.
+def after : Script ExitCode -> Script ExitCode -> Script ExitCode := fun (one two : Script ExitCode) => scriptBind ExitCode ExitCode one (fun (c : ExitCode) => boolIf (intEq (natToInt (exitCodeNat c)) 0) two (scriptBind ExitCode ExitCode two (fun (_ : ExitCode) => scriptPure ExitCode c)))
+def ends : ExitCode -> Script ExitCode := scriptPure ExitCode
+def spoken : ExitCode -> Script ExitCode := fun (c : ExitCode) => scriptBind Unit ExitCode (say "x") (fun (_ : Unit) => ends c)
+def lawAfter : Path (List (Script ExitCode)) [after (ends (exitCodeOf 1)) (ends (exitCodeOf 0)), after (ends (exitCodeOf 0)) (ends (exitCodeOf 2)), after (ends (exitCodeOf 3)) (ends (exitCodeOf 2)), after (ends (exitCodeOf 0)) (ends (exitCodeOf 0)), after (ends (exitCodeOf 1)) (spoken (exitCodeOf 0))] [ends (exitCodeOf 1), ends (exitCodeOf 2), ends (exitCodeOf 3), ends (exitCodeOf 0), spoken (exitCodeOf 1)] := refl
+
+-- The laws of run.lang and of this file, which decide the exit code of all test programs.
+def runMutants : List Mutant := [pair (pair "test/run" "lawGood") (pair "intEq (natToInt (first p)) 0) r" "intLe 0 (natToInt (first p))) r"), pair (pair "test/run" "lawEvery") (pair "(fun (_ : Bool) => scriptPure Bool false)" "(fun (_ : Bool) => scriptPure Bool true)"), pair (pair "test/run" "lawEvery") (pair "(scriptBind Bool Bool rest (fun (_ : Bool) => scriptPure Bool false))" "(scriptPure Bool false)"), pair (pair "test/run" "lawEnded") (pair "ok (exitCodeOf 0) (exitCodeOf 1)" "ok (exitCodeOf 0) (exitCodeOf 0)")]
+def ownMutants : List Mutant := [pair (pair "test/mutants" "lawSeen") (pair "textStartsWith \"seen to fail: \"" "textStartsWith \"\""), pair (pair "test/mutants" "lawAfter") (pair "(fun (_ : ExitCode) => scriptPure ExitCode c)" "(scriptPure ExitCode)"), pair (pair "test/mutants" "lawAfter") (pair "two (scriptBind ExitCode ExitCode two" "two (scriptBind ExitCode ExitCode one")]
+def onTools : Script ExitCode := after (run "run" runMutants) (run "mutants" ownMutants)
+def tools : Entry := entryOf 4000000 0 onTools onInt
+def quick : Entry := entryOf 4000000 0 (after (all coreFiles) (run "sets-laws" setsMutants)) onInt
+def full : Entry := entryOf 4000000 0 (after (all coreFiles) (after onTools (after (run "flow-laws" flowMutants) (after (run "read-laws" readMutants) (run "sets-laws" setsMutants))))) onInt

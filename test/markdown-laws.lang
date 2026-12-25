@@ -1,0 +1,31 @@
+-- The laws of markdown.lang and steps.lang. langc check test/markdown-laws.lang
+import "markdown.lang"
+import "steps.lang"
+
+-- One README with a named block, a block without a name, a table of examples and a table that is no example.
+def sample : Markdown := "# T\n\n```text a.txt\nhi [[x]]\n```\nmore\n\n```\nnone\n```\n\n| Step | Example | Meaning |\n|---|---|---|\n| one, two | `one \"x\"`; `two` | text `code` |\n| last | `done noValue` | |\n\n| Exit | Case |\n|---|---|\n| 0 | `good` |\n"
+
+def lawBlocks : Path (List Block) (blocksOf sample) [pair "a.txt" "hi [[x]]\n"] := refl
+def lawBlockAtStart : Path (List Block) (blocksOf "```errand b.lang\nx\n\ny\n```") [pair "b.lang" "x\n\ny\n"] := refl
+def lawAllNamed : Path (List Bool) (map allNamed [sample, "```text a.txt\nx\n```\n", "no block"]) [false, true, true] := refl
+def lawRows : Path (List Row) (rowsOf sample) [pair "one, two" [pair stepTable "one \"x\"", pair stepTable "two"], pair "last" [pair stepTable "done noValue"]] := refl
+def lawTwoColumns : Path (List Row) (rowsOf "| Type | Example |\n|---|---|\n| a | `x`; `y` |") [pair "a" [pair typeTable "x", pair typeTable "y"]] := refl
+def lawPrograms: Path (List Text) (map programOf [pair stepTable "log x", pair stepTable "done x", pair typeTable "tText", pair valueTable "num 1", pair programTable "whole"]) [
+  "workflow \"row\" \"one row\" [title \"Find\" \"one agent\"] tArgs [log x, done noValue]",
+  "workflow \"row\" \"one row\" [title \"Find\" \"one agent\"] tArgs [done x]",
+  "workflow \"row\" \"one row\" [title \"Find\" \"one agent\"] tArgs [val \"x\" (trust (tText) (v \"args\")), done noValue]",
+  "workflow \"row\" \"one row\" [title \"Find\" \"one agent\"] tArgs [val \"x\" (num 1), done noValue]",
+  "whole"] := refl
+def lawWords : Path (List Word) (wordsOf "def Ty : Type 0 := Json\ndef wfOf : Name -> Ty := x\ndef lit : Text -> Flow := y\n  def no : Text := z\ndef tInt : Ty := i") ["lit", "tInt"] := refl
+def lawMissing : Path (List Word) (missing ["a", "b", "ab", "c"] ["f (a [b])", "\"c\", abc"]) ["ab", "c"] := refl
+def lawEnding : Path (List Text) (map (ending) ["a.lang", "b.c.txt", "none"]) ["lang", "txt", "none"] := refl
+def lawDropLines : Path (List Text) [dropLines "  if" "a\n  if x\n if\nb", dropLines "z" "a\nb"] ["a\n if\nb", "a\nb"] := refl
+
+def lawExitSays : Path (List (Option Fault)) (map (exitSays 1 "bad") [some (pair 1 "a bad b"), some (pair 1 "good"), some (pair 0 "bad"), none]) [none, some "the output does not have: bad\ngood", some "exit 0, wanted 1\nbad", exitIs 1 none] := refl
+def lawLastLineEnd : Path (Option Fault) (exitSays 1 "b\n" (some (pair 1 "a\nb"))) none := refl
+def lawAllSeen :Path (List (Option Fault)) (map allSeen [some (pair 0 "seen to fail: a\nseen to fail: b"), some (pair 0 "seen to fail: a\nMISS b: x\nseen to fail: c"), some (pair 0 "seen to fail: a\nb: no result"), some (pair 0 ""), some (pair 1 "seen to fail: a"),
+  some (pair 0 "seen to fail\na: MISS:x y\nspecial: x"), some (pair 0 "seen to fail\na: MISS:x y"), some (pair 0 "MISS none (this must be ok): ok\nseen to fail: a")]) [none, some "MISS b: x", some "b: no result", some "no law was seen to fail\n", some "exit 1, wanted 0\nseen to fail: a", none, some "a: MISS:x y", none] := refl
+def lawLine :Path (List Text) (map lineOf [pair "a" none, pair "b" (some "why")]) ["ok   a", "FAIL b\nwhy"] := refl
+def lawFailed : Path (List Text) [lastLine [pair "a" none, pair "b" (some "x")], lastLine [pair "a" none]] ["2 steps, 1 failed", "1 steps, 0 failed"] := refl
+def lawTimed : Path (List Output) (map timed ["out\nerr\nreal 1.25\nuser 0.10\nsys 0.02\n", "real 0.50\nuser 0\n", "no time"]) [pair "1.25" "out\nerr", pair "0.50" "", pair "?" "no time"] := refl
+def lawExitIs : Path (List (Option Fault)) [exitIs 0 (some (pair 0 "x")), exitIs 0 (some (pair 1 "x")), exitIs 0 none] [none, some "exit 1, wanted 0\nx", some "no result: not started, too slow or too much output"] := refl

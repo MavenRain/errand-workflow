@@ -1,0 +1,96 @@
+-- Changes one word of the checker and tells if a law fails. Each law is checked alone. langc run test/check-mutants.lang main
+-- always: each rule complains; text: each complaint has one more colon. These two show that a law sees its complaint, or that there is none.
+-- special: a word of the rule or the table that the law is about.
+import "run.lang" (Job, Ran, coreFiles, lib, onInt, ran, say)
+
+def Shell : Type 0 := List Bytes
+def jobIn : Shell -> Bytes -> Script Ran := fun (c : Shell) (input : Bytes) => option (scriptPure Ran none) (fun (sp : CmdSpec) => scriptBind ProcResult Ran (procRun sp input) (fun (r : ProcResult) => scriptPure Ran (ran r))) (cmdSpec c (durationOf 300000000000) 400000 400000)
+def after : (A : Type 0) -> Script Ran -> Script A -> Script A := fun (A : Type 0) (one : Script Ran) (two : Script A) => scriptBind Ran A one (fun (_ : Ran) => two)
+def allDone : List (Script Ran) -> Script Ran := fun (ss : List (Script Ran)) => fold (after Ran) (scriptPure Ran none) ss
+def texts : List (Script Text) -> Script Text := fun (ss : List (Script Text)) => fold (fun (s rest : Script Text) => scriptBind Text Text s (fun (a : Text) => scriptBind Text Text rest (fun (b : Text) => scriptPure Text (textConcat a b)))) (scriptPure Text "") ss
+def bodyOf : Ran -> Text := fun (r : Ran) => option "" (fun (p : Prod Nat Text) => second p) r
+
+-- A law file without its laws, except the one with the given name.
+def chunks : Text -> List Text := textSplit "\ndef "
+def isLaw : Text -> Bool := textStartsWith "law"
+def alone : Text -> Text -> Text := fun (l t : Text) => textJoin "\ndef " (filter (fun (c : Text) => boolOr (boolNot (isLaw c)) (textStartsWith "{l} " c)) (chunks t))
+def lawsIn : Text -> List Text := fun (t : Text) => bind (filter isLaw (chunks t)) (fun (c : Text) => ([textSlice c 0 (option 0 (fun (n : Nat) => n) (textFind " " c))]))
+def sample : Text := "-- A\ndef a : B\ndef lawOne : C\n  d\ndef lawTwo : E\n"
+def lawAlone : Path (Prod (List Text) (List Text)) (pair [alone "lawTwo" sample, alone "" sample] (lawsIn sample)) (pair ["-- A\ndef a : B\ndef lawTwo : E\n", "-- A\ndef a : B"] ["lawOne", "lawTwo"]) := refl
+
+def modules : List Text := textSplit " " "flow.lang sets.lang read.lang types.lang tier.lang prompt.lang narrow.lang check-base.lang check-parts.lang check-values.lang check-lists.lang check-steps.lang check-labels.lang check-agents.lang check.lang runtime.lang print.lang publish.lang"
+def lawFiles : List Text := cons "author-laws.lang" (map (fun (f : Text) => "check-{f}laws.lang") ["base-", "fault-", "example-", "", "key-", "number-", "type-", "read-", "open-", "shape-", "label-"])
+def gated : Text -> Bool := fun (f : Text) => fold (fun (j : Job) (r : Bool) => boolOr (textEq (first j) "test/{f}") r) false coreFiles
+def lawGated : Path (List Text) (filter (fun (f : Text) => boolNot (gated f)) lawFiles) nil := refl
+def example : Text := "examples/review-no-rust"
+def read : Text -> Script Text := fun (f : Text) => scriptBind Ran Text (jobIn [b"/bin/cat", lib f] b"") (fun (r : Ran) => scriptPure Text (bodyOf r))
+def write : Text -> Text -> Script Ran := fun (f t : Text) => jobIn [b"/usr/bin/tee", lib f] (textToBytes t)
+
+-- Module, the words, the words in their place.
+def Change : Type 0 := Prod Text (Prod Text Text)
+def change : Text -> Text -> Text -> Change := fun (m old new : Text) => pair m (pair old new)
+def root : Text := "build/check-mutant"
+def putLaw : Text -> Text -> Text -> Script Ran := fun (dir f l : Text) => scriptBind Text Ran (read "test/{f}") (fun (t : Text) => write "{dir}/test/{f}" (alone l t))
+-- The folder with the example and each law file without its laws; then the modules with one change. A change puts the modules back first.
+def ready : Text -> Script Ran := fun (dir : Text) => allDone (listAppend [
+  jobIn [b"/bin/mkdir", b"-p", lib "{dir}/test", lib "{dir}/{example}"] b"", jobIn [b"/bin/cp", lib "{example}/flow.lang", lib "{dir}/{example}"] b""] (map (fun (f : Text) => putLaw dir f "") lawFiles))
+def changed : Text -> Change -> Script Ran := fun (dir : Text) (m : Change) => allDone [
+  jobIn (cons b"/bin/cp" (listAppend (map lib modules) [lib dir])) b"", jobIn [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), lib "{dir}/{first m}"] b""]
+def setup : Text -> Change -> Script Ran := fun (dir : Text) (m : Change) => after Ran (ready dir) (changed dir m)
+-- A law counts as seen to fail only when langc names it with PATH_END.
+def seen : Text -> Text -> Text -> Script Bool := fun (dir f l : Text) => after Bool (putLaw dir f l) (scriptBind Ran Bool (jobIn [b"/Users/oobi/.local/bin/langc", b"check", lib "{dir}/test/{f}"] b"") (fun (r : Ran) => scriptPure Bool (option false (fun (_ : Nat) => true) (textFind "PATH_END: {l}: " (bodyOf r)))))
+def tell : Script Bool -> Text -> Script Text -> Script Text := fun (s : Script Bool) (yes : Text) (no : Script Text) => scriptBind Bool Text s (fun (b : Bool) => boolIf b (scriptPure Text yes) no)
+
+def Special : Type 0 := Prod (Prod Text Text) Change
+def special : Text -> Text -> Text -> Text -> Text -> Special := fun (f l m old new : Text) => pair (pair f l) (change m old new)
+def specials : List Special := [
+  special "check-read-laws.lang" "lawClasses" "read.lang" "mapInsert n k (first r)" "mapInsert n k \"step\"", special "check-read-laws.lang" "lawNodes" "read.lang" "=> nil) 64" "=> nil) 2",
+  special "check-read-laws.lang" "lawNames" "read.lang" "textJoin \".\"" "textJoin \"/\"", special "check-read-laws.lang" "lawDerived" "check.lang" "[\"x\", \"name\", \"ty\"]" "[\"x\", \"name\"]",
+  special "check-laws.lang" "lawClass" "read.lang" "mapInsert n k (first r)" "mapInsert n k \"step\"", special "check-laws.lang" "lawHasItem" "check.lang" "pair \"hasItem\" ruleHasItem" "pair \"hasItem\" ruleAppend",
+  special "check-laws.lang" "lawGoodKinds" "flow.lang" "\"lit:text;" "\"lit:text;extra:text;",
+  special "check-laws.lang" "lawMark" "check.lang" "(optOf n \"remark\")" "(optOf n \"lens\")", special "check-laws.lang" "lawWhenKeeps" "check-base.lang" "(listAppend (narrowedOf c) ps) c" "(narrowedOf c) c",
+  special "check-laws.lang" "lawKinds" "check.lang" "pair \"hasItem\" ruleHasItem, " "",
+  special "check-number-laws.lang" "lawReplyKept" "check-agents.lang" "makesKnown (replyKnown c e cs)" "makesKnown (clean cs)",
+  special "check-label-laws.lang" "lawEmptyLabel" "check-labels.lang" "(isBlank l)" "false", special "check-label-laws.lang" "lawSameLabel" "check-labels.lang" "(mapLookup (first s) l)" "(mapLookup (first s) \"\")",
+  special "check-label-laws.lang" "lawCallTwice" "check-labels.lang" "(mapInsert (second (first g)) (txt e \"x\") (first w))" "(second (first g))", special "check-label-laws.lang" "lawCallLoop" "check-labels.lang" "callLabels loop c s" "callLabels \"\" c s",
+  special "check-label-laws.lang" "lawCallKept" "check-labels.lang" "pair (pair (first (first g))" "pair (pair (first (seenWith (first g) (first w)))",
+  special "check-open-laws.lang" "lawOptField" "types.lang" "(boolOr (tyMust h) (boolNot (tyMust f)))" "true", special "check-open-laws.lang" "lawOptHelper" "types.lang" "(boolOr (tyMust h) (boolNot (tyMust f)))" "true",
+  special "check-open-laws.lang" "lawOptCure" "check-values.lang" "wfField (isOn g \"must\")" "wfField false", special "check-open-laws.lang" "lawHiddenSpread" "check-values.lang" "(mayReplace t (items before \"fields\"))" "nil",
+  special "check-label-laws.lang" "lawBranchLabel" "check-labels.lang" "whole (again" "both noWalk (again", special "check-label-laws.lang" "lawArmLabel" "check-labels.lang" "boolIf (ends ss)" "boolIf false",
+  special "check-key-laws.lang" "lawKeyPlace" "check-values.lang" "(pair nil (second s))" "s", special "check-key-laws.lang" "lawKeyPlace" "check-values.lang" "(seeName c s (txt p \"name\"))" "s",
+  special "check-label-laws.lang" "lawLoopLabel" "check-labels.lang" "(textEq loop \"\")" "true",
+  special "check-open-laws.lang" "lawHiddenJoin" "types.lang" "(boolIf (isOn t \"closed\") tyNoField (some (wfField false x (tHidden x))))" "tyNoField", special "check-open-laws.lang" "lawHiddenOpt" "types.lang" "(boolIf (isOn t \"closed\") tyNoField (some (wfField false x (tHidden x))))" "tyNoField",
+  special "check-open-laws.lang" "lawCures" "check-values.lang" "boolIf (isOn t \"closed\") nil" "boolIf false nil", special "check-open-laws.lang" "lawArgsClosed" "check.lang" "\"args\" (closed (checkedType true (part e \"args\")))" "\"args\" (checkedType true (part e \"args\"))",
+  special "check-open-laws.lang" "lawSpreadNull" "types.lang" "(orNull t))) (inside" "t)) (inside",
+  special "check-open-laws.lang" "lawInputPresence" "types.lang" "boolOr fill (tyMust f)" "boolAnd fill (tyMust f)",
+  special "check-open-laws.lang" "lawRunCap" "check.lang" "wfField true \"cap\" tInt" "wfField true \"cap\" tText",
+  special "check-shape-laws.lang" "lawNeverInput" "check-parts.lang" "typeFaultsFor true" "typeFaultsFor false",
+  special "check-label-laws.lang" "lawWhitespaceLabel" "check-labels.lang" "textReplace space \"\" t" "t",
+  special "check-label-laws.lang" "lawUnmatchedLabel" "check-labels.lang" "(slotsOf (txt l \"text\")) 0" "(slotsOf (txt l \"text\")) 1",
+  special "check-fault-laws.lang" "lawIterationNames" "check-steps.lang" "cons (txt e \"item\") (boolIf" "cons \"x\" (boolIf",
+  special "check-shape-laws.lang" "lawKeyRefused" "sets.lang" "default examples\"" "default examples type\"", special "check-shape-laws.lang" "lawKeyKept" "sets.lang" "\"pattern minLength" "\"minLength",
+  special "check-shape-laws.lang" "lawInheritedField" "sets.lang" "\"constructor toString" "\"toString", special "check-shape-laws.lang" "lawInheritedPut" "sets.lang" "toString valueOf" "toString",
+  special "check-shape-laws.lang" "lawEmptyType" "check-parts.lang" "boolAnd (has t key)" "boolAnd false", special "check-shape-laws.lang" "lawArgsOfLibrary" "check-agents.lang" "textStartsWith \"wf\"" "textStartsWith \"wfx\"",
+  special "check-shape-laws.lang" "lawBigNumber" "check-steps.lang" "Int := 9007199254740991" "Int := 9007199254740992",
+  special "author-laws.lang" "lawDeepKeys" "check-agents.lang" "bind (items u \"items\") again, " "", special "author-laws.lang" "lawArgKeys" "check-agents.lang" "(moreKeys (part f \"ty\"))" "nil",
+  special "author-laws.lang" "lawSplit" "check.lang" "(textEq \"\" (txt e \"sep\"))" "false", special "author-laws.lang" "lawFileRule" "prompt.lang" "0123456789_-" "0123456789_"]
+-- All specials use one folder. A folder for each needs so many processes that the last jobs of a run got no result, and that looked like a MISS.
+def trySpecial : Special -> Script Text := fun (s : Special) => (fun (dir f l : Text) => after Text (changed dir (second s)) (scriptBind Text Text (tell (seen dir f l) " {l}" (scriptPure Text " MISS:{l}")) (fun (t : Text) => after Text (putLaw dir f "") (scriptPure Text t)))) "{root}/special" (first (first s)) (second (first s))
+def trySpecials : List Special -> Script Text := fun (ss : List Special) => after Text (ready "{root}/special") (texts (map trySpecial ss))
+
+-- A law that always and text do not reach needs a special of its own, for the same file. A special that is not seen is a MISS, so nothing is hidden here.
+def hasSpecial : List Special -> Text -> Text -> Bool := fun (ss : List Special) (f l : Text) => fold (fun (s : Special) (rest : Bool) => boolOr (boolAnd (textEq f (first (first s))) (textEq l (second (first s)))) rest) false ss
+def unseen : List Special -> Text -> Text -> Text := fun (ss : List Special) (f l : Text) => boolIf (hasSpecial ss f l) " {l}(special)" " MISS:{l}"
+def two : List Special := [special "a.lang" "lawA" "m.lang" "x" "y", special "b.lang" "lawB" "m.lang" "x" "z"]
+def lawUnseen : Path (List Text) [unseen two "a.lang" "lawA", unseen two "a.lang" "lawB", unseen two "b.lang" "lawA", unseen nil "a.lang" "lawA"] [" lawA(special)", " MISS:lawB", " MISS:lawA", " MISS:lawA"] := refl
+def tryLaw : Text -> Text -> Script Text := fun (f l : Text) => tell (seen "{root}/always" f l) " {l}" (tell (seen "{root}/text" f l) " {l}(text)" (scriptPure Text (unseen specials f l)))
+def tryFile : Text -> Script Text := fun (f : Text) => scriptBind Text Text (read "test/{f}") (fun (t : Text) => scriptBind Text Text (texts (map (tryLaw f) (lawsIn t))) (fun (told : Text) => after Text (putLaw "{root}/always" f "") (after Text (putLaw "{root}/text" f "") (scriptPure Text "{f}:{told}\n"))))
+
+-- The exit code is 1 when a law did not fail.
+def codeOf : Text -> ExitCode := fun (t : Text) => option (exitCodeOf 0) (fun (_ : Nat) => exitCodeOf 1) (textFind " MISS:" t)
+def lawCode : Path (List ExitCode) (map codeOf [" lawA lawB(text)", " lawA MISS:lawB", ""]) [exitCodeOf 0, exitCodeOf 1, exitCodeOf 0] := refl
+def ending : Text -> Script ExitCode := fun (t : Text) => after ExitCode (jobIn [b"/bin/rm", b"-r", lib root] b"") (scriptBind Unit ExitCode (say t) (fun (_ : Unit) => scriptPure ExitCode (codeOf t)))
+def script : Script ExitCode := after ExitCode (setup "{root}/always" (change "check-base.lang" "boolIf bad (told c t) quiet" "boolIf true (told c t) quiet")) (after ExitCode (setup "{root}/text" (change "check-base.lang" "\": \{t}\"" "\":: \{t}\"")) (scriptBind Text ExitCode (texts (map tryFile (filter (fun (f : Text) => boolNot (textEq f "check-read-laws.lang")) lawFiles))) (fun (a : Text) => scriptBind Text ExitCode (trySpecials specials) (fun (b : Text) => ending "seen to fail\n{a}special:{b}"))))
+-- Only the specials: langc run test/check-mutants.lang words
+def words : Entry := entryOf 4000000 0 (scriptBind Text ExitCode (trySpecials specials) (fun (b : Text) => ending "special:{b}")) onInt
+def main : Entry := entryOf 4000000 0 script onInt

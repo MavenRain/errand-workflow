@@ -1,0 +1,20 @@
+-- One fault gives one line: a complaint gives the type never, which fits everywhere (design/10-check.md section 5).
+-- So a later step that computes with the faulty name b tells nothing more, neither of null nor of a value that it can never have.
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def goneTold : List Complaint := ["val b: r has no field \"gone\"; its fields are status, note"]
+def withB : Prod Flow (List Flow) -> List Complaint := fun (p : Prod Flow (List Flow)) => after (listAppend [val "b" (v "r.gone"), val "a" (first p)] (second p))
+def shownA : List Flow := [log (fill "[[a]]" nil)]
+def isY : List Flow := [when (same (v "a") (lit "y")) [log (lit "y")]]
+def hasY : List Flow := [when (hasItem (v "a") (lit "y")) [log (lit "y")]]
+def ranks : Flow := table [put "OK" (num 1), put "NO" (num 2)]
+def faulty : Flow := table [put "OK" (v "b"), put "NO" (v "b")]
+
+def lawFaultNull : Path (List (List Complaint)) (map withB [pair (look ranks (v "b")) shownA, pair (itemAt (v "b") (num 0)) shownA, pair (findIn "x" (v "b") (flag true)) shownA, pair (look faulty (v "r.status")) shownA, pair (look faulty (v "b")) shownA]) [goneTold, goneTold, goneTold, goneTold, goneTold] := refl
+def lawFaultJoin : Path (List (List Complaint)) (map withB [pair (orElse (v "b") (lit "x")) isY, pair (choose cond (v "b") (lit "x")) isY, pair (choose cond (lit "x") (v "b")) isY, pair (listOf [v "b", lit "x"]) hasY, pair (append (v "b") (listOf [lit "x"])) hasY]) [goneTold, goneTold, goneTold, goneTold, goneTold] := refl
+-- An empty name is no name (C9). Only the name of the number can be absent.
+def noName : List Complaint := ["val a:  cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"]
+def missingName : Place -> List Complaint := fun (p : Place) => (["{p}:  cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"])
+def lawIterationNames : Path (List (List Complaint)) (map faults [[fanOut "" "x" 2 one [out]], [fanOut "o" "" 2 one [out]], [pipe "" "x" 2 one [stage "s" [out]]], [pipe "o" "" 2 one [stage "s" [out]]], [inTurn "t" "" 2 one [stop]], [inTurn "" "x" 2 one [stop]], [fanOut "o" "x" 2 one [out]], [pipe "o" "x" 2 one [stage "s" [out]]]]) [missingName "fanOut", missingName "fanOut o", missingName "pipe", missingName "pipe o", missingName "inTurn t", nil, nil, nil] := refl
+def lawEmptyName : Path (List (List Complaint)) (map after [[val "a" (each "" (v "xs") one)], [val "a" (mapOf "" (v "xs") (lit "k") one)], [val "a" (eachDo "" (v "xs") [done one])], [val "a" (each "x" (v "xs") one)]]) [noName, noName, noName, nil] := refl

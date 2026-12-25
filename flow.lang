@@ -1,0 +1,191 @@
+-- A workflow program is plain data. These constructors build it (design/00-common.md). Names that start with wf are not for authors.
+def Ty : Type 0 := Json
+def Flow : Type 0 := Json
+def Name : Type 0 := Text
+def Place : Type 0 := Text
+def Complaint : Type 0 := Text
+def JsText : Type 0 := Text
+def Opt : Type 0 := List (Prod Name Json)
+def Files : Type 0 := Map Text Text
+
+-- The node form.
+def wfBlank : Map Text Json := mapEmpty
+def wfNode : Name -> List (Prod Name Json) -> Flow := fun (k : Name) (ps : List (Prod Name Json)) => jsonObject (fold (fun (p : Prod Name Json) (m : Map Text Json) => mapInsert m (first p) (second p)) wfBlank (cons (pair "k" (jsonText k)) ps))
+def wfWith : Name -> Json -> Json -> Json := fun (key : Name) (j n : Json) => jsonObject (mapInsert (option wfBlank (fun (m : Map Text Json) => m) (jsonAsObject n)) key j)
+def wfTexts : List Text -> Json := fun (ts : List Text) => jsonArray (map jsonText ts)
+def wfOf : Name -> Flow -> Flow := fun (k : Name) (e : Flow) => wfNode k [pair "of" e]
+def wfPiece : Text -> Nat -> Text -> Text := fun (sep : Text) (n : Nat) (t : Text) => option "" (fun (s : Text) => s) (listGet (textSplit sep t) n)
+
+-- Each kind with its keys. The kinds of table 1, then those of table 2.
+def wfRow : Text -> Prod Name (List Name) := fun (r : Text) => pair (wfPiece ":" 0 r) (filter (fun (t : Text) => boolNot (textEq t "")) (textSplit " " (wfPiece ":" 1 r)))
+def wfKeys : List (Prod Name (List Name)) := map wfRow (textSplit ";" "lit:text;num:value;flag:value;noValue:;v:names;get:field of;trust:ty of;fill:text puts;file:name puts;put:name value;spread:of;obj:parts;table:rows;listOf:items;look:of key;op:op a b;allTrue:items;anyTrue:items;isNot:of;given:names;choose:if a b;orElse:of other;best:fn a b;divUp:of by;modOf:of by;over:fn x i list by;mapOf:x i list key value;rowsOf:of;eachDo:x i list body;notNull:of;countOf:of;slice:from to of;itemAt:of at;append:a b;hasItem:of item;shards:n of;joinWith:sep of;splitOn:sep of;json:of indent;clip:n of end mark;textFn:fn of;hasText:part of;hasCount:word of;budget:part;ask:x why opts prompt;val:x e;keep:x ty e;set:x e;when:if then other;rounds:x cap body;stop:;done:e;startPhase:title;log:e;par:branches;branch:x body;fanOut:x item i cap list body;inTurn:x item i cap list body;pipe:x item i cap list stages;stage:x body;helper:x params body;call:x helper values;child:x target share ty args;target:by to ours;title:title detail model;workflow:name what whenToUse phases args body cap")
+def wfTyKeys : List (Prod Name (List Name)) := map wfRow (textSplit ";" "text:enum;int:;number:;bool:;null:;any:;never:;phase:;list:of max;map:of;maybe:of;either:items;object:fields closed;field:name ty must;table:keys of;helper:params gives")
+def wfKinds : List Name := map (fun (p : Prod Name (List Name)) => first p) wfKeys
+def wfTyKinds : List Name := map (fun (p : Prod Name (List Name)) => first p) wfTyKeys
+
+-- Types.
+def put : Name -> Flow -> Flow := fun (n : Name) (e : Flow) => wfNode "put" [pair "name" (jsonText n), pair "value" e]
+def tText : Ty := wfNode "text" nil
+def tInt : Ty := wfNode "int" nil
+def tNumber : Ty := wfNode "number" nil
+def tBool : Ty := wfNode "bool" nil
+def tNull : Ty := wfNode "null" nil
+def tAny : Ty := wfNode "any" nil
+def tNever : Ty := wfNode "never" nil
+def tPhase : Ty := wfNode "phase" nil
+def tEnum : List Text -> Ty := fun (cs : List Text) => wfNode "text" [pair "enum" (wfTexts cs)]
+def tList : Ty -> Ty := wfOf "list"
+def tMap : Ty -> Ty := wfOf "map"
+def tMaybe : Ty -> Ty := wfOf "maybe"
+def tEither : List Ty -> Ty := fun (ts : List Ty) => wfNode "either" [pair "items" (jsonArray ts)]
+def tObj : List Flow -> Ty := fun (fs : List Flow) => wfNode "object" [pair "fields" (jsonArray fs), pair "closed" (jsonBool false)]
+def wfField : Bool -> Name -> Ty -> Flow := fun (must : Bool) (n : Name) (t : Ty) => wfNode "field" [pair "name" (jsonText n), pair "ty" t, pair "must" (jsonBool must)]
+def need : Name -> Ty -> Flow := wfField true
+def opt : Name -> Ty -> Flow := wfField false
+def closed : Ty -> Ty := wfWith "closed" (jsonBool true)
+def noArgs : Ty := closed (tObj nil)
+def about : Text -> Ty -> Ty := fun (t : Text) => wfWith "about" (jsonText t)
+def maxItems : Int -> Ty -> Ty := fun (n : Int) => wfWith "max" (jsonInt n)
+def schemaKey : Name -> Json -> Ty -> Ty := fun (n : Name) (j : Json) (t : Ty) => wfWith "more" (jsonArray (listAppend (option nil (fun (xs : List Json) => xs) (bind (jsonField t "more") jsonAsArray)) [put n j])) t
+
+-- Values.
+def wfPath : Name -> Text -> Flow := fun (k : Name) (p : Text) => wfNode k [pair "names" (wfTexts (textSplit "." p))]
+def wfPuts : Name -> Name -> Text -> List Flow -> Flow := fun (k key : Name) (t : Text) (ps : List Flow) => wfNode k [pair key (jsonText t), pair "puts" (jsonArray ps)]
+def wfMany : Name -> Name -> List Flow -> Flow := fun (k key : Name) (es : List Flow) => wfNode k [pair key (jsonArray es)]
+def lit : Text -> Flow := fun (t : Text) => wfNode "lit" [pair "text" (jsonText t)]
+def fill : Text -> List Flow -> Flow := wfPuts "fill" "text"
+def say : Text -> Flow := fun (t : Text) => fill t nil
+def file : Text -> List Flow -> Flow := wfPuts "file" "name"
+def num : Int -> Flow := fun (n : Int) => wfNode "num" [pair "value" (jsonInt n)]
+def flag : Bool -> Flow := fun (c : Bool) => wfNode "flag" [pair "value" (jsonBool c)]
+def noValue : Flow := wfNode "noValue" nil
+def v : Text -> Flow := wfPath "v"
+def given : Text -> Flow := wfPath "given"
+def get : Name -> Flow -> Flow := fun (f : Name) (e : Flow) => wfNode "get" [pair "field" (jsonText f), pair "of" e]
+def trust : Ty -> Flow -> Flow := fun (t : Ty) (e : Flow) => wfNode "trust" [pair "ty" t, pair "of" e]
+def own : Name -> Flow := fun (p : Name) => put (option p (fun (t : Text) => t) (fold (fun (t : Text) (found : Option Text) => some (option t (fun (s : Text) => s) found)) none (textSplit "." p))) (v p)
+def spread : Flow -> Flow := wfOf "spread"
+def obj : List Flow -> Flow := wfMany "obj" "parts"
+def listOf : List Flow -> Flow := wfMany "listOf" "items"
+def table : List Flow -> Flow := wfMany "table" "rows"
+def look : Flow -> Flow -> Flow := fun (e key : Flow) => wfNode "look" [pair "of" e, pair "key" key]
+def wfTwo : Name -> List (Prod Name Json) -> Flow -> Flow -> Flow := fun (k : Name) (ps : List (Prod Name Json)) (a b : Flow) => wfNode k (listAppend ps [pair "a" a, pair "b" b])
+def wfOp : Text -> Flow -> Flow -> Flow := fun (o : Text) => wfTwo "op" [pair "op" (jsonText o)]
+def same : Flow -> Flow -> Flow := wfOp "==="
+def differ : Flow -> Flow -> Flow := wfOp "!=="
+def lt : Flow -> Flow -> Flow := wfOp "<"
+def le : Flow -> Flow -> Flow := wfOp "<="
+def gt : Flow -> Flow -> Flow := wfOp ">"
+def ge : Flow -> Flow -> Flow := wfOp ">="
+def add : Flow -> Flow -> Flow := wfOp "+"
+def sub : Flow -> Flow -> Flow := wfOp "-"
+def mul : Flow -> Flow -> Flow := wfOp "*"
+def minOf : Flow -> Flow -> Flow := wfTwo "best" [pair "fn" (jsonText "min")]
+def maxOf : Flow -> Flow -> Flow := wfTwo "best" [pair "fn" (jsonText "max")]
+def append : Flow -> Flow -> Flow := wfTwo "append" nil
+def allTrue : List Flow -> Flow := wfMany "allTrue" "items"
+def anyTrue : List Flow -> Flow := wfMany "anyTrue" "items"
+def isNot : Flow -> Flow := wfOf "isNot"
+def choose : Flow -> Flow -> Flow -> Flow := fun (c : Flow) => wfTwo "choose" [pair "if" c]
+def orElse : Flow -> Flow -> Flow := fun (e other : Flow) => wfNode "orElse" [pair "of" e, pair "other" other]
+def divUp : Flow -> Int -> Flow := fun (e : Flow) (n : Int) => wfNode "divUp" [pair "of" e, pair "by" (jsonInt n)]
+def modOf : Flow -> Int -> Flow := fun (e : Flow) (n : Int) => wfNode "modOf" [pair "of" e, pair "by" (jsonInt n)]
+
+-- Lists. The first text names the item, or the item and the index: "x" or "x i".
+def wfWord : Nat -> Text -> Json := fun (n : Nat) (t : Text) => jsonText (wfPiece " " n t)
+-- All after the first word, so a third name is not lost and the checker refuses it.
+def wfRest : Text -> Json := fun (t : Text) => jsonText (textSlice t (textLen (textConcat (wfPiece " " 0 t) " ")) (textLen t))
+def wfOver : Text -> Text -> Flow -> Flow -> Flow := fun (f t : Text) (xs e : Flow) => wfNode "over" [pair "fn" (jsonText f), pair "x" (wfWord 0 t), pair "i" (wfRest t), pair "list" xs, pair "by" e]
+def each : Text -> Flow -> Flow -> Flow := wfOver "map"
+def flatEach : Text -> Flow -> Flow -> Flow := wfOver "flatMap"
+def keepIf : Text -> Flow -> Flow -> Flow := wfOver "filter"
+def someOf : Text -> Flow -> Flow -> Flow := wfOver "some"
+def every : Text -> Flow -> Flow -> Flow := wfOver "every"
+def findIn : Text -> Flow -> Flow -> Flow := wfOver "find"
+def sortBy : Text -> Flow -> Flow -> Flow := wfOver "sort"
+def sortDown : Text -> Flow -> Flow -> Flow := wfOver "sortDown"
+def uniqueBy : Text -> Flow -> Flow -> Flow := wfOver "unique"
+def sumOf : Text -> Flow -> Flow -> Flow := wfOver "sum"
+def countBy : Text -> Flow -> Flow -> Flow := wfOver "countBy"
+def mapOf : Text -> Flow -> Flow -> Flow -> Flow := fun (t : Text) (xs key e : Flow) => wfNode "mapOf" [pair "x" (wfWord 0 t), pair "i" (wfRest t), pair "list" xs, pair "key" key, pair "value" e]
+-- The rows {key, value} of a map, in the order of Object.entries.
+def rowsOf : Flow -> Flow := wfOf "rowsOf"
+def eachDo : Text -> Flow -> List Flow -> Flow := fun (t : Text) (xs : Flow) (ss : List Flow) => wfNode "eachDo" [pair "x" (wfWord 0 t), pair "i" (wfRest t), pair "list" xs, pair "body" (jsonArray ss)]
+def notNull : Flow -> Flow := wfOf "notNull"
+def countOf : Flow -> Flow := wfOf "countOf"
+def slice : Flow -> Flow -> Flow -> Flow := fun (lo hi e : Flow) => wfNode "slice" [pair "from" lo, pair "to" hi, pair "of" e]
+def take : Int -> Flow -> Flow := fun (n : Int) => slice (num 0) (num n)
+def drop : Int -> Flow -> Flow := fun (n : Int) => slice (num n) noValue
+def itemAt : Flow -> Flow -> Flow := fun (e n : Flow) => wfNode "itemAt" [pair "of" e, pair "at" n]
+def firstOf : Flow -> Flow := fun (e : Flow) => itemAt e (num 0)
+def lastOf : Flow -> Flow := fun (e : Flow) => itemAt e (num (intNeg 1))
+def hasItem : Flow -> Flow -> Flow := fun (e x : Flow) => wfNode "hasItem" [pair "of" e, pair "item" x]
+def shards : Flow -> Flow -> Flow := fun (n e : Flow) => wfNode "shards" [pair "n" n, pair "of" e]
+
+-- Text.
+def wfTextOf : Name -> Name -> Text -> Flow -> Flow := fun (k key : Name) (t : Text) (e : Flow) => wfNode k [pair key (jsonText t), pair "of" e]
+def joinWith : Text -> Flow -> Flow := wfTextOf "joinWith" "sep"
+def splitOn : Text -> Flow -> Flow := wfTextOf "splitOn" "sep"
+def jsonWide : Int -> Flow -> Flow := fun (n : Int) (e : Flow) => wfNode "json" [pair "of" e, pair "indent" (jsonInt n)]
+def json : Flow -> Flow := jsonWide 0
+def wfClip : Text -> Text -> Int -> Flow -> Flow := fun (end mark : Text) (n : Int) (e : Flow) => wfNode "clip" [pair "n" (jsonInt n), pair "of" e, pair "end" (jsonText end), pair "mark" (jsonText mark)]
+def clip : Int -> Flow -> Flow := wfClip "head" ""
+def clipTail : Int -> Flow -> Flow := wfClip "tail" ""
+def clipMark : Int -> Text -> Flow -> Flow := fun (n : Int) (mark : Text) => wfClip "head" mark n
+def lower : Flow -> Flow := wfTextOf "textFn" "fn" "toLowerCase"
+def trim : Flow -> Flow := wfTextOf "textFn" "fn" "trim"
+def hasText : Text -> Flow -> Flow := wfTextOf "hasText" "part"
+def hasCount : Text -> Flow -> Flow := wfTextOf "hasCount" "word"
+def wfBudget : Text -> Flow := fun (t : Text) => wfNode "budget" [pair "part" (jsonText t)]
+def budgetTotal : Flow := wfBudget "total"
+def budgetSpent : Flow := wfBudget "spent"
+def budgetLeft : Flow := wfBudget "left"
+
+-- Options of ask.
+def label : Flow -> Opt := fun (e : Flow) => ([pair "label" e])
+def phase : Text -> Opt := fun (t : Text) => ([pair "phase" (lit t)])
+def phaseFrom : Text -> Opt := fun (x : Text) => ([pair "phase" (v x)])
+def crew : Text -> Text -> Text -> Opt := fun (kind model effort : Text) => ([pair "agentType" (lit kind), pair "model" (lit model), pair "effort" (lit effort)])
+def schema : Ty -> Opt := fun (t : Ty) => ([pair "schema" t])
+def worktree : Opt := [pair "worktree" (flag true)]
+def remark : Text -> Opt := fun (t : Text) => ([pair "remark" (lit t)])
+
+-- Steps.
+def wfNamed : Name -> Name -> List (Prod Name Json) -> Flow := fun (k x : Name) (ps : List (Prod Name Json)) => wfNode k (cons (pair "x" (jsonText x)) ps)
+def wfBody : List Flow -> Prod Name Json := fun (ss : List Flow) => pair "body" (jsonArray ss)
+def wfAsk : Bool -> Name -> List Opt -> Flow -> Flow := fun (why : Bool) (x : Name) (os : List Opt) (e : Flow) => wfNamed "ask" x [pair "why" (jsonBool why), pair "opts" (jsonArray (map (fun (p : Prod Name Json) => put (first p) (second p)) (bind os (fun (o : Opt) => o)))), pair "prompt" e]
+def ask : Name -> List Opt -> Flow -> Flow := wfAsk false
+def askWhy : Name -> List Opt -> Flow -> Flow := wfAsk true
+def val : Name -> Flow -> Flow := fun (x : Name) (e : Flow) => wfNamed "val" x [pair "e" e]
+def set : Name -> Flow -> Flow := fun (x : Name) (e : Flow) => wfNamed "set" x [pair "e" e]
+def keep : Name -> Ty -> Flow -> Flow := fun (x : Name) (t : Ty) (e : Flow) => wfNamed "keep" x [pair "ty" t, pair "e" e]
+def whenElse : Flow -> List Flow -> List Flow -> Flow := fun (c : Flow) (yes no : List Flow) => wfNode "when" [pair "if" c, pair "then" (jsonArray yes), pair "other" (jsonArray no)]
+def when : Flow -> List Flow -> Flow := fun (c : Flow) (yes : List Flow) => whenElse c yes nil
+def ifNull : Text -> List Flow -> Flow := fun (p : Text) => when (isNot (given p))
+def rounds : Name -> Int -> List Flow -> Flow := fun (x : Name) (n : Int) (ss : List Flow) => wfNamed "rounds" x [pair "cap" (jsonInt n), wfBody ss]
+def stop : Flow := wfNode "stop" nil
+def done : Flow -> Flow := fun (e : Flow) => wfNode "done" [pair "e" e]
+def log : Flow -> Flow := fun (e : Flow) => wfNode "log" [pair "e" e]
+def startPhase : Text -> Flow := fun (t : Text) => wfNode "startPhase" [pair "title" (jsonText t)]
+def par : List Flow -> Flow := wfMany "par" "branches"
+def branch : Name -> List Flow -> Flow := fun (x : Name) (ss : List Flow) => wfNamed "branch" x [wfBody ss]
+def stage : Name -> List Flow -> Flow := fun (x : Name) (ss : List Flow) => wfNamed "stage" x [wfBody ss]
+def wfFan : Name -> Name -> Name -> Text -> Int -> Flow -> List Flow -> Flow := fun (k key x : Name) (t : Text) (n : Int) (xs : Flow) (ss : List Flow) => wfNamed k x [pair "item" (wfWord 0 t), pair "i" (wfRest t), pair "cap" (jsonInt n), pair "list" xs, pair key (jsonArray ss)]
+def fanOut : Name -> Text -> Int -> Flow -> List Flow -> Flow := wfFan "fanOut" "body"
+-- One item after the other. The name is not a variable: it names the items over the cap in run.dropped and in the log.
+def inTurn : Name -> Text -> Int -> Flow -> List Flow -> Flow := wfFan "inTurn" "body"
+def pipe : Name -> Text -> Int -> Flow -> List Flow -> Flow := wfFan "pipe" "stages"
+def helper : Name -> List Flow -> List Flow -> Flow := fun (x : Name) (fs ss : List Flow) => wfNamed "helper" x [pair "params" (jsonArray fs), wfBody ss]
+def call : Name -> Name -> List Flow -> Flow := fun (x f : Name) (es : List Flow) => wfNamed "call" x [pair "helper" (jsonText f), pair "values" (jsonArray es)]
+def child : Name -> Flow -> Int -> Ty -> Flow -> Flow := fun (x : Name) (target : Flow) (n : Int) (t : Ty) (e : Flow) => wfNamed "child" x [pair "target" target, pair "share" (jsonInt n), pair "ty" t, pair "args" e]
+def wfTarget : Text -> Text -> Flow := fun (how to : Text) => wfNode "target" [pair "by" (jsonText how), pair "to" (jsonText to), pair "ours" (jsonBool true)]
+def byName : Text -> Flow := wfTarget "name"
+def byPath : Text -> Flow := wfTarget "path"
+def foreign : Flow -> Flow := wfWith "ours" (jsonBool false)
+
+-- Program.
+def titleOn : Text -> Text -> Text -> Flow := fun (t detail model : Text) => wfNode "title" [pair "title" (jsonText t), pair "detail" (jsonText detail), pair "model" (jsonText model)]
+def title : Text -> Text -> Flow := fun (t detail : Text) => titleOn t detail ""
+def workflow : Text -> Text -> List Flow -> Ty -> List Flow -> Flow := fun (name what : Text) (ts : List Flow) (args : Ty) (ss : List Flow) => wfNode "workflow" [pair "name" (jsonText name), pair "what" (jsonText what), pair "whenToUse" (jsonText ""), pair "phases" (jsonArray ts), pair "args" args, wfBody ss, pair "cap" (jsonInt 56)]
+def whenToUse : Text -> Flow -> Flow := fun (t : Text) => wfWith "whenToUse" (jsonText t)
+def agentCap : Int -> Flow -> Flow := fun (n : Int) => wfWith "cap" (jsonInt n)

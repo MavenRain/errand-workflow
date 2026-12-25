@@ -1,0 +1,15 @@
+-- Laws about the names of the self-test cases. langc check test/selftest-name-laws.lang
+import "../flow.lang" (Name)
+import "../read.lang" (items, part, txt)
+import "selftest-cases.lang" (Case, control, stepCases, valueCases)
+
+def quiet : List Name := nil
+-- The first part of a case is its name.
+def sayName : Case -> Name := fun (c : Case) => txt (part (option jsonNull (fun (p : Json) => p) (listGet (items c "parts") 0)) "value") "text"
+def times : List Name -> Name -> Nat := fun (ns : List Name) (n : Name) => listLen (filter (textEq n) ns)
+-- Names that occur more than one time.
+def repeated : List Case -> List Name := fun (cs : List Case) => (fun (ns : List Name) => filter (fun (n : Name) => intLt 1 (natToInt (times ns n))) ns) (map sayName cs)
+def lawOnce : Path (Prod (List Name) (List Name)) (pair (repeated valueCases) (repeated stepCases)) (pair quiet quiet) := refl
+-- One control in each program: a case with a wrong expected text.
+def controls : List Case -> List Name := fun (cs : List Case) => filter (textEq control) (map sayName cs)
+def lawControl : Path (Prod (List Name) (List Name)) (pair (controls valueCases) (controls stepCases)) (pair [control] [control]) := refl

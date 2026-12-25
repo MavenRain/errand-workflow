@@ -1,0 +1,100 @@
+-- From an Errand source to the JavaScript of the Workflow tool (design/30-publish.md section 2). The names of this file start with pub.
+-- Last line of a program: def main : Entry := entryOf 8000000 0 (publish "/ABS/my-flow.lang" flow) onInt
+import "flow.lang" (Complaint, Files, Flow, JsText, Name)
+import "read.lang" (allOf, kind, lazyIf, txt)
+import "prompt.lang" (filesOf, isFileName)
+import "check.lang" (complaints)
+import "print.lang" (lastLine, programJs)
+
+def SourcePath : Type 0 := Text
+def OutputPath : Type 0 := Text
+def Argument : Type 0 := Text
+def Report : Type 0 := Text
+def Loaded : Type 0 := Sum Complaint Text
+def Reason : Type 0 := Text
+def Digest : Type 0 := Text
+def FileMode : Type 0 := Nat
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def tell : Report -> ExitCode -> Script ExitCode := fun (t : Report) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode code)
+def pubRefuse : Report -> Script ExitCode := fun (t : Report) => tell t (exitCodeOf 2)
+-- The next step is computed only without a fault.
+def pubUnless : Option Complaint -> (Unit -> Script ExitCode) -> Script ExitCode := fun (f : Option Complaint) (next : Unit -> Script ExitCode) => option next (fun (t : Complaint) (_ : Unit) => pubRefuse t) f unit
+
+-- Paths and arguments.
+def pubJs : SourcePath -> Option OutputPath := fun (s : SourcePath) => map (fun (n : Nat) => textConcat (textSlice s 0 n) ".js") (intToNat (intSub (natToInt (textLen s)) 5))
+def pubOut : SourcePath -> Argument -> Option OutputPath := fun (s : SourcePath) (a : Argument) => boolIf (textEq a "check") (pubJs s) (boolIf (boolAnd (textStartsWith "/" a) (textEndsWith ".js" a)) (some a) none)
+def outputPath : SourcePath -> List Argument -> Option OutputPath := fun (s : SourcePath) (as : List Argument) => boolIf (intLt 1 (natToInt (listLen as))) none (option (pubJs s) (pubOut s) (listGet as 0))
+def pubOnlyCheck : List Argument -> Bool := fun (as : List Argument) => option false (textEq "check") (listGet as 0)
+def pubNoPath : Option Text := none
+def pubBeside : SourcePath -> Name -> Text := fun (s : SourcePath) (n : Name) => option n (fun (t : Text) => t) (fold (fun (x : Text) (rest : Option Text) => some (option n (fun (r : Text) => "{x}/{r}") rest)) pubNoPath (textSplit "/" s))
+
+-- Texts.
+def pubUsage : SourcePath -> Report := fun (s : SourcePath) => "usage: langc run {s} main [check or /ABS/OUT.js]"
+def pubUnwritten : OutputPath -> Reason -> Report := fun (out : OutputPath) (why : Reason) => "cannot write {out}: {why}"
+def pubWhy : FsErr -> Reason := fun (e : FsErr) => fold "the folder does not exist" "no permission" "a part of the path is not a folder" "it is a folder" "it exists already" "it is a folder with files" "the disk is full" "it is on another disk" "the name is too long" "the disk gave an error" "a limit of the system" (fun (n : Nat) => "system error {intToText (natToInt n)}") e
+def pubAbsent : OutputPath -> Report := fun (out : OutputPath) => "{out} does not exist yet"
+def pubStale : OutputPath -> Report := fun (out : OutputPath) => "{out} is not up to date"
+def pubClean : Option Report -> Report := fun (but : Option Report) => option "clean" (fun (t : Report) => "clean, but {t}") but
+def pubWritten : OutputPath -> JsText -> Report := fun (out : OutputPath) (js : JsText) => "written {out} ({intToText (natToInt (listLen (textLines js)))} lines)"
+def reportText : OutputPath -> List Complaint -> Report := fun (out : OutputPath) (cs : List Complaint) => (fun (n : Int) => textJoin "\n" (cons "refused: {intToText n} {boolIf (intEq n 1) "complaint" "complaints"}, {out} was not changed" cs)) (natToInt (listLen cs))
+
+-- Prompt files.
+def pubTooBig : Name -> Complaint := fun (n : Name) => "prompt file {n}: it is over 200000 bytes"
+def pubLoaded : Name -> Bytes -> Loaded := fun (n : Name) (b : Bytes) => boolIf (intLt 200000 (natToInt (bytesLen b))) (inl (pubTooBig n)) (option (inl "prompt file {n}: it is not UTF-8") (fun (t : Text) => option (inr t) (fun (_ : Nat) => inl "prompt file {n}: it has a carriage return") (textFind "\r" t)) (bytesToText b))
+def fileFault : Name -> Bytes -> Option Complaint := fun (n : Name) (b : Bytes) => either (fun (c : Complaint) => some c) (fun (_ : Text) => none) (pubLoaded n b)
+def pubManyFault : List Name -> Option Complaint := fun (ns : List Name) => boolIf (intLt 20 (natToInt (listLen ns))) (some "there are {intToText (natToInt (listLen ns))} prompt files, but at most 20 are possible") none
+
+-- Faults of the source and of the old output.
+def pubBad : SourcePath -> Text -> Complaint := fun (s : SourcePath) (why : Text) => "cannot use the source {s}: {why}; correct the path in publish"
+def pubSourceFault : SourcePath -> Option Complaint := fun (s : SourcePath) => boolIf (boolAnd (textStartsWith "/" s) (textEndsWith ".lang" s)) none (some (pubBad s "it is not an absolute path to a .lang file"))
+-- A word of the program that the source must hold. A word that Errand source writes with a backslash is not compared.
+def pubNotThere : SourcePath -> Text -> Text -> Complaint := fun (s : SourcePath) (what word : Text) => "{s} does not contain the {what} \"{word}\"; if this file is a copy, correct the path in publish; if the {what} is computed or comes from another file, write it in {s}, for example in a comment"
+def pubHas : Text -> Text -> Bool := fun (t word : Text) => option false (fun (_ : Nat) => true) (textFind word t)
+def pubEscaped : Text -> Bool := fun (word : Text) => boolNot (allOf Text (fun (c : Text) => boolNot (pubHas word c)) ["\"", "\\", "\{", "\n", "\t", "\r"])
+def pubWordFault : SourcePath -> Text -> Prod Text Text -> List Complaint := fun (s : SourcePath) (t : Text) (w : Prod Text Text) => boolIf (boolOr (pubEscaped (second w)) (pubHas t "\"{second w}\"")) nil [pubNotThere s (first w) (second w)]
+-- A program that is no workflow has no name. The checker tells that fault.
+def pubTextFault : SourcePath -> Flow -> Text -> Option Complaint := fun (s : SourcePath) (p : Flow) (t : Text) => boolIf (textEq (kind p) "workflow") (listGet (bind [pair "name" (txt p "name"), pair "description" (txt p "what")] (pubWordFault s t)) 0) none
+
+-- The last line gets the SHA-256 of the text before it, so a later run sees an edit by hand.
+def pubDigest : JsText -> Digest := fun (t : JsText) => hexEncode (sha256ToBytes (sha256 (textToBytes t)))
+def pubTrim : JsText -> JsText := fun (t : JsText) => boolIf (textEndsWith "\n" t) (option t (textSlice t 0) (intToNat (intSub (natToInt (textLen t)) 1))) t
+def pubSeal : JsText -> JsText := fun (js : JsText) => (fun (t : JsText) => "{t} Checksum {pubDigest t}.\n") (pubTrim js)
+def pubForeign : SourcePath -> OutputPath -> Complaint := fun (s : SourcePath) (out : OutputPath) => "{out} was not generated from {s}; delete it or choose another output"
+def pubEdited : SourcePath -> OutputPath -> Complaint := fun (s : SourcePath) (out : OutputPath) => "{out} was edited after it was generated; move the change to {s}, then delete {out}"
+-- An output from the time before the checksum: nobody can tell if it was edited, so it is not overwritten.
+def pubUnsealed : SourcePath -> OutputPath -> Complaint := fun (s : SourcePath) (out : OutputPath) => "{out} has no checksum, so an edit would not be seen; move any change to {s}, then delete {out}"
+def pubPlainFault : SourcePath -> OutputPath -> Text -> Option Complaint := fun (s : SourcePath) (out : OutputPath) (old : Text) => some (boolIf (textEndsWith "\n{lastLine s}" (pubTrim old)) (pubUnsealed s out) (pubForeign s out))
+def pubSealFault : SourcePath -> OutputPath -> Text -> Nat -> Option Complaint := fun (s : SourcePath) (out : OutputPath) (old : Text) (n : Nat) => (fun (same : Bool) => boolIf same none (some (pubEdited s out))) (option false (fun (end : Nat) => textEq (pubTrim (pubSeal (textSlice old 0 end))) (pubTrim old)) (intToNat (intAdd (natToInt n) (natToInt (textLen "\n{lastLine s}")))))
+def pubOldFault : SourcePath -> OutputPath -> Text -> Option Complaint := fun (s : SourcePath) (out : OutputPath) (old : Text) => option (pubPlainFault s out old) (pubSealFault s out old) (textFind "\n{lastLine s} Checksum " old)
+
+-- Faults of the new text and of the place of the output.
+def pubLongFault : OutputPath -> JsText -> Option Complaint := fun (out : OutputPath) (js : JsText) => (fun (n : Int) => boolIf (intLt 524288 n) (some (pubUnwritten out "the script has {intToText n} bytes, but the Workflow tool takes at most 524288; make the prompts shorter or split the workflow into children")) none) (natToInt (textByteLen js))
+-- The owner can write when the bit 128 is set. A mode is below 4096, so 256 fits into it at most 15 times.
+def pubCanWrite : FileMode -> Bool := fun (m : FileMode) => boolNot (allOf Int (fun (k : Int) => (fun (rest : Int) => boolNot (boolAnd (intLe 128 rest) (intLt rest 256))) (intSub (natToInt m) (intMul k 256))) [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+def pubKindFault : OutputPath -> FsKind -> FileMode -> Option Complaint := fun (out : OutputPath) (k : FsKind) (m : FileMode) => fold (boolIf (pubCanWrite m) none (some "{out} is read-only; make it writable or choose another output")) (some (pubUnwritten out "it is a folder")) (some "{out} is a link; give the path of the real file") (some (pubUnwritten out "it is not a normal file")) k
+
+-- Reads a file up to a cap. What to do: with its bytes, over the cap, when it is not there, when it was not read.
+def pubIsMissing : FsErr -> Bool := fun (e : FsErr) => fold true false false false false false false false false false false (fun (_ : Nat) => false) e
+def pubErrFault : OutputPath -> FsErr -> Option Complaint := fun (out : OutputPath) (e : FsErr) => boolIf (pubIsMissing e) none (some (pubUnwritten out (pubWhy e)))
+def pubRead : Text -> Nat -> (Bytes -> Script ExitCode) -> Script ExitCode -> (Unit -> Script ExitCode) -> Script ExitCode -> Script ExitCode := fun (path : Text) (cap : Nat) (whole : Bytes -> Script ExitCode) (over : Script ExitCode) (missing : Unit -> Script ExitCode) (unread : Script ExitCode) => option unread (fun (p : FsPath) => scriptBind (Capped FsErr Bytes) ExitCode (fsRead p cap) (fun (r : Capped FsErr Bytes) => fold whole over (fun (e : FsErr) => lazyIf (Script ExitCode) (pubIsMissing e) missing (fun (_ : Unit) => unread)) r)) (fsPath (textToBytes path))
+
+-- The steps, from the last to the first.
+def pubSave : OutputPath -> JsText -> Script ExitCode := fun (out : OutputPath) (js : JsText) => option (pubRefuse (pubUnwritten out "the path is not possible")) (fun (p : FsPath) => scriptBind (Result FsErr Unit) ExitCode (fsReplace p (textToBytes js)) (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Script ExitCode) (fun (e : FsErr) => pubRefuse (pubUnwritten out (pubWhy e))) (fun (_ : Unit) => tell (pubWritten out js) (exitCodeOf 0)) r)) (fsPath (textToBytes out))
+-- With check (only) nothing is written: a fault or a change of the output is told behind "clean", with exit 0.
+def pubStop : Bool -> Report -> Script ExitCode := fun (only : Bool) (t : Report) => boolIf only (tell (pubClean (some t)) (exitCodeOf 0)) (pubRefuse t)
+def pubOrStop : Bool -> Option Complaint -> (Unit -> Script ExitCode) -> Script ExitCode := fun (only : Bool) (f : Option Complaint) (next : Unit -> Script ExitCode) => option next (fun (t : Complaint) (_ : Unit) => pubStop only t) f unit
+def pubPut : Bool -> OutputPath -> JsText -> Report -> Script ExitCode := fun (only : Bool) (out : OutputPath) (js : JsText) (why : Report) => lazyIf (Script ExitCode) only (fun (_ : Unit) => pubStop true why) (fun (_ : Unit) => pubSave out js)
+def pubStore : SourcePath -> OutputPath -> Bool -> JsText -> Script ExitCode := fun (s : SourcePath) (out : OutputPath) (only : Bool) (js : JsText) => (fun (foreign : Script ExitCode) => pubRead out 1000000 (fun (b : Bytes) => option foreign (fun (old : Text) => lazyIf (Script ExitCode) (textEq old js) (fun (_ : Unit) => tell (boolIf only (pubClean none) "no change {out}") (exitCodeOf 0)) (fun (_ : Unit) => pubOrStop only (pubOldFault s out old) (fun (_ : Unit) => pubPut only out js (pubStale out)))) (bytesToText b)) (pubStop only "{out} has over 1000000 bytes, so it was not compared; delete it or choose another output") (fun (_ : Unit) => pubPut only out js (pubAbsent out)) (pubStop only (pubUnwritten out "it cannot be read"))) (pubStop only (pubForeign s out))
+-- The fault of the place of the output, if there is one. fsStat with false looks at a link and not at its target.
+def pubPlace : OutputPath -> (Option Complaint -> Script ExitCode) -> Script ExitCode := fun (out : OutputPath) (next : Option Complaint -> Script ExitCode) => option (next (some (pubUnwritten out "the path is not possible"))) (fun (p : FsPath) => scriptBind (Result FsErr FsStat) ExitCode (fsStat p false) (fun (r : Result FsErr FsStat) => next (resultCase FsErr FsStat (Option Complaint) (pubErrFault out) (fun (st : FsStat) => pubKindFault out (fsStatKind st) (fsStatMode st)) r))) (fsPath (textToBytes out))
+-- pubPlace stands between the complaints and the script text, because each command starts with new evaluation steps.
+def pubMake : SourcePath -> OutputPath -> Bool -> Flow -> Files -> Script ExitCode := fun (s : SourcePath) (out : OutputPath) (only : Bool) (p : Flow) (fs : Files) => pubPlace out (fun (place : Option Complaint) => (fun (js : JsText) => pubUnless (pubLongFault out js) (fun (_ : Unit) => pubOrStop only place (fun (_ : Unit) => pubStore s out only js))) (pubSeal (programJs fs s p)))
+def pubJudge : SourcePath -> OutputPath -> Bool -> Flow -> Files -> Script ExitCode := fun (s : SourcePath) (out : OutputPath) (only : Bool) (p : Flow) (fs : Files) => (fun (cs : List Complaint) => lazyIf (Script ExitCode) (intLt 0 (natToInt (listLen cs))) (fun (_ : Unit) => tell (reportText out cs) (exitCodeOf 1)) (fun (_ : Unit) => pubMake s out only p fs)) (complaints fs p)
+-- A file that is not there stays out of Files, so the checker tells it with the other complaints.
+def pubLoad : SourcePath -> Name -> (Files -> Script ExitCode) -> Files -> Script ExitCode := fun (s : SourcePath) (n : Name) (rest : Files -> Script ExitCode) (fs : Files) => pubRead (pubBeside s n) 200000 (fun (b : Bytes) => either pubRefuse (fun (t : Text) => rest (mapInsert fs n t)) (pubLoaded n b)) (pubRefuse (pubTooBig n)) (fun (_ : Unit) => rest fs) (pubRefuse "prompt file {n}: it was not read")
+def pubNoFiles : Files := mapEmpty
+def pubFiles : SourcePath -> List Name -> (Files -> Script ExitCode) -> Script ExitCode := fun (s : SourcePath) (ns : List Name) (next : Files -> Script ExitCode) => pubUnless (pubManyFault ns) (fun (_ : Unit) => fold (pubLoad s) next (filter isFileName ns) pubNoFiles)
+def pubGo : SourcePath -> Flow -> List Argument -> Script ExitCode := fun (s : SourcePath) (p : Flow) (as : List Argument) => (fun (unread : Script ExitCode) => option (pubRefuse (pubUsage s)) (fun (out : OutputPath) => pubRead s 1000000 (fun (b : Bytes) => option unread (fun (t : Text) => pubUnless (pubTextFault s p t) (fun (_ : Unit) => pubFiles s (filesOf p) (pubJudge s out (pubOnlyCheck as) p))) (bytesToText b)) unread (fun (_ : Unit) => unread) unread) (outputPath s as)) (pubRefuse (pubBad s "it was not read"))
+-- An argument that is not UTF-8 becomes the empty text, and that is a wrong argument.
+def publish : SourcePath -> Flow -> Script ExitCode := fun (s : SourcePath) (p : Flow) => pubUnless (pubSourceFault s) (fun (_ : Unit) => scriptBind (List Bytes) ExitCode argv (fun (as : List Bytes) => pubGo s p (map (fun (b : Bytes) => option "" (fun (t : Text) => t) (bytesToText b)) as)))

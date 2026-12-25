@@ -1,0 +1,50 @@
+-- The gate of the library: one line for each step, a failure in full, exit 0 when all passed and 1 when one failed.
+-- langc run /Users/oobi/Documents/errand-workflow/test/gate.lang main      everything, about 90 seconds
+-- langc run /Users/oobi/Documents/errand-workflow/test/gate.lang fast      without the changed-word tests, about 20 seconds
+-- langc run /Users/oobi/Documents/errand-workflow/test/gate.lang words     only the changed-word tests, about 70 seconds
+-- Writes only below build/. It starts no workflow and changes no generated file. Run one gate at a time in one folder.
+-- gate-faults.lang shows that it can fail.
+import "run.lang" (coreFiles, onInt)
+import "ports.lang" (Made, PortName, flatName, madeFiles, portNames)
+import "compare-files.lang" (root)
+import "readme.lang" (flat, langc, syntax)
+import "steps.lang"
+
+-- A path below the root.
+def LibFile : Type 0 := Text
+def EntryName : Type 0 := Text
+def place : Text := "{root}/build/gate"
+
+def testFiles : List LibFile := ["test/check-mutants.lang", "test/steps.lang", "test/markdown.lang", "test/markdown-laws.lang", "test/readme.lang", "test/gate.lang", "test/relocate.lang", "test/replay.lang", "test/gate-faults.lang"]
+def checked : LibFile -> Script Checked := fun (f : LibFile) => command "check {f}" (exitIs 0) [langc, "check", "{root}/{f}"]
+
+-- publish would write over a generated file that somebody edited. So the gate generates each file again
+-- in build/gate, and the file of the library must have the same bytes: nothing changed.
+def Arg : Type 0 := Text
+def argAt : List Arg -> Nat -> List Arg := fun (as : List Arg) (n : Nat) => option nil (fun (a : Arg) => ([a])) (listGet as n)
+-- The file and the entry, then the output file of the gate.
+def argsTo : Text -> List Arg -> List Arg := fun (out : Text) (as : List Arg) => listAppend (argAt as 0) (listAppend (argAt as 1) [out])
+def lawArgsTo : Path (List (List Arg)) (map (argsTo "/o.js") [["a.lang", "main"], ["a.lang", "steps", "/a.js"]]) [["a.lang", "main", "/o.js"], ["a.lang", "steps", "/o.js"]] := refl
+def generated : Made -> List (Script Checked) := fun (m : Made) => (fun (name out : Text) => listAppend [
+  command "generate {name}" (exitIs 0) (listAppend [langc, "run"] (argsTo out (first m))),
+  command "nothing changed in {name}" (exitIs 0) ["/usr/bin/cmp", out, second m]] (syntax out)) (flatName (second m)) "{place}/{flatName (second m)}"
+
+-- The comparison script of each port and of the agents program.
+def comparison : Text -> List Arg -> List (Script Checked) := fun (name : Text) (as : List Arg) => cons (command "compare.lang {name}" (exitIs 0) (listAppend [langc, "run", "{root}/compare/compare.lang"] (listAppend as ["{place}/compare-{name}.js"]))) (syntax "{place}/compare-{name}.js")
+def ofPort : PortName -> List (Script Checked) := fun (p : PortName) => comparison p ["main", "{root}/examples/{p}/original.js", "{root}/examples/{p}/flow.js", "{root}/examples/{p}/cases.json"]
+def ofAgents : List (Script Checked) := comparison "agents" ["alone", "{root}/test/agents.js", "{root}/test/agents.json"]
+
+-- The changed-word tests. All use folders below build/ with fixed names: never start two of them at the same time.
+def WordTest : Type 0 := Prod LibFile EntryName
+def wordTests : List WordTest := [pair "mutants" "main", pair "mutants" "read", pair "mutants" "sets", pair "compare-mutants" "main", pair "print-mutants" "main", pair "prompt-mutants" "main", pair "check-mutants" "main", pair "turn-mutants" "main", pair "narrow-mutants" "main", pair "publish-mutants" "main", pair "runtime-mutants" "main", pair "selftest-mutants" "main", pair "tier-mutants" "main", pair "types-mutants" "main"]
+def wordTest : WordTest -> Script Checked := fun (w : WordTest) => command "changed words: {first w}.lang {second w}" allSeen [langc, "run", "{root}/test/{first w}.lang", second w]
+
+def changedWords : List (Script Checked) := map wordTest wordTests
+def fastSteps : List (Script Checked) := flat [
+  [command "remove build/gate" (exitIs 0) ["/bin/rm", "-rf", place], command "folder build/gate" (exitIs 0) ["/bin/mkdir", "-p", place]],
+  map checked (listAppend (map (fun (j : Prod Text (List Bytes)) => first j) coreFiles) testFiles),
+  flat (map generated madeFiles), flat (map ofPort portNames), ofAgents,
+  [command "README.md: each block and each example" (exitIs 0) [langc, "run", "{root}/test/readme.lang", "main"]]]
+def main : Entry := entryOf 40000000 0 (allSteps root (listAppend fastSteps changedWords)) onInt
+def fast : Entry := entryOf 40000000 0 (allSteps root fastSteps) onInt
+def words : Entry := entryOf 40000000 0 (allSteps root changedWords) onInt

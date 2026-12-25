@@ -1,0 +1,9 @@
+WHAT TO CHECK in each repo, with evidence from the files themselves:
+1. Does any token target, 'make check' or CI file still start cargo, cargocho, rustc or a compiled Rust binary? Follow variables and scripts, also a C helper that starts processes. Look for variables, prerequisites, .PHONY names, clean rules and help texts that now refer to something that is gone.
+2. Is any test weaker than before, apart from the removed Rust run? A failed or wrong langc or Python output must still be refused. A counter such as '5 of 5' must be computed from real comparisons and compared with the right total. A missing output file, an empty result folder or a missing row must not pass. Compare with the text at HEAD.
+3. Does the hash check cover EVERY Rust and Cargo file of the baseline (count the files in the folder and the rows), and does it run where the docs say it runs?
+4. Is each changed or new sentence in the docs true? Check numbers, file names, target names, the date of the last comparison with its source, and what is and is not compared. Look for sentences that were NOT changed and are false now (search for: rust, cargo, rustc, '10 of 10', compil, 'both', 'three languages').
+5. Do pins in test/review.sh, test/gate.sh and similar files agree with the new text?
+6. Citations FILE:LINE of changed files: does each one still point to the right line?
+7. Edits outside this change. Em dashes in new text. Do not report other matters of taste.
+Report only what you checked in the files. For each finding give the exact file and line, what is wrong, the evidence (quote it), and the smallest fix. Rank them, worst first. An empty list is a good answer when nothing is wrong. If you could not finish a repo, mark it incomplete and say what is missing.

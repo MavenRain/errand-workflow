@@ -1,0 +1,64 @@
+-- Laws of publish.lang (design/30-publish.md section 6). The steps that read and write files are tested by running programs.
+import "../flow.lang" (Complaint, Flow, JsText, Name, done, lit, noArgs, obj, workflow)
+import "../print.lang" (lastLine)
+import "../prompt.lang" (isFileName)
+import "../publish.lang" (Argument, Digest, FileMode, Loaded, OutputPath, Report, SourcePath, fileFault, onInt, outputPath, pubAbsent, pubBeside, pubClean, pubDigest, pubErrFault, pubIsMissing, pubKindFault, pubLoaded, pubLongFault, pubManyFault, pubOldFault, pubSeal, pubSourceFault, pubStale, pubTextFault, pubUnwritten, pubUsage, pubWhy, pubWritten, publish, reportText, tell)
+
+def source : SourcePath := "/a/f.lang"
+def noArgument : List Argument := nil
+def noComplaint : Option Complaint := none
+
+def lawOutput : Path (List (Option OutputPath)) (map (outputPath source) [noArgument, ["check"], ["/b/o.js"], ["o.js"], ["/b/o.txt"], ["/b/o.js", "/b/p.js"], ["check", "/b/o.js"], [""]]) [some "/a/f.js", some "/a/f.js", some "/b/o.js", none, none, none, none, none] := refl
+def lawOutputEnds : Path (Option OutputPath) (outputPath "/a.lang/b.lang/c.lang" noArgument) (some "/a.lang/b.lang/c.js") := refl
+
+def lawReport : Path (List Report) (map (reportText "/a/f.js") [["ask r: one", "end: two"], ["end: two"]]) ["refused: 2 complaints, /a/f.js was not changed\nask r: one\nend: two", "refused: 1 complaint, /a/f.js was not changed\nend: two"] := refl
+
+-- 200000 bytes are 64 times 3125, and 3125 is 5 times 5, five times.
+def times : Nat -> Bytes -> Bytes := fun (n : Nat) (b : Bytes) => fold (fun (made : Bytes) => bytesConcat made b) b"" n
+def long : Bytes := times 8 (times 8 (fold (times 5) b"x" 5))
+def lawFileFault : Path (List (Option Complaint)) (map (fileFault "a.txt") [long, bytesConcat long b"x", b"a\xff", b"a\r\nb", b""]) [none, some "prompt file a.txt: it is over 200000 bytes", some "prompt file a.txt: it is not UTF-8", some "prompt file a.txt: it has a carriage return", none] := refl
+def lawLoaded : Path (List Loaded) (map (pubLoaded "a.txt") [b"a\n", b"\xff"]) [inr "a\n", inl "prompt file a.txt: it is not UTF-8"] := refl
+
+-- A name that is not here is never read, and the checker says that it is not permitted.
+def lawFileNames : Path (List Name) (filter isFileName ["a.txt", "group1.txt", "reviewAll.txt", "A.txt", "1a.txt", "a_b.txt", "a$.txt", "a-b.txt", "../a.txt", "/a.txt", "a.txt.txt", "a.b.txt", "a.md", "a", ".txt", ""]) ["a.txt", "group1.txt", "reviewAll.txt", "A.txt", "1a.txt", "a_b.txt", "a-b.txt"] := refl
+
+def noNames : List Name := nil
+def twenty : List Name := fold (fun (ns : List Name) => cons "a.txt" ns) noNames 20
+def lawMany : Path (List (Option Complaint)) (map pubManyFault [twenty, cons "z.txt" twenty]) [none, some "there are 21 prompt files, but at most 20 are possible"] := refl
+def lawBeside : Path (List Text) (map (fun (s : SourcePath) => pubBeside s "x.txt") ["/a/b/f.lang", "/f.lang", "/a.lang/f.lang"]) ["/a/b/x.txt", "/x.txt", "/a.lang/x.txt"] := refl
+
+-- Only a file that is not there is left to the checker, or is a new output. Each other fault ends the run.
+def lawMissing : Path (List Bool) (map pubIsMissing [fsNotFound, fsPermission, fsNotDir, fsIsDir, fsIo, fsOther 2]) [true, false, false, false, false, false] := refl
+
+def flow : Flow := workflow "sample" "what it does" nil noArgs [done (lit "x")]
+def lawSource : Path (List (Option Complaint)) (map pubSourceFault ["/a/f.lang", "f.lang", "/a/f.js", ""]) [none, some "cannot use the source f.lang: it is not an absolute path to a .lang file; correct the path in publish", some "cannot use the source /a/f.js: it is not an absolute path to a .lang file; correct the path in publish", some "cannot use the source : it is not an absolute path to a .lang file; correct the path in publish"] := refl
+-- The name and the description must be there. A description that Errand source writes with a backslash is not compared. The last program is no workflow: the checker tells it.
+def quoted : Flow := workflow "sample" "what \"it\" does" nil noArgs [done (lit "x")]
+def lawSourceText : Path (List (Option Complaint)) [pubTextFault source flow "workflow \"sample\" \"what it does\"", pubTextFault source flow "workflow \"samples\" sample \"what it does\"", pubTextFault source flow "workflow \"sample\" \"what it did\"", pubTextFault source quoted "workflow \"sample\" x", pubTextFault source (lit "x") ""] [none, some "/a/f.lang does not contain the name \"sample\"; if this file is a copy, correct the path in publish; if the name is computed or comes from another file, write it in /a/f.lang, for example in a comment", some "/a/f.lang does not contain the description \"what it does\"; if this file is a copy, correct the path in publish; if the description is computed or comes from another file, write it in /a/f.lang, for example in a comment", none, none] := refl
+
+-- The checksum is SHA-256. This is the example "abc" of FIPS 180-4.
+def lawDigest : Path Digest (pubDigest "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" := refl
+def closedJs : JsText := pubSeal "x\n{lastLine source}\n"
+def lawSeal : Path JsText closedJs "x\n{lastLine source} Checksum {pubDigest "x\n{lastLine source}"}.\n" := refl
+-- As written, without the last line break, changed, with more text, with another checksum, from another source.
+def lawEdited : Path (List (Option Complaint)) (map (pubOldFault source "/b/o.js") [closedJs, textReplace ".\n" "." closedJs, textReplace "x" "y" closedJs, "{closedJs}more\n", textReplace "Checksum " "Checksum 0" closedJs,pubSeal "x\n{lastLine "/a/g.lang"}\n"]) (listAppend [noComplaint, noComplaint] (listAppend (map (fun (_ : Unit) => some "/b/o.js was edited after it was generated; move the change to /a/f.lang, then delete /b/o.js") [unit, unit, unit]) [some "/b/o.js was not generated from /a/f.lang; delete it or choose another output"])) := refl
+
+-- 524288 bytes are 262144 letters of two bytes, and 262144 is 8, six times.
+def wide : Nat -> JsText -> JsText := fun (n : Nat) (t : JsText) => fold (fun (made : JsText) => textConcat made t) "" n
+def widest : JsText := fold (wide 8) "é" 6
+def lawLong : Path (List (Option Complaint)) (map (pubLongFault "/b/o.js") [widest, "{widest}x"]) [none, some "cannot write /b/o.js: the script has 524289 bytes, but the Workflow tool takes at most 524288; make the prompts shorter or split the workflow into children"] := refl
+
+def lawClean : Path (List Report) (map pubClean [noComplaint, some (pubAbsent "/b/o.js"), some (pubStale "/b/o.js")]) ["clean", "clean, but /b/o.js does not exist yet", "clean, but /b/o.js is not up to date"] := refl
+def lawWhy : Path (List Report) (map (fun (e : FsErr) => pubUnwritten "/b/o.js" (pubWhy e)) [fsNotFound, fsPermission, fsNotDir, fsIsDir, fsNoSpace, fsNameTooLong, fsIo, fsOther 2]) ["cannot write /b/o.js: the folder does not exist", "cannot write /b/o.js: no permission", "cannot write /b/o.js: a part of the path is not a folder", "cannot write /b/o.js: it is a folder", "cannot write /b/o.js: the disk is full", "cannot write /b/o.js: the name is too long", "cannot write /b/o.js: the disk gave an error", "cannot write /b/o.js: system error 2"] := refl
+-- A new output is no fault. Modes: 420 is rw-r--r--, 292 is r--r--r--, 128 is -w-------, 365 is r-xr-xr-x.
+def lawPlaceErr : Path (List (Option Complaint)) (map (pubErrFault "/b/o.js") [fsNotFound, fsNotDir]) [none, some "cannot write /b/o.js: a part of the path is not a folder"] := refl
+def lawPlaceKind : Path (List (Option Complaint)) [pubKindFault "/b/o.js" fsKindFile 420, pubKindFault "/b/o.js" fsKindFile 128, pubKindFault "/b/o.js" fsKindFile 292, pubKindFault "/b/o.js" fsKindFile 365, pubKindFault "/b/o.js" fsKindLink 493, pubKindFault "/b/o.js" fsKindDir 493, pubKindFault "/b/o.js" fsKindOther 420] [none, none, some "/b/o.js is read-only; make it writable or choose another output", some "/b/o.js is read-only; make it writable or choose another output", some "/b/o.js is a link; give the path of the real file", some "cannot write /b/o.js: it is a folder", some "cannot write /b/o.js: it is not a normal file"] := refl
+
+-- Generated before the checksum (with and without the last line break), then four files that are not from this source.
+def lawOld : Path (List (Option Complaint)) (map (pubOldFault source "/b/o.js") ["x\n{lastLine source}\n", "x\n{lastLine source}", "x\n{lastLine "/a/g.lang"}\n", "x\n{lastLine source}\ny\n", "x {lastLine source}\n", ""]) (listAppend (map (fun (_ : Unit) => some "/b/o.js has no checksum, so an edit would not be seen; move any change to /a/f.lang, then delete /b/o.js") [unit, unit]) (map (fun (_ : Unit) => some "/b/o.js was not generated from /a/f.lang; delete it or choose another output") [unit, unit, unit, unit])) := refl
+
+def lawWritten : Path (List Report) (map (pubWritten "/a/f.js") ["a\nb\n", "a\nb"]) ["written /a/f.js (2 lines)", "written /a/f.js (2 lines)"] := refl
+
+-- A source path that is wrong ends the run before the arguments are read.
+def lawStops : Path (List (Script ExitCode)) [publish "f.lang" flow, onInt sigInt] [tell "cannot use the source f.lang: it is not an absolute path to a .lang file; correct the path in publish" (exitCodeOf 2), exit ExitCode (exitCodeOf 130)] := refl
+def lawUsage : Path Report (pubUsage source) "usage: langc run /a/f.lang main [check or /ABS/OUT.js]" := refl

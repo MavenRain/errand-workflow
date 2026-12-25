@@ -1,0 +1,6 @@
+-- Runs the checks of check.lang and of its laws. langc run test/check-run.lang main
+import "run.lang" (Job, onInt, all, check, look)
+
+def files : List Job := map check ["check-base.lang", "check-parts.lang", "check-values.lang", "check-lists.lang", "check-steps.lang", "check-agents.lang", "check.lang", "test/check-base-laws.lang", "test/check-laws.lang", "test/check-number-laws.lang"]
+def main : Entry := entryOf 4000000 0 (all files) onInt
+def laws : Entry := entryOf 4000000 0 (all (listAppend (map check ["test/check-base-laws.lang", "test/check-laws.lang", "test/check-number-laws.lang"]) [look "mapInsert" "/Users/oobi/Documents/errand-workflow/read.lang"])) onInt

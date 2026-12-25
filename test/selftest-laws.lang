@@ -1,0 +1,13 @@
+-- Laws about the self-test programs: the kinds and the list functions that they cover. langc check test/selftest-laws.lang
+-- One file with all five laws reaches the arena limit of langc; the others are in selftest-op-laws.lang and selftest-name-laws.lang.
+import "../flow.lang" (Flow, Name, wfKinds)
+import "../read.lang" (flat, kind, member, nodesOf, txt)
+import "selftest-cases.lang" (stepProgram, valueProgram)
+
+def missing : List Name -> List Name -> List Name := fun (wanted got : List Name) => filter (fun (n : Name) => boolNot (member got n)) wanted
+def used : List Name := flat [map kind (nodesOf valueProgram), map kind (nodesOf stepProgram)]
+def overs : List Name := bind (nodesOf valueProgram) (fun (n : Flow) => boolIf (textEq (kind n) "over") [txt n "fn"] nil)
+
+-- Only a program with agents can have these kinds: test/agents.lang.
+def lawKinds : Path (List Name) (missing wfKinds used) ["ask", "child", "target"] := refl
+def lawOver : Path (List Name) (missing ["map", "flatMap", "filter", "some", "every", "find", "sort", "sortDown", "unique", "sum", "countBy"] overs) nil := refl

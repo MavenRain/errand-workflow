@@ -1,0 +1,5 @@
+REPOS:
+- quotient-lang. Files: AGENTS.md Makefile README.md docs/PLAN.md docs/TOKEN-BASELINE.md test/review.sh. Date 2026-12-12. 'make baseline' and 'make tokens' must not start Rust; halo2-check and plonky3-check may.
+- signet-lang. Files: Makefile docs/TOKENS.md docs/VALIDATION.md. Date 2026-12-17.
+- warrant-lang. Files: study/client.c study/README.md study/inputs.sha256. Date 2026-12-17. Check that study/inputs.sha256 has the right hash rows for the new files as far as you can tell by reading, that the C program still refuses a failed or wrong Python result, and that no other file that the lock covers was changed.
+- barter-lang: the main checkout is NOT changed, because docs/PLAN.md and docs/STATUS.md hold the unfinished edits of someone else. The change is the patch /private/tmp/claude-501/s/646254277951/scratchpad/barter-no-rust.patch (docs/STATUS.md, docs/TOKEN-BASELINE.md, test/tokens/check.c). A copy with the patch applied is /private/tmp/claude-501/s/646254277951/scratchpad/nrcopies/barter-lang-patch. Date 2026-12-20 UTC. Review the patch text and the patched copy.

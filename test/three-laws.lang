@@ -1,0 +1,6 @@
+-- Three names in one text give a complaint, because wfRest in flow.lang keeps all after the first name.
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def noName : Text -> Complaint := fun (p : Text) => "{p}: b c cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"
+def lawThreeNames : Path (List (List Complaint)) (map after [[val "a" (each "x b c" one (v "x"))], [val "a" (mapOf "x b c" one (lit "k") (v "x"))], [val "a" (eachDo "x b c" one [out])], [fanOut "o" "x b c" 3 one [out]], [pipe "o" "x b c" 3 one [stage "s" [out]]], [val "a" (each "x i" one (v "i"))]]) [[noName "val a"], [noName "val a"], [noName "val a"], [noName "fanOut o"], [noName "pipe o"], nil] := refl

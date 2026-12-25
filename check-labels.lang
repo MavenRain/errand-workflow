@@ -1,0 +1,47 @@
+-- The labels of the asks, C42 to C44 (design/10-check.md). It goes through the steps in the order in which they run.
+import "flow.lang" (Complaint, Flow, Name, Place)
+import "read.lang" (items, kind, lazyIf, member, optOf, txt)
+import "prompt.lang" (slotsOf)
+import "narrow.lang" (ends)
+import "check-base.lang" (Ctx, inPlace, leftFold, placeOf, quiet, told)
+import "check-parts.lang" (stepWord)
+
+def Label : Type 0 := Text
+-- What an enclosing step repeats: "item", "round", or "" without a repeat.
+def Loop : Type 0 := Text
+def Ran : Type 0 := Prod Label Place
+-- What ran before a step, and the labels that a call of each helper runs.
+def Helpers : Type 0 := Map Name (List Ran)
+def Seen : Type 0 := Prod (Map Label Place) Helpers
+-- The labels before the next step, the labels of an arm that ended its function, and the complaints.
+def Walked : Type 0 := Prod (List Ran) (Prod (List Ran) (List Complaint))
+def Walk : Type 0 := Loop -> Ctx -> Seen -> List Flow -> Walked
+
+def noRan : List Ran := nil
+def noLabel : Option Label := none
+def only : List Complaint -> Walked := fun (cs : List Complaint) => pair noRan (pair noRan cs)
+def noWalk : Walked := only quiet
+def both : Walked -> Walked -> Walked := fun (a b : Walked) => pair (listAppend (first a) (first b)) (pair (listAppend (first (second a)) (first (second b))) (listAppend (second (second a)) (second (second b))))
+-- An arm that ends has no steps after it. A function that ends is only a part of the program.
+def arm : List Flow -> Walked -> Walked := fun (ss : List Flow) (w : Walked) => boolIf (ends ss) (pair noRan (pair (listAppend (first w) (first (second w))) (second (second w)))) w
+def whole : Walked -> Walked := fun (w : Walked) => pair (listAppend (first w) (first (second w))) (pair noRan (second (second w)))
+def noneRan : Map Label Place := mapEmpty
+def noHelpers : Helpers := mapEmpty
+def seenWith : Seen -> List Ran -> Seen := fun (s : Seen) (rs : List Ran) => pair (fold (fun (r : Ran) (m : Map Label Place) => mapInsert m (first r) (second r)) (first s) rs) (second s)
+
+-- A label without a slot is the same each time.
+def fixedLabel : Flow -> Option Label := fun (e : Flow) => option noLabel (fun (l : Flow) => boolIf (boolAnd (member ["lit", "fill"] (kind l)) (option true (fun (_ : Name) => false) (listGet (slotsOf (txt l "text")) 0))) (some (txt l "text")) noLabel) (optOf e "label")
+def isBlank : Label -> Bool := fun (l : Label) => textEq "" (fold (fun (space t : Text) => textReplace space "" t) l [" ", "\t", "\r", "\n"])
+def askLabel : Loop -> Ctx -> Seen -> Label -> Walked := fun (loop : Loop) (c : Ctx) (s : Seen) (l : Label) => boolIf (isBlank l) (only (told c "the label is empty; write what this agent does")) (boolIf (textEq loop "") (option (pair [pair l (placeOf c)] (pair noRan quiet)) (fun (p : Place) => only (told c "the label \"{l}\" is there already, at {p}; give this ask another label")) (mapLookup (first s) l)) (only (told c "the label \"{l}\" is the same for each {loop}; write a part that changes in it, with say")))
+-- A call runs each fixed label of its helper. The place names the call and the ask.
+def callLabels : Loop -> Ctx -> Seen -> Name -> Walked := fun (loop : Loop) (c : Ctx) (s : Seen) (h : Name) => fold (fun (r : Ran) (w : Walked) => both (askLabel loop (inPlace (second r) c) s (first r)) w) noWalk (option noRan (fun (rs : List Ran) => rs) (mapLookup (second s) h))
+
+-- The steps with one list of steps: what they repeat, and the key of the list.
+def bodies : Map Name (Prod Loop Name) := fold (fun (r : Prod Name (Prod Loop Name)) (m : Map Name (Prod Loop Name)) => mapInsert m (first r) (second r)) mapEmpty [pair "par" (pair "" "branches"), pair "branch" (pair "" "body"), pair "stage" (pair "" "body"), pair "rounds" (pair "round" "body"), pair "fanOut" (pair "item" "body"), pair "inTurn" (pair "item" "body"), pair "pipe" (pair "item" "stages")]
+def walkStep : Walk -> Loop -> Ctx -> Seen -> Flow -> Walked := fun (again : Walk) (loop : Loop) (c : Ctx) (s : Seen) (e : Flow) => lazyIf Walked (textEq (kind e) "ask") (fun (_ : Unit) => option noWalk (askLabel loop c s) (fixedLabel e)) (fun (_ : Unit) => lazyIf Walked (textEq (kind e) "when") (fun (_ : Unit) => both (arm (items e "then") (again loop c s (items e "then"))) (arm (items e "other") (again loop c s (items e "other")))) (fun (_ : Unit) => lazyIf Walked (textEq (kind e) "call") (fun (_ : Unit) => callLabels loop c s (txt e "helper")) (fun (_ : Unit) => option noWalk (fun (r : Prod Loop Name) => whole (again (boolIf (textEq (first r) "") loop (first r)) c s (items e (second r)))) (mapLookup bodies (kind e)))))
+def Going : Type 0 := Prod Seen Walked
+-- A helper runs nothing where it stands: its labels wait for the calls.
+def goHelper : Walk -> Ctx -> Going -> Flow -> Going := fun (again : Walk) (c : Ctx) (g : Going) (e : Flow) => (fun (w : Walked) => pair (pair (first (first g)) (mapInsert (second (first g)) (txt e "x") (first w))) (both (second g) (only (second (second w))))) (whole (again "" c (pair noneRan (second (first g))) (items e "body")))
+def goStep : Walk -> Loop -> Ctx -> Going -> Flow -> Going := fun (again : Walk) (loop : Loop) (c : Ctx) (g : Going) (e : Flow) => (fun (w : Walked) => pair (seenWith (first g) (first w)) (both (second g) w)) (walkStep again loop c (first g) e)
+def walk : Walk := fold (fun (again : Walk) (loop : Loop) (c : Ctx) (seen : Seen) (ss : List Flow) => second (leftFold Flow Going (fun (g : Going) (e : Flow) => (fun (here : Ctx) => lazyIf Going (textEq (kind e) "helper") (fun (_ : Unit) => goHelper again here g e) (fun (_ : Unit) => goStep again loop here g e)) (inPlace (stepWord e) c)) (pair seen noWalk) ss)) (fun (_ : Loop) (_ : Ctx) (_ : Seen) (_ : List Flow) => noWalk) 64
+def labelFaults : Ctx -> List Flow -> List Complaint := fun (c : Ctx) (ss : List Flow) => second (second (walk "" c (pair noneRan noHelpers) ss))

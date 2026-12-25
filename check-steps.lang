@@ -1,0 +1,66 @@
+-- The rule of each kind of step, and of the program (design/10-check.md section 5, 11-check-laws.md sections 6 to 8).
+import "flow.lang" (Complaint, Flow, Name, Ty, tAny, tBool, tEither, tEnum, tInt, tList, tMaybe, tNever, tObj, tPhase, tText, wfField, wfNode, wfPiece)
+import "read.lang" (has, isOn, items, kind, member, nameOf, optOf, part, txt, whole)
+import "sets.lang" (agentTypes, efforts, models)
+import "types.lang" (canBeNull, fieldTy, orNull, typeName, withoutNull)
+import "tier.lang" (tierFaults)
+import "narrow.lang" (dropPaths, ends, facts, setsOf)
+import "check-base.lang" (Check, CheckRule, Ctx, Narrowed, Out, Var, bindName, bindNames, clean, csOf, donesIn, findVar, gives, inPlace, isPathOf, knowing, leftFold, makes, markVar, marksOf, narrowedIn, narrowedOf, newVar, noTypes, noVar, noVars, outOf, phasesOf, quiet, sees, told, toldIf, twice, tyIn, typeAt, varsOf, wantShown, withNarrowed, withVars, without)
+import "check-parts.lang" (fnBody, ownPlace, schemaFaults, stepWord, steps, typeFaults, valueOf)
+import "check-values.lang" (anyValue, isKind, itemOf)
+
+def known : Ctx -> Text -> Text -> List Text -> List Complaint := fun (c : Ctx) (what x : Text) (all : List Text) => toldIf (boolNot (member all x)) c "{what} \"{x}\" is not known; use one of {textJoin ", " all}"
+def outside : Int -> Int -> Int -> Bool := fun (low high n : Int) => boolOr (intLt n low) (intLt high n)
+-- C41. A larger number is rounded in JavaScript with no message.
+def keptByJs : Int := 9007199254740991
+def ruleNum : CheckRule := fun (_ : Check) (e : Flow) (c : Ctx) => (fun (n : Int) => gives c (toldIf (outside (intSub 0 keptByJs) keptByJs n) c "the number {intToText n} is not in -{intToText keptByJs} to {intToText keptByJs}, so JavaScript cannot keep it; use a smaller number or a text") tInt) (whole e "value")
+def noStart : Ctx -> Flow -> List Complaint := fun (c : Ctx) (e : Flow) => toldIf (sees c "wf eachDo") c "{stepWord e} cannot start inside eachDo; use fanOut (at the same time) or inTurn (in order)"
+-- C12, C13, C33. The complaint names the number that the author wrote.
+def mustBe : Ctx -> Text -> Int -> Int -> Int -> List Complaint := fun (c : Ctx) (what : Text) (low high n : Int) => toldIf (outside low high n) c "{what} is {intToText n}, but it must be {intToText low} to {intToText high}"
+def badCap : Ctx -> Flow -> List Complaint := fun (c : Ctx) (e : Flow) => mustBe c "the cap" 1 56 (whole e "cap")
+def mustObj : Ctx -> Text -> Ty -> List Complaint := fun (c : Ctx) (x : Text) (t : Ty) => (fun (cs : List Complaint) => boolIf (clean cs) (toldIf (boolNot (isKind "object" t)) c "{x} is {typeName t}, but an object is necessary") cs) (schemaFaults c x t)
+
+-- Variables.
+def ruleVal : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (o : Out) => makes c (listAppend (bindName c (txt e "x")) (csOf o)) (txt e "x") (tyIn o)) (anyValue check (part e "e") c)
+def ruleKeep : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (x : Name) (t : Ty) => (fun (bad : List Complaint) => (fun (o : Out) => (fun (cs : List Complaint) => outOf cs tNever (listAppend (varsOf c) [pair x (pair true (boolIf (clean cs) t tNever))]) (listAppend (narrowedOf c) (boolIf (boolAnd (canBeNull t) (boolNot (canBeNull (tyIn o)))) [x] nil)) noTypes) (listAppend (bindName c x) (listAppend bad (csOf o)))) (boolIf (clean bad) (valueOf check t (part e "e") c) (anyValue check (part e "e") c))) (typeFaults c x t)) (txt e "x") (part e "ty")
+def ruleSet : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (x : Name) => option (gives c (listAppend (first (typeAt c [x])) (csOf (anyValue check (part e "e") c))) tNever) (fun (w : Var) => (fun (o : Out) => outOf (listAppend (toldIf (boolNot (first (second w))) c "{x} cannot be set here; it was not made with keep, or it is outside this function: give the value back with done") (csOf o)) tNever (varsOf c) (listAppend (dropPaths [x] (narrowedOf c)) (boolIf (canBeNull (tyIn o)) nil [x])) noTypes) (boolIf (first (second w)) (valueOf check (second (second w)) (part e "e") c) (anyValue check (part e "e") c))) (findVar c x)) (txt e "x")
+
+-- Branches of one step list. Names from inside a body end with it, also in the narrowed paths.
+def after : Ctx -> Flow -> Out -> Out -> Narrowed := fun (c : Ctx) (e : Flow) (a b : Out) => filter (fun (p : Text) => sees c (wfPiece "." 0 p)) (boolIf (ends (items e "then")) (boolIf (ends (items e "other")) (narrowedOf c) (narrowedIn b)) (boolIf (ends (items e "other")) (narrowedIn a) (filter (member (narrowedIn b)) (narrowedIn a))))
+def ruleWhen : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (cond : Out) (inner : Ctx) => (fun (a b : Out) => outOf (listAppend (csOf cond) (listAppend (csOf a) (csOf b))) tNever (varsOf c) (after c e a b) (listAppend (donesIn a) (donesIn b))) (steps check (items e "then") (knowing (facts true (part e "if")) inner)) (steps check (items e "other") (knowing (facts false (part e "if")) inner))) (valueOf check tBool (part e "if") c) (without ["wf top"] c)
+def ruleRounds : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (kept : Narrowed) => (fun (o : Out) => outOf (listAppend (mustBe c "the number of rounds" 1 20 (whole e "cap")) (listAppend (bindName c (txt e "x")) (csOf o))) tNever (varsOf c) kept (donesIn o)) (steps check (items e "body") (withVars [newVar (txt e "x") tInt, markVar "wf rounds"] (withNarrowed kept (without ["wf top"] c))))) (dropPaths (setsOf (items e "body")) (narrowedOf c))
+def ruleStop : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (toldIf (boolNot (sees c "wf rounds")) c "there is no rounds or inTurn to stop") tNever
+def ruleDone : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (o : Out) => outOf (csOf o) tNever (varsOf c) (narrowedOf c) [tyIn o]) (anyValue check (part e "e") c)
+def ruleLog : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (o : Out) => gives c (boolIf (clean (csOf o)) (wantShown c (isPathOf (part e "e")) (nameOf (part e "e")) (tyIn o)) (csOf o)) tNever) (anyValue check (part e "e") c)
+def ruleStartPhase : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (known c "phase" (txt e "title") (phasesOf c)) tNever
+
+-- Function bodies. A throw gives null, so each result can be null.
+def ruleBody : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => fnBody check "" noVars (items e "body") c
+def rulePar : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (os : List (Prod Name Out)) => (fun (cs : List Complaint) => outOf cs tNever (listAppend (varsOf c) (map (fun (o : Prod Name Out) => newVar (first o) (orNull (tyIn (second o)))) os)) (narrowedOf c) noTypes) (listAppend (noStart c e) (listAppend (bindNames c (map (fun (o : Prod Name Out) => first o) os)) (bind os (fun (o : Prod Name Out) => csOf (second o)))))) (map (fun (b : Flow) => pair (txt b "x") (ownPlace "branch" check b c)) (items e "branches"))
+def eachNames : Flow -> List Name := fun (e : Flow) => (fun (x i : Name) => listAppend (boolIf (boolAnd (textEq (kind e) "inTurn") (textEq x "")) nil [x]) (cons (txt e "item") (boolIf (textEq i "") nil [i]))) (txt e "x") (txt e "i")
+def eachVars : Flow -> Ty -> List Var := fun (e : Flow) (list : Ty) => cons (newVar (txt e "item") (itemOf list)) (boolIf (textEq "" (txt e "i")) noVars [newVar (txt e "i") tInt])
+def ruleFanOut : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) => (fun (o : Out) => makes c (listAppend (noStart c e) (listAppend (badCap c e) (listAppend (csOf list) (listAppend (bindNames c (eachNames e)) (csOf o))))) (txt e "x") (tList (orNull (tyIn o)))) (fnBody check "" (eachVars e (tyIn list)) (items e "body") c)) (valueOf check (tList tAny) (part e "list") c)
+-- One item after the other, in the function around it: the names and the narrowed paths follow ruleRounds, the cap and the list ruleFanOut.
+def ruleInTurn : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) (kept : Narrowed) => (fun (o : Out) => outOf (listAppend (badCap c e) (listAppend (csOf list) (listAppend (bindNames c (eachNames e)) (csOf o)))) tNever (varsOf c) kept (donesIn o)) (steps check (items e "body") (withVars (cons (markVar "wf rounds") (eachVars e (tyIn list))) (withNarrowed kept (without ["wf top"] c))))) (valueOf check (tList tAny) (part e "list") c) (dropPaths (setsOf (items e "body")) (narrowedOf c))
+-- A stage sees the item, the index and the result of the stage before it. The printed stage gives a null back at once, so it is not null there.
+def Line : Type 0 := Prod (List Complaint) (Prod (List Var) Ty)
+def oneStage : Check -> Ctx -> List Var -> Line -> Flow -> Line := fun (check : Check) (c : Ctx) (base : List Var) (s : Line) (g : Flow) => (fun (o : Out) => pair (listAppend (first s) (csOf o)) (pair [newVar (txt g "x") (withoutNull (tyIn o))] (tyIn o))) (ownPlace "stage" check g (withVars (listAppend base (first (second s))) c))
+def rulePipe : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) => (fun (s : Line) => makes c (listAppend (noStart c e) (listAppend (badCap c e) (listAppend (csOf list) (listAppend (bindNames c (listAppend (eachNames e) (map (fun (g : Flow) => txt g "x") (items e "stages")))) (first s))))) (txt e "x") (tList (orNull (second (second s))))) (leftFold Flow Line (oneStage check c (eachVars e (tyIn list))) (pair quiet (pair noVars tNever)) (items e "stages"))) (valueOf check (tList tAny) (part e "list") c)
+
+-- Helpers. A phase title is a type only for their parameters.
+def phaseFits : Check -> Flow -> Ctx -> List Complaint := fun (check : Check) (e : Flow) (c : Ctx) => boolIf (isKind "lit" e) (known c "phase" (txt e "text") (phasesOf c)) (csOf (valueOf check (tEither [tPhase, tEnum (phasesOf c)]) e c))
+def lateHelper : Ctx -> Name -> List Complaint := fun (c : Ctx) (h : Name) => told c "helper {h} must stand at the top level, before its first call"
+def paramFaults : Ctx -> Flow -> List Complaint := fun (c : Ctx) (f : Flow) => boolIf (isKind "phase" (part f "ty")) quiet (typeFaults c (txt f "name") (part f "ty"))
+def paramTy : List Flow -> Name -> Ty := fun (ps : List Flow) (x : Name) => option tNever (fun (t : Ty) => t) (fieldTy (tObj ps) x)
+def ruleHelper : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (ps : List Flow) => (fun (xs : List Name) => (fun (o : Out) => makes c (listAppend (boolIf (sees c "wf top") quiet (lateHelper c (txt e "x"))) (listAppend (bindNames c (cons (txt e "x") xs)) (listAppend (bind ps (paramFaults c)) (csOf o)))) (txt e "x") (wfNode "helper" [pair "params" (jsonArray ps), pair "gives" (tyIn o)])) (fnBody check "" (map (fun (x : Name) => newVar x (paramTy ps x)) xs) (items e "body") (withNarrowed nil c))) (map (fun (p : Flow) => txt p "name") ps)) (items e "params")
+def countText : List Flow -> Text := fun (xs : List Flow) => jsonPrint (jsonInt (fold (fun (_ : Flow) (n : Int) => intAdd n 1) 0 xs))
+def fitsParam : Check -> Ctx -> List Flow -> Prod Flow Name -> List Complaint := fun (check : Check) (c : Ctx) (ps : List Flow) (p : Prod Flow Name) => (fun (t : Ty) => boolIf (isKind "phase" t) (phaseFits check (first p) c) (csOf (valueOf check t (first p) c))) (paramTy ps (second p))
+-- Values with their parameter names. The core has no zip and no tail, so headOf builds the rest again.
+def Heads : Type 0 := Option (Prod Name (List Name))
+def noHeads : Heads := none
+def noNames : List Name := nil
+def noPairs : List (Prod Flow Name) := nil
+def headOf : List Name -> Heads := fun (ns : List Name) => fold (fun (n : Name) (found : Heads) => some (pair n (option noNames (fun (p : Prod Name (List Name)) => cons (first p) (second p)) found))) noHeads ns
+def zipped : List Flow -> List Name -> List (Prod Flow Name) := fun (xs : List Flow) => fold (fun (x : Flow) (rest : List Name -> List (Prod Flow Name)) (ns : List Name) => option noPairs (fun (p : Prod Name (List Name)) => cons (pair x (first p)) (rest (second p))) (headOf ns)) (fun (_ : List Name) => noPairs) xs
+def callFaults :Check -> Flow -> Ctx -> Ty -> List Complaint := fun (check : Check) (e : Flow) (c : Ctx) (h : Ty) => (fun (ps vs : List Flow) => boolIf (isKind "helper" h) (boolIf (textEq (countText ps) (countText vs)) (bind (zipped vs (map (fun (p : Flow) => txt p "name") ps)) (fitsParam check c ps)) (told c "helper {txt e "helper"} needs {countText ps} values ({textJoin ", " (map (fun (p : Flow) => txt p "name") ps)}), but the call gives {countText vs}")) (listAppend (toldIf (boolNot (isKind "never" h)) c "{txt e "helper"} is {typeName h}, but a helper is necessary") (bind vs (fun (x : Flow) => csOf (anyValue check x c))))) (items h "params") (items e "values")
+def ruleCall : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (h : Option Var) => makes c (listAppend (noStart c e) (listAppend (bindName c (txt e "x")) (option (lateHelper c (txt e "helper")) (fun (w : Var) => callFaults check e c (second (second w))) h))) (txt e "x") (option tNever (fun (w : Var) => part (second (second w)) "gives") h)) (findVar c (txt e "helper"))

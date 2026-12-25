@@ -1,0 +1,73 @@
+-- Makes the comparison files for the main session in build/compare: langc run test/compare-files.lang main
+-- PN-same.js: a real script against itself. arms-alone.js and arms-pair.js: the small script of compare/arms.lang.
+-- Each file also goes through node --check, as a copy without the export. Then the calls that must be refused.
+-- The exit code is 1 when a step did not give its wanted exit code; the steps after it are done.
+import "run.lang" (Ran, onInt, say, job, every, inOrder, ended)
+import "../compare/harness.lang" (JsText)
+import "../compare/split.lang" (plain)
+import "../compare/build.lang" (Complaint, Scenario, checked, pairRule)
+import "../compare/compare.lang" (readText, writeText)
+import "../compare/arms.lang" (arms, port)
+
+def root : Text := "/Users/oobi/Documents/errand-workflow"
+
+def out : Text := "{root}/build/compare"
+
+-- A self-comparison expects no difference even for a port with a documented change.
+def forSame : Scenario -> Scenario := fun (s : Scenario) => option s (fun (m : Map Text Json) => jsonObject (mapFold (fun (k : Text) (v : Json) (acc : Map Text Json) => boolIf (textEq k "expect") acc (mapInsert acc k v)) mapEmpty m)) (jsonAsObject s)
+def sample : Scenario := jsonObject (mapInsert mapEmpty "replies" (jsonObject (mapInsert mapEmpty "expect" (jsonArray [jsonNull]))))
+def lawSameCase : Path (List Scenario) (map forSame [sample, jsonObject (mapInsert (mapInsert mapEmpty "replies" (jsonObject (mapInsert mapEmpty "expect" (jsonArray [jsonNull])))) "expect" (jsonArray nil))]) [sample, sample] := refl
+def scenarios : Text := "{root}/examples"
+
+-- The short test name and the checked-in example directory.
+def Source : Type 0 := Prod Text Text
+def sources : List Source := map (fun (p : Source) => pair (first p) "{scenarios}/{second p}") [pair "P1" "repair-fix-build", pair "P2" "review-no-rust", pair "P3" "depot-check"]
+def lawExampleSources : Path (List Source) sources [pair "P1" "{root}/examples/repair-fix-build", pair "P2" "{root}/examples/review-no-rust", pair "P3" "{root}/examples/depot-check"] := refl
+
+def line: Text -> Text := fun (t : Text) => textReplace "\n" " / " (textSlice t 0 420)
+
+-- The exit code that a step must give.
+def Wanted : Type 0 := Nat
+def asWanted : Wanted -> Ran -> Bool := fun (want : Wanted) (r : Ran) => option false (fun (p : Prod Nat Text) => intEq (natToInt (first p)) (natToInt want)) r
+def lawAsWanted : Path (List Bool) (map (asWanted 2) [some (pair 2 "no such file"), some (pair 1 ""), some (pair 0 "ok"), none]) [true, false, false, false] := refl
+
+-- Each step shows its result and tells if it was as wanted; a file that cannot be read or written is bad.
+def reportAs : Wanted -> Text -> List Text -> Script Bool := fun (want : Wanted) (cap : Text) (c : List Text) => scriptBind Ran Bool (job (map textToBytes c)) (fun (r : Ran) => scriptBind Unit Bool (say (option "{cap}: no result" (fun (p : Prod Nat Text) => "{cap}: exit {intToText (natToInt (first p))}{boolIf (asWanted want r) "" " BUT {intToText (natToInt want)} IS WANTED"} {line (second p)}") r)) (fun (_ : Unit) => scriptPure Bool (asWanted want r)))
+def report : Text -> List Text -> Script Bool := reportAs 0
+def bad : Text -> Script Bool := fun (t : Text) => scriptBind Unit Bool (say t) (fun (_ : Unit) => scriptPure Bool false)
+def written : Text -> Text -> Script Bool := fun (f t : Text) => scriptBind Bool Bool (writeText f t) (fun (ok : Bool) => boolIf ok (scriptPure Bool true) (bad "cannot write {f}"))
+def withText : Text -> (Text -> Script Bool) -> Script Bool := fun (f : Text) (next : Text -> Script Bool) => scriptBind (Option Text) Bool (readText f) (option (bad "cannot read {f}") next)
+
+def tool : List Text -> List Text := fun (args : List Text) => listAppend ["/Users/oobi/.local/bin/langc", "run", "{root}/compare/compare.lang"] args
+
+def syntax : Text -> Script Bool := fun (name : Text) => withText "{out}/{name}.js" (fun (t : Text) => inOrder [written "{out}/check/{name}.js" (plain t), report "{name}.js: {intToText (natToInt (textLen t))} characters, node --check" ["/usr/bin/env", "node", "--check", "{out}/check/{name}.js"]])
+
+-- The arguments without the last one, which is the output.
+def file : Text -> List Text -> Script Bool := fun (name : Text) (args : List Text) => inOrder [report name (tool (listAppend args ["{out}/{name}.js"])), syntax name]
+
+def same : Source -> Script Bool := fun (s : Source) => withText "{second s}/cases.json" (fun (t : Text) =>
+  either bad (fun (xs : List Scenario) => (fun (script cases : Text) => inOrder [
+    written cases (jsonPrint (jsonArray (map forSame xs))),
+    file "{first s}-same" ["main", script, script, cases]])
+  "{second s}/original.js" "{out}/source/{first s}.json") (checked pairRule t))
+
+def armsJs : Text := "{out}/source/arms.js"
+
+def portJs : Text := "{out}/source/arms-port.js"
+
+def armFiles : Script Bool := inOrder [written armsJs arms, either (fun (c : Complaint) => bad "no port of the arms: {c}") (fun (t : JsText) => written portJs t) port, file "arms-alone" ["alone", armsJs, "{root}/compare/arms.json"], file "arms-pair" ["main", armsJs, portJs, "{root}/compare/arms-pair.json"]]
+
+def folders : Script Bool := inOrder [report "old files away" ["/bin/rm", "-rf", out], report "folders" ["/bin/mkdir", "-p", "{out}/source", "{out}/check"]]
+
+def refused : Text := "{out}/refused.js"
+
+def refusals : Script Bool := inOrder [
+  reportAs 1 "main, must be exit 1" (tool ["main", "{scenarios}/repair-fix-build/cases.json", armsJs, "{root}/compare/arms.json", refused]),
+  reportAs 2 "main, must be exit 2" (tool ["main", "{out}/none.js", armsJs, "{root}/compare/arms-pair.json", refused]),
+  reportAs 1 "alone, must be exit 1" (tool ["alone", armsJs, "{root}/compare/arms-pair.json", refused]),
+  reportAs 2 "alone, must be exit 2" (tool ["alone", armsJs, "{root}/compare/none.json", refused]),
+  reportAs 2 "alone, usage, must be exit 2" (tool ["alone", armsJs]),
+  report "no refused.js" ["/bin/test", "!", "-e", refused]
+]
+
+def main : Entry := entryOf 20000000 0 (ended (inOrder [folders, every Source same sources, armFiles, refusals, report "is build ignored by git" ["/usr/bin/git", "-C", root, "check-ignore", "build/compare"]])) onInt

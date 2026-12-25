@@ -1,0 +1,21 @@
+-- The readers of read.lang that the checker calls for each node: each kind of a class has this class, and the nodes come in source order.
+import "../flow.lang"
+import "../sets.lang" (classes)
+import "../prompt.lang" (derivedNames)
+import "../read.lang" (classOf, nameOf, nodesOf)
+import "../check.lang" (derivedOnly)
+
+def Row : Type 0 := Prod Name (List Name)
+def blank : Name -> Flow := fun (k : Name) => wfNode k nil
+def lawClasses : Path (Prod (List Name) Name) (pair (bind classes (fun (r : Row) => map (fun (k : Name) => classOf (blank k)) (second r))) (classOf (blank "nothing"))) (pair (bind classes (fun (r : Row) => map (fun (_ : Name) => first r) (second r))) "") := refl
+def sum : Flow := add (v "a") (num 1)
+def lawNodes : Path (List (List Flow)) [nodesOf (log sum), nodesOf (blank "nothing")] [[log sum, sum, v "a", num 1], [blank "nothing"]] := refl
+def lawNames : Path (List Text) (map nameOf [v "a.b", sum, each "x" (v "xs") (v "x")]) ["a.b", "this add", "this each"] := refl
+
+-- The short program for derivedNames gives the same names as the whole program.
+def textFile : Name -> Flow := fun (f : Name) => wfNode "file" [pair "name" (jsonText f)]
+def optFor : Name -> Flow -> Flow := fun (x : Name) (e : Flow) => wfNode "opt" [pair "name" (jsonText x), pair "value" e]
+def makes : Name -> Name -> Ty -> Flow := fun (k x : Name) (t : Ty) => wfNode k [pair "x" (jsonText x), pair "ty" t, pair "opts" (jsonArray [optFor "label" (textFile "b.txt"), optFor "schema" t])]
+def whole : Flow := wfNode "eachDo" [pair "list" (textFile "review.txt"), pair "body" (jsonArray [makes "ask" "a" tText, log sum, makes "child" "c" tInt, makes "child" "a" tBool, wfNode "child" [pair "x" (jsonText "d")]])]
+def noFiles : Files := mapEmpty
+def lawDerived : Path (List Name) (derivedNames noFiles (derivedOnly (nodesOf whole))) (derivedNames noFiles whole) := refl

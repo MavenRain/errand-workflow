@@ -1,0 +1,57 @@
+-- Prepare a fresh checkout for this machine. Generated programs keep their bodies and gain a verified source footer.
+import "run.lang" (onInt, every, ended)
+import "ports.lang" (Made, madeFiles, portNames)
+import "compare-files.lang" (root, bad, written)
+import "../compare/compare.lang" (readText)
+import "../flow.lang" (Complaint, JsText)
+import "../print.lang" (lastLine)
+import "../publish.lang" (SourcePath, OutputPath, pubEscaped, pubOldFault, pubPlace, pubSeal)
+
+def movedScript : SourcePath -> SourcePath -> OutputPath -> JsText -> Option JsText := fun (old new : SourcePath) (out : OutputPath) (t : JsText) =>
+  option (map (fun (i : Nat) => pubSeal "{textSlice t 0 i}\n{lastLine new}") (textFind "\n{lastLine old} Checksum " t))
+    (fun (_ : Complaint) => none) (pubOldFault old out t)
+
+-- Include the same path inside the body. Only the footer changes.
+def example : SourcePath -> JsText := fun (s : SourcePath) => pubSeal "return \"/a/main.lang\";\n{lastLine s}"
+def movedExample : JsText -> Option JsText := movedScript "/a/main.lang" "/b/main.lang" "/b/main.js"
+def lawMovedScript : Path (List (Option JsText)) (map movedExample [example "/a/main.lang", example "/other.lang", textReplace "return" "throw" (example "/a/main.lang"), "return 1;\n{lastLine "/a/main.lang"}\n"]) [some (example "/b/main.lang"), none, none, none] := refl
+
+def Directory : Type 0 := Text
+def safeDir : Directory -> Bool := fun (d : Directory) => boolAnd (textStartsWith "/" d) (boolNot (fold (fun (t : Text) (r : Bool) => option r (fun (_ : Nat) => true) (textFind t "{d}/")) (pubEscaped d) ["//", "/./", "/../"]))
+def lawDir : Path (List Bool) (map safeDir ["", "relative", "/", "/tmp/copy/", "/tmp/../a", "/tmp/ab\"cd", "/tmp/copy 1"]) [false, false, false, false, false, false, true] := refl
+
+def localBin : Directory := "/Users/oobi/.local/bin/"
+def cargoBin : Directory := "/Users/oobi/.cargo/bin/"
+def rebased : Directory -> Directory -> Text -> Text := fun (d home : Directory) (t : Text) => textReplace root d
+  (boolIf (textEq home "") t (textReplace localBin "{home}/.local/bin/" (textReplace cargoBin "{home}/.cargo/bin/" t)))
+def lawRebased : Path (List Text) (map (rebased "/copy" "/home/me") ["{root}/test/gate.lang", "{localBin}langc", "{cargoBin}sd", "a prompt"]) ["/copy/test/gate.lang", "/home/me/.local/bin/langc", "/home/me/.cargo/bin/sd", "a prompt"] := refl
+
+-- Preflight every file before the first write. Keep the old script body so a stale generated file still fails the gate.
+def Edit : Type 0 := Prod OutputPath (Text -> Option Text)
+def Change : Type 0 := Prod OutputPath Text
+def Save : Type 0 := List Change -> Script ExitCode
+def refuse : Complaint -> Script ExitCode := fun (c : Complaint) => ended (bad c)
+def save : Save := fun (cs : List Change) => ended (every Change (fun (c : Change) => written (first c) (second c)) cs)
+def plan : Edit -> Save -> Save := fun (e : Edit) (next : Save) (cs : List Change) => (fun (f : OutputPath) =>
+  pubPlace f (fun (fault : Option Complaint) => option
+    (scriptBind (Option Text) ExitCode (readText f) (fun (old : Option Text) => option (refuse "cannot read {f}") (fun (t : Text) =>
+      option (refuse "refused to relocate {f}: check its source and checksum") (fun (new : Text) =>
+        next (boolIf (textEq t new) cs (cons (pair f new) cs))) (second e t)) old)) refuse fault)) (first e)
+
+def scriptEdit : Directory -> Made -> Edit := fun (d : Directory) (m : Made) => (fun (s out : Text) =>
+  pair out (movedScript s (textReplace root d s) out)) (option "" (fun (s : Text) => s) (listGet (first m) 0)) (textReplace root d (second m))
+def sourceEdit : Directory -> Directory -> Text -> Edit := fun (d home : Directory) (rel : Text) =>
+  pair "{d}/{rel}" (fun (t : Text) => some (rebased d home t))
+def testFile : Bytes -> List Text := fun (b : Bytes) => option nil (fun (name : Text) =>
+  boolIf (textEndsWith ".lang" name) ["test/{name}"] nil) (bytesToText b)
+def prepare : Directory -> Directory -> List Bytes -> Script ExitCode := fun (d home : Directory) (names : List Bytes) =>
+  (fun (sources : List Text) => fold plan save (listAppend (map (scriptEdit d) madeFiles) (map (sourceEdit d home) sources)) nil)
+  (cons "README.md" (listAppend (map (fun (p : Text) => "examples/{p}/flow.lang") portNames) (bind names testFile)))
+def run : Directory -> Directory -> Script ExitCode := fun (d home : Directory) => (fun (stop : Script ExitCode) =>
+  option stop (fun (p : FsPath) => scriptBind (Capped FsErr (List Bytes)) ExitCode (fsList p 1048576)
+    (fun (r : Capped FsErr (List Bytes)) => fold (prepare d home) stop (fun (_ : FsErr) => stop) r)) (fsPath (textToBytes "{d}/test"))) (refuse "cannot list {d}/test")
+def arg : List Bytes -> Nat -> Text := fun (xs : List Bytes) (n : Nat) => option "" (fun (t : Text) => t) (bind (listGet xs n) bytesToText)
+def start : List Bytes -> Script ExitCode := fun (xs : List Bytes) => (fun (d home : Directory) =>
+  boolIf (boolAnd (safeDir d) (boolAnd (boolNot (textEq root d)) (boolOr (intEq (natToInt (listLen xs)) 1) (boolAnd (intEq (natToInt (listLen xs)) 2) (safeDir home)))))
+    (run d home) (refuse "use a fresh copy: langc run test/relocate.lang main /absolute/copy [/absolute/home]")) (arg xs 0) (arg xs 1)
+def main : Entry := entryOf 40000000 0 (scriptBind (List Bytes) ExitCode argv start) onInt

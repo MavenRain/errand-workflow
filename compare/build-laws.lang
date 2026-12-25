@@ -1,0 +1,57 @@
+-- The laws of the text parts. test/compare-mutants.lang laws checks each law alone.
+import "split.lang" (Body)
+import "harness.lang" (JsText, top, topAlone, judge, endAlone, report)
+import "build.lang" (Scenario, Checked, Complaint, refuse, accept, checked, pairRule, aloneRule, asFunction, asLiteral, Made, stopped, made, Files, script, scriptAlone, compose, composeAlone, swapOnce)
+
+def json : Text -> Scenario := fun (t : Text) => resultCase JsonErr Json Json (fun (_ : JsonErr) => jsonNull) (fun (j : Json) => j) (jsonParse t)
+
+def one : Text := "\{\"name\":\"a\",\"args\":[1],\"replies\":\{\"build:x:1\":[null,\{\"reject\":\"no\"}]}}"
+
+def two : Text := "\{\"name\":\"b\",\"replies\":\{}}"
+
+-- A scenario named a without replies, and more keys.
+def more : Text -> Text := fun (keys : Text) => "\{\"name\":\"a\",\"replies\":\{},{keys}}"
+
+def three : Text := more "\"expect\":[\{\"what\":\"log\",\"where\":\"sorted lines, character 0\",\"original\":\"\",\"port\":\"x\"}]"
+
+def four : Text := more "\"want\":null,\"wantLog\":[\"x\"],\"wantCalls\":0"
+
+def files : Files := pair "a.js" "b.js"
+
+def good : Text := "export const meta = \{};\nreturn 1"
+
+def lawAccepts : Path (List Checked) [checked pairRule "[{one}, {two}, {three}]", checked aloneRule "[{four}]"] [accept [json one, json two, json three], accept [json four]] := refl
+
+def lawRefuses : Path (List Checked) (map (checked pairRule) ["[", "\{}", "[]", "[\{\"replies\":\{}}]", "[\{\"name\":\"a\"}]", "[\{\"name\":\"a\",\"arg\":0,\"replies\":\{\"x\":1,\"y\":[]}}, \{\"name\":\"b\",\"replies\":[]}]"]) [refuse "the scenarios file is not JSON", refuse "the scenarios file is not a list with at least one scenario", refuse "the scenarios file is not a list with at least one scenario", refuse "a scenario has no name: \{\"replies\":\{}}", refuse "scenario a: replies is not an object with a list for each label", refuse "scenario a: unknown key arg (the keys are name, args, replies, expect)\nscenario a: the replies of x are not a list\nscenario b: replies is not an object with a list for each label"] := refl
+
+def notDiff : Text -> Complaint := fun (entry : Text) => "scenario a: an entry of expect is not an object with exactly the texts what, where, original and port: {entry}"
+
+def three3 : Text := "\{\"original\":\"c\",\"what\":\"a\",\"where\":\"b\"}"
+
+def wrongKey : Text := "\{\"original\":\"c\",\"ports\":\"d\",\"what\":\"a\",\"where\":\"b\"}"
+
+def wrongType : Text := "\{\"original\":\"c\",\"port\":4,\"what\":\"a\",\"where\":\"b\"}"
+
+def tooMany : Text := "\{\"more\":\"e\",\"original\":\"c\",\"port\":\"d\",\"what\":\"a\",\"where\":\"b\"}"
+
+def lawExpect : Path (List Checked) (map (checked pairRule) ["[{more "\"expect\":\{}"}]", "[{more "\"expect\":[1,{three3},{wrongKey},{wrongType},{tooMany}]"}]", "[{more "\"want\":1"}]"]) [refuse "scenario a: expect is not a list", refuse (textJoin "\n" (map notDiff ["1", three3, wrongKey, wrongType, tooMany])), refuse "scenario a: unknown key want (the keys are name, args, replies, expect)"] := refl
+
+def lawWant : Path (List Checked) (map (checked aloneRule) ["[{two}]", "[{more "\"want\":1,\"wantLog\":\"x\",\"wantCalls\":\"2\""}]", "[{more "\"want\":1,\"wantLog\":[\"x\",2],\"wantCalls\":-1"}]", "[{more "\"want\":1,\"expect\":[]"}]"]) [refuse "scenario b: want is missing, the result that must come out, or \{\"threw\": TEXT} for a run that must stop", refuse "scenario a: wantLog is not a list\nscenario a: wantCalls is not a number of calls", refuse "scenario a: a line of wantLog is not a text: 2\nscenario a: wantCalls is not a number of calls", refuse "scenario a: unknown key expect (the keys are name, args, replies, want, wantLog, wantCalls)"] := refl
+
+def lawParts : Path (List JsText) [asFunction "pairPort" "\nreturn 1 // x", asLiteral [json one, json two]] ["const pairPort = async (agent, workflow, log, phase, args, budget) => \{ \{\nreturn 1 // x\n} };", "const pairScenarios = [\n  {jsonPrint (json one)},\n  {jsonPrint (json two)},\n];"] := refl
+
+def lawCompose : Path (List Made) [compose files "x" good "[{two}]", compose files good "export const meta = \{" "[]", compose files good "export const meta = \{} // c\nreturn 2" "[{two}]"] [stopped "a.js: the file does not start with export const meta = \{ (only comments may come before it)", stopped "b.js: the end of the meta object was not found (a brace or a quote is open, or a template has a $\{ slot)\nthe scenarios file is not a list with at least one scenario", made (script files "\nreturn 1" " // c\nreturn 2" [json two])] := refl
+
+def lawAlone : Path (List Made) [composeAlone "s.js" "x" "[{two}]", composeAlone "s.js" good "[{four}]"] [stopped "s.js: the file does not start with export const meta = \{ (only comments may come before it)\nscenario b: want is missing, the result that must come out, or \{\"threw\": TEXT} for a run that must stop", made (scriptAlone "s.js" "\nreturn 1" [json four])] := refl
+
+-- The first text comes first, and each other text is there exactly once.
+def Seen : Type 0 := Prod JsText (List Int)
+
+def seen : JsText -> List JsText -> JsText -> Seen := fun (head : JsText) (parts : List JsText) (t : JsText) => pair (textSlice t 0 (textLen head)) (map (fun (p : JsText) => intSub (natToInt (listLen (textSplit p t))) 1) parts)
+-- Return at once for equal prompts. Scan until the first difference without materializing an index array.
+def diffStart : JsText := "const pairDiff = (what, where, a, b) => \{\n  if (a === b) return [];"
+def lawDiffScan : Path Seen (seen diffStart ["let at = 0;", "while (at < short && a[at] === b[at]) at += 1;", "Array(short)", "Math.max(0, at - 60)", "t.slice(start, start + 200)"] report) (pair diffStart [1, 1, 0, 1, 1]) := refl
+
+def lawStart : Path (List Seen) [seen top ["original: \"a.js\", port: \"b.js\"", asFunction "pairOriginal" "x", asFunction "pairPort" "y"] (script files "x" "y" nil), seen topAlone ["script: \"s.js\"", asFunction "pairScript" "x", asLiteral [json four], judge, endAlone] (scriptAlone "s.js" "x" [json four])] [pair top [1, 1, 1], pair topAlone [1, 1, 1, 1, 1]] := refl
+
+def lawSwap : Path (List Made) [swapOnce "b" "x" "abc", swapOnce "b" "x" "ac", swapOnce "b" "x" "abcb"] [made "axc", stopped "the text is there 0 times, not once: b", stopped "the text is there 2 times, not once: b"] := refl

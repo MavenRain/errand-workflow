@@ -1,0 +1,2 @@
+Your part: contract and tests. Is each sentence about proof inline in docs/ROLE-PROOF.md, docs/SYNTAX.md and docs/IMAGE.md true for the code, and does each rule have a test that would fail without it?
+Look at: row F of the unit table; the OpenAPI text (a valid response object, status codes, error answers that stay JSON); the topology word inline and its slot count; the fixture files of test/s11/Inline and the test that reads them; the place of check-image-inline-loop in check-image; text that still says that build refuses the mode.

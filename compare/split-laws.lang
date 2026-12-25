@@ -1,0 +1,14 @@
+-- The laws of the scan. red.lang checks each law alone, so each one is seen to fail for its own reason.
+import "split.lang" (Split, Plain, split, parts, refused, noStart, noEnd, noStop, plain)
+
+def lawForms : Path (List Split) (map split ["export const meta = \{ name: 'a' }\nreturn 1\n", "export const meta = \{ name: 'a' };\nreturn 1\n", "export  const\nmeta=\{} // x\nreturn 1", "export const meta = \{}"]) [parts "\{ name: 'a' }" "\nreturn 1\n", parts "\{ name: 'a' }" "\nreturn 1\n", parts "\{}" " // x\nreturn 1", parts "\{}" ""] := refl
+
+def lawNested : Path Split (split "export const meta = \{ phases: [\{ title: 'A' }, \{ title: 'B', more: \{ x: \{} } }] }\nif (a) \{ return \{} }") (parts "\{ phases: [\{ title: 'A' }, \{ title: 'B', more: \{ x: \{} } }] }" "\nif (a) \{ return \{} }") := refl
+
+def lawQuotes : Path (List Split) (map split ["export const meta = \{ a: '}', b: \"}\", c: `}\n}` }\nx", "export const meta = \{ a: 'it\\'s }', b: \"\\\"}\", c: '\\\\' }\nx", "export const meta = \{ a: `$5 \\` }`, b: \"it's\" }\nx"]) [parts "\{ a: '}', b: \"}\", c: `}\n}` }" "\nx", parts "\{ a: 'it\\'s }', b: \"\\\"}\", c: '\\\\' }" "\nx", parts "\{ a: `$5 \\` }`, b: \"it's\" }" "\nx"] := refl
+
+def lawComments : Path (List Split) (map split ["// export const meta = \{ no: 1 }\n/* } * ' */\nexport const meta = \{ // it's }\n a: 1, /* \{ \" */ b: 'http://x' }\nx", "/* a */ const y = 1 /* b */\nexport const meta = \{}\nx"]) [parts "\{ // it's }\n a: 1, /* \{ \" */ b: 'http://x' }" "\nx", refused noStart] := refl
+
+def lawFaults : Path (List Split) (map split ["", "const meta = \{}\nx", "export const meta = make(\{})\nx", "// export const meta = \{}", "export const meta = \{ a: \{ }\nx", "export const meta = \{ a: 'b }\nx", "export const meta = \{ a: `$\{b}` }\nx", "export const meta = \{}, other = 1\nx"]) [refused noStart, refused noStart, refused noStart, refused noStart, refused noEnd, refused noEnd, refused noEnd, refused noStop] := refl
+
+def lawPlain : Path (List Plain) (map plain ["// c\nexport const meta = \{ a: 1 }\nreturn 'export const meta'", "return 1"]) ["async function run(args, agent, workflow, parallel, pipeline, phase, log, budget) \{\n// c\nconst meta = \{ a: 1 }\nreturn 'export const meta'\n}\n", "async function run(args, agent, workflow, parallel, pipeline, phase, log, budget) \{\nreturn 1\n}\n"] := refl

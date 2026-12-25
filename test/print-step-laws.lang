@@ -1,0 +1,64 @@
+-- The exact JavaScript of each step kind, of the schemas and of a whole program (design/20-print.md, 21-print-rest.md section 7). A ' stands for a quotation mark.
+import "../flow.lang"
+import "../read.lang" (flat)
+import "../runtime.lang" (runtimeJs, runtimeNames, withCap)
+import "../print.lang" (jsOf, lastLine, printRules, programJs, readsRun, schemaJs, usesOf)
+
+def js : Text -> JsText := textReplace "'" "\""
+def lines : List Text -> JsText := fun (ts : List Text) => js (textJoin "\n" ts)
+def a : Flow := v "a"
+def xs : Flow := v "xs"
+def noFlows : List Flow := nil
+def noNames : List Name := nil
+
+def lawKindsPrint : Path (List Name) (map (fun (r : Prod Name ((Flow -> Text -> JsText) -> Flow -> Text -> JsText)) => first r) (printRules nil)) wfKinds := refl
+
+def lawSteps : Path (List JsText) (map jsOf [val "x" a, keep "x" tText (lit "a"), set "x" (num 1), stop, done (v "n"), done noValue, done (choose a a a), startPhase "Build", log (say "n [[n]]"), when a [stop], whenElse a [stop] [set "x" a], ifNull "r.s" [done noValue], when a nil]) (map js ["const x = a;", "let x = 'a';", "x = 1;", "break;", "return n ?? null;", "return null;", "return (a ? a : a) ?? null;", "phase('Build');", "log('n ' + n);", "if (a) \{\n  break;\n}", "if (a) \{\n  break;\n} else \{\n  x = a;\n}", "if (r.s == null) \{\n  return null;\n}", "if (a) \{}"]) := refl
+
+def lawRounds : Path JsText (jsOf (rounds "round" 3 [when a [stop], val "n" (obj [own "round"])])) (lines ["for (let round = 1; round <= 3; round += 1) \{", "  if (a) \{", "    break;", "  }", "  const n = \{ round: round ?? null };", "}"]) := refl
+
+def tReply : Ty := tObj [need "status" tText]
+def buildCrew : Opt := crew "wf-builder" "opus" "xhigh"
+def lawReadsRun : Path (List Bool) (map readsRun [v "a", v "run.agents", v "args.run", given "run.dead", wfNode "v" nil, budgetLeft, say "a[[run.agents]]", say "[[args.run]]", lit "wfRun", lit "[[run.agents]]"]) [false, true, false, true, false, true, true, false, false, false] := refl
+def lawAsk : Path (List JsText) (map jsOf [ask "reply" [label (say "build:[[round]]"), phase "Build", buildCrew, schema tReply, remark "[builder-tier-explicit]"] (file "build.txt" [put "task" (v "args.task")]), askWhy "r" [worktree, buildCrew, phaseFrom "p", label (lit "a"), remark "one\ntwo"] (lit "go")]) [lines ["// [builder-tier-explicit]", "const reply = await wfAsk('build:' + round, async () => agent(buildPrompt(\{ task: wfInput.task ?? null }), \{", "  label: 'build:' + round,", "  phase: 'Build',", "  agentType: 'wf-builder',", "  model: 'opus',", "  effort: 'xhigh',", "  schema: replySchema,", "}));"], lines ["// one two", "const r = await wfStart('a', async () => agent('go', \{", "  label: 'a',", "  phase: p,", "  agentType: 'wf-builder',", "  model: 'opus',", "  effort: 'xhigh',", "  isolation: 'worktree',", "}));"]] := refl
+-- The counter changes when the agent starts. Keep the literal prefix visible for the launch hook.
+def lawLabelSnapshot : Path JsText (jsOf (askWhy "r" [label (say "build:[[run.agents]]"), phase "Build", buildCrew] (lit "go"))) (lines ["const wfLabel_r = '' + wfRun.agents;", "const r = await wfStart('build:' + wfLabel_r, async () => agent('go', \{", "  label: 'build:' + wfLabel_r,", "  phase: 'Build',", "  agentType: 'wf-builder',", "  model: 'opus',", "  effort: 'xhigh',", "}));"]) := refl
+def lawLabelLiteral : Path JsText (jsOf (ask "r" [label (lit "build:wfRun"), phase "Build", buildCrew] (lit "go"))) (lines ["const r = await wfAsk('build:wfRun', async () => agent('go', \{", "  label: 'build:wfRun',", "  phase: 'Build',", "  agentType: 'wf-builder',", "  model: 'opus',", "  effort: 'xhigh',", "}));"]) := refl
+
+def lawShare : Path (List JsText) (map jsOf [child "audit" (byPath "/abs/a.js") 10 tReply (obj [put "task" (v "args.task")]), child "b" (byName "n") 2 tReply a, child "f" (foreign (byName "n")) 3 tReply (obj nil), byPath "/a.js", byName "n"]) (map js ["const audit = await wfChild('audit', 10, auditSchema, async () => workflow(\{ scriptPath: '/abs/a.js' }, \{ task: wfInput.task ?? null, wfCap: 10 }));", "const b = await wfChild('b', 2, bSchema, async () => workflow('n', \{ ...a, wfCap: 2 }));", "log('child f: its share of 3 agents is declared, not enforced');\nconst f = await wfChild('f', 3, fSchema, async () => workflow('n', \{}));", "\{ scriptPath: '/a.js' }", "'n'"]) := refl
+
+def lawPar : Path (List JsText) (map jsOf [par [branch "a" [done (num 1)], branch "b" [stop]], branch "a" [done (num 1)]]) [lines ["const [a, b] = await parallel([", "  async () => \{", "    return 1;", "  },", "  async () => \{", "    break;", "  },", "]);"], "async () => \{\n  return 1;\n}"] := refl
+
+def lawFanOut : Path (List JsText) (map jsOf [fanOut "votes" "f i" 7 xs [done (v "i")], fanOut "votes" "f" 7 xs [done (num 1)]]) [lines ["const votes = await parallel(wfCapped('votes', 7, xs).map((f, i) => async () => \{", "  return i ?? null;", "}));"], lines ["const votes = await parallel(wfCapped('votes', 7, xs).map((f) => async () => \{", "  return 1;", "}));"]] := refl
+
+def two : List Flow := [stage "found" [done (num 1)], stage "judged" [done (num 2)], stage "last" [done (num 3)]]
+def lawPipe : Path (List JsText) (map jsOf [pipe "all" "d i" 7 xs two, pipe "all" "d" 7 xs [stage "found" [done (num 1)], stage "judged" [stop]], stage "found" [stop]]) [lines ["const all = await pipeline(wfCapped('all', 7, xs),", "  async (d, wf1, i) => \{", "    return 1;", "  },", "  async (found, d, i) => \{", "    if (found == null) \{", "      return null;", "    }", "    return 2;", "  },", "  async (judged, d, i) => \{", "    if (judged == null) \{", "      return null;", "    }", "    return 3;", "  },", ");"], lines ["const all = await pipeline(wfCapped('all', 7, xs),", "  async (d) => \{", "    return 1;", "  },", "  async (found, d) => \{", "    if (found == null) \{", "      return null;", "    }", "    break;", "  },", ");"], "\{\n  break;\n}"] := refl
+
+def lawHelper : Path (List JsText) (map jsOf [helper "relay" [need "name" tText, need "p" tPhase] [done (v "name")], call "x" "relay" [lit "a", lit "Build"], call "y" "relay" nil]) (map js ["const relay = async (name, p) => \{\n  return name ?? null;\n};", "const x = await relay('a', 'Build');", "const y = await relay();"]) := refl
+
+def lawSchema : Path (List JsText) (map schemaJs [tText, about "one" (tEnum ["A", "B"]), tInt, tNumber, tBool, tNull, tAny, tPhase, maxItems 7 (tList tInt), tMap tInt, tMaybe tText, tEither [tText, tInt], closed (tObj [need "a" tText, opt "f-g" (about "x" tInt)]), tObj nil, about "b" (schemaKey "minLength" (jsonInt 1) tText), about "m" (tMaybe tInt)]) (map js ["\{ type: 'string' }", "\{ type: 'string', description: 'one', enum: ['A', 'B'] }", "\{ type: 'integer' }", "\{ type: 'number' }", "\{ type: 'boolean' }", "\{ type: 'null' }", "\{}", "\{ type: 'string' }", "\{ type: 'array', items: \{ type: 'integer' }, maxItems: 7 }", "\{ type: 'object', additionalProperties: \{ type: 'integer' } }", "\{ anyOf: [\{ type: 'string' }, \{ type: 'null' }] }", "\{ anyOf: [\{ type: 'string' }, \{ type: 'integer' }] }", "\{\n  type: 'object',\n  properties: \{ a: \{ type: 'string' }, 'f-g': \{ type: 'integer', description: 'x' } },\n  required: ['a'],\n  additionalProperties: false,\n}", "\{ type: 'object', properties: \{} }", "\{ type: 'string', description: 'b', minLength: 1 }", "\{ description: 'm', anyOf: [\{ type: 'integer' }, \{ type: 'null' }] }"]) := refl
+
+def lawMeta : Path (List JsText) (map jsOf [whenToUse "now" (workflow "w" "what" [title "Build" "", titleOn "Check" "one" "opus"] noArgs nil), workflow "w" "what" nil noArgs nil, title "Build" "one"]) [lines ["export const meta = \{", "  name: 'w',", "  description: 'what',", "  whenToUse: 'now',", "  phases: [\{ title: 'Build' }, \{ title: 'Check', detail: 'one', model: 'opus' }],", "};"], lines ["export const meta = \{", "  name: 'w',", "  description: 'what',", "};"], js "\{ title: 'Build', detail: 'one' }"] := refl
+
+def lawUsed : Path (Prod (List Name) (List Name)) (pair (runtimeNames (usesOf (workflow "w" "what" nil noArgs [ask "r" [label (lit "a")] (lit "go")]))) (usesOf (listOf [sortBy "x" xs a, sortDown "x" xs a, uniqueBy "x" xs a, countBy "x" xs a, shards a xs, clipMark 1 "m" a, look a a, clip 1 a, askWhy "r" nil a, child "c" (byName "n") 1 tText a, fanOut "f" "x" 1 xs noFlows, pipe "p" "x" 1 xs noFlows, add a a]))) (pair ["wfRun", "wfTake", "wfSettle", "wfStart", "wfAsk", "wfKind", "wfNeed", "wfFits", "wfFirst", "wfFault", "wfArgs"] ["wfByKey", "wfByKey", "wfUnique", "wfCountBy", "wfShards", "wfClip", "wfLook", "wfHead", "wfStart", "wfChild", "wfCapped", "wfCapped"]) := refl
+def lawClipUse : Path (List (List Name)) (map usesOf [clip 1 a, clipTail 1 a, clipMark 1 "m" a]) [["wfHead"], ["wfTail"], ["wfClip"]] := refl
+
+def noFiles : Files := mapEmpty
+def last : JsText := "// Generated from /a/w.lang. Change that file, not this one."
+def lawSmall : Path (Prod JsText JsText) (pair (lastLine "/a/w.lang") (programJs noFiles "/a/w.lang" (agentCap 5 (workflow "w" "what" nil noArgs [done noValue])))) (pair last (textJoin "\n" (flat [[lines ["export const meta = \{", "  name: 'w',", "  description: 'what',", "};"]], withCap 5 (runtimeJs noNames), [lines ["const argsSchema = \{ type: 'object', properties: \{}, additionalProperties: false };", "const wfInput = wfArgs(argsSchema, args);", "return null;"], last]]))) := refl
+
+-- lawSlotNames and lawCapOnly are at the end: langc tells the first law that fails, and each change in print-mutants.lang names one law.
+def someFiles : Files :=mapInsert (mapInsert noFiles "rules.txt" "Rules\n\nNo CAP.\n") "go.txt" "Do [[x]]:\n[[x]]"
+def asked : Name -> Ty -> Flow := fun (x : Name) (t : Ty) => ask x [label (lit "a"), schema t] (file "go.txt" [put "x" (file "rules.txt" nil)])
+def tail : JsText -> JsText := fun (t : JsText) => option "" (fun (s : Text) => s) (listGet (textSplit "const argsSchema = " t) 1)
+def callOf : Text -> Text -> List Text := fun (x s : Text) => (["const {x} = await wfAsk('a', async () => agent(goPrompt(\{ x: rulesPrompt }), \{", "  label: 'a',", "  schema: {s},", "}));"])
+def lawFiles : Path JsText (tail (programJs someFiles "/a/w.lang" (workflow "w" "what" nil (tObj [need "a" tText]) [asked "r" tText, asked "s" tText, when a [asked "r" tInt]]))) (lines (flat [["\{", "  type: 'object',", "  properties: \{ a: \{ type: 'string' } },", "  required: ['a'],", "  additionalProperties: false,", "};", "const rSchema = \{ type: 'string' };", "const rSchema2 = \{ type: 'integer' };", "const goPrompt = (slots) => [", "  'Do ' + slots.x + ':',", "  '' + slots.x,", "].join('\\n');", "const rulesPrompt = [", "  'Rules',", "  '',", "  'No CAP.',", "].join('\\n');", "const wfInput = wfArgs(argsSchema, args);"], callOf "r" "rSchema", callOf "s" "rSchema", ["if (a) \{", "  const r = await wfAsk('a', async () => agent(goPrompt(\{ x: rulesPrompt }), \{", "    label: 'a',", "    schema: rSchema2,", "  }));", "}", last]])) := refl
+
+-- A slot name that is no JavaScript name prints in brackets, and its put prints with the same key.
+def sayFiles : Files := mapInsert noFiles "say.txt" "[[a-b]] and [[$c_1]]"
+def lawSlotNames : Path JsText (tail (programJs sayFiles "/a/w.lang" (workflow "w" "what" nil noArgs [val "x" (file "say.txt" [put "a-b" a, put "$c_1" a])]))) (lines ["\{ type: 'object', properties: \{}, additionalProperties: false };", "const sayPrompt = (slots) => [", "  '' + slots['a-b'] + ' and ' + slots.$c_1,", "].join('\\n');", "const wfInput = wfArgs(argsSchema, args);", "const x = sayPrompt(\{ 'a-b': a ?? null, $c_1: a ?? null });", last]) := refl
+
+-- The author can use the word CAP in each place. Only the cap of wfRun changes.
+def capFiles : Files := mapInsert noFiles "CAP.txt" "CAP [[CAP]]"
+def capFlow : Flow := agentCap 5 (workflow "CAP" "CAP" nil (tObj [need "CAP" tText]) [ask "CAP" [label (lit "CAP"), schema (about "CAP" tText)] (file "CAP.txt" [put "CAP" (lit "CAP")])])
+def lawCapOnly : Path JsText (programJs capFiles "/a/CAP.lang" capFlow) (textJoin "\n" (flat [[lines ["export const meta = \{", "  name: 'CAP',", "  description: 'CAP',", "};"]], map (textReplace "\{ cap: CAP, agents" "\{ cap: 5, agents") (runtimeJs ["wfAsk"]), [lines ["const argsSchema = \{", "  type: 'object',", "  properties: \{ CAP: \{ type: 'string' } },", "  required: ['CAP'],", "  additionalProperties: false,", "};", "const CAPSchema = \{ type: 'string', description: 'CAP' };", "const CAPPrompt = (slots) => [", "  'CAP ' + slots.CAP,", "].join('\\n');", "const wfInput = wfArgs(argsSchema, args);", "const CAP = await wfAsk('CAP', async () => agent(CAPPrompt(\{ CAP: 'CAP' }), \{", "  label: 'CAP',", "  schema: CAPSchema,", "}));", "// Generated from /a/CAP.lang. Change that file, not this one."]]])) := refl

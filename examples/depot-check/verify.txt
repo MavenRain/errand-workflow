@@ -1,0 +1,9 @@
+[[context]]
+
+[[rules]]
+
+Another agent reported the findings below. Try to refute each one from the code.
+
+CONFIRMED: you can quote the exact lines and give a concrete program or sequence that fails. PLAUSIBLE: the code permits it but one step is not shown. REFUTED: something in the code prevents it, and you quote that. Give one verdict for each id. For a CONFIRMED finding, fix is the smallest correction, else it is an empty string. At most 500 characters for each text.
+
+[[findings]]

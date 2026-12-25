@@ -1,0 +1,9 @@
+[[context]]
+
+[[rules]]
+
+[[question]]
+
+Report only defects of the staged change, most severe first. Each one needs the file, the line in the present tree, the claim, and a failure: a concrete program or sequence of events and the wrong result. At most 400 characters for each text. Report nothing that you did not trace in the code. An empty list is a good answer.
+
+In checked, list what you traced, with file:line, at most 8 items of at most 200 characters. A defect that was there before the change goes there as a note, not in findings.

@@ -1,0 +1,74 @@
+-- Prompt texts with slots (design/30-publish.md section 1). A slot is [[PATH]]. The module is pure: publish.lang reads the files.
+import "flow.lang" (Complaint, Files, Flow, Name, Place, Ty, wfPiece)
+import "read.lang" (allOf, kind, member, nodesOf, optOf, txt)
+
+-- Plain text, or the path in a slot. A [[ that starts no slot stays in the plain text, so [[ in plain text is always a fault.
+def Chunk : Type 0 := Sum Text Name
+
+-- Each text one time, at its first place.
+def prNoTexts : List Text := nil
+def prOnce : List Text -> List Text := fun (ts : List Text) => fold (fun (t : Text) (rest : List Text) => cons t (filter (fun (u : Text) => boolNot (textEq t u)) rest)) prNoTexts ts
+
+-- One look for each character, not isJsName with its 64 steps for each name: a run of langc has 20000000 steps for all.
+def prLetters : Text := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+def prStart : Text := "{prLetters}_$"
+def prIsIn : Text -> Text -> Bool := fun (chars c : Text) => option false (fun (_ : Nat) => true) (textFind c chars)
+def prStep : Text -> Prod Bool Text -> Prod Bool Text := fun (chars : Text) (s : Prod Bool Text) => pair (boolAnd (first s) (prIsIn chars (textSlice (second s) 0 1))) (textSlice (second s) 1 (textLen (second s)))
+-- At least one character, and only those of chars.
+def prOnly : Text -> Text -> Bool := fun (chars t : Text) => boolAnd (boolNot (textEq t "")) (first (fold (prStep chars) (pair true t) (textLen t)))
+def prIsName : Text -> Bool := fun (t : Text) => boolAnd (prOnly "{prStart}0123456789-" t) (prIsIn prStart (textSlice t 0 1))
+def prIsPath : Text -> Bool := fun (t : Text) => allOf Text prIsName (textSplit "." t)
+
+-- The plain text up to the next slot, and the chunks from that slot on.
+def Tail : Type 0 := Prod Text (List Chunk)
+def prAdd : Tail -> List Chunk := fun (s : Tail) => boolIf (textEq (first s) "") (second s) (cons (inl (first s)) (second s))
+def prNoSlot : Tail -> Tail := fun (s : Tail) => pair (textConcat "[[" (first s)) (second s)
+-- A [[ stands before the tail, and n is the place of the next ]].
+def prCut : Tail -> Nat -> Tail := fun (s : Tail) (n : Nat) => (fun (x rest : Text) => boolIf (prIsPath x) (pair "" (cons (inr x) (prAdd (pair rest (second s))))) (prNoSlot s)) (textSlice (first s) 0 n) (textSlice (textSlice (first s) n (textLen (first s))) 2 (textLen (first s)))
+def prOpened : Tail -> Tail := fun (s : Tail) => option (prNoSlot s) (prCut s) (textFind "]]" (first s))
+def prLast : Text -> Tail := fun (t : Text) => pair t nil
+def prBefore : Text -> Tail -> Tail := fun (t : Text) (s : Tail) => pair (textConcat t (first s)) (second s)
+def prNoTail : Option Tail := none
+def prNoChunks : List Chunk := nil
+def prLine : Text -> List Chunk := fun (line : Text) => option prNoChunks prAdd (fold (fun (t : Text) (after : Option Tail) => some (option (prLast t) (fun (s : Tail) => prBefore t (prOpened s)) after)) prNoTail (textSplit "[[" line))
+
+-- The lines without the last one, which is empty when the text ends with a line break.
+def prNoLines : Prod Bool (List Text) := pair false nil
+def prButLast : List Text -> List Text := fun (ls : List Text) => second (fold (fun (l : Text) (s : Prod Bool (List Text)) => pair true (boolIf (first s) (cons l (second s)) (second s))) prNoLines ls)
+def linesOf : Text -> List (List Chunk) := fun (t : Text) => map prLine (boolIf (textEndsWith "\n" t) (prButLast (textSplit "\n" t)) (textSplit "\n" t))
+
+def prSlot : Chunk -> List Name := fun (c : Chunk) => either (fun (_ : Text) => prNoTexts) (fun (x : Name) => ([x])) c
+def prSlots : List (List Chunk) -> List Name := fun (ls : List (List Chunk)) => prOnce (bind ls (fun (l : List Chunk) => bind l prSlot))
+def slotsOf : Text -> List Name := fun (t : Text) => prSlots (linesOf t)
+
+-- A key and its complaint. The key is the slot, or the line for a [[ that starts no slot; each key is told one time, at its first place.
+def Told : Type 0 := Prod Name Complaint
+def prNoTold : List Told := nil
+def prTold : List Told -> List Complaint := fun (ts : List Told) => map (fun (t : Told) => second t) (fold (fun (t : Told) (rest : List Told) => cons t (filter (fun (u : Told) => boolNot (textEq (first t) (first u))) rest)) prNoTold ts)
+-- C22 and C19 of one chunk. The texts are PLACE: FILE and the line number.
+def prTell : Text -> Text -> List Name -> Chunk -> List Told := fun (at n : Text) (puts : List Name) (c : Chunk) => either (fun (t : Text) => option prNoTold (fun (_ : Nat) => ([pair "[[{n}" "{at} line {n}: this [[ does not start a slot; write [[name]], or put \"open\" (lit \"[[\")"])) (textFind "[[" t)) (fun (x : Name) => boolIf (member puts x) prNoTold [pair x "{at} line {n}: the slot [[{x}]] has no value; add put \"{x}\""]) c
+-- From the last line to the first. A walk from the first line nests one level for each line, and langc stops at 2000 levels.
+def Walked : Type 0 := Prod Int (List Told)
+def prWalk : Text -> List (List Chunk) -> List Name -> List Complaint := fun (at : Text) (ls : List (List Chunk)) (puts : List Name) => prTold (second (fold (fun (l : List Chunk) (s : Walked) => pair (intSub (first s) 1) (listAppend (bind l (prTell at (intToText (first s)) puts)) (second s))) (pair (natToInt (listLen ls)) prNoTold) ls))
+-- C20.
+def prUnused : Text -> List Name -> List Name -> List Complaint := fun (at : Text) (slots puts : List Name) => map (fun (x : Name) => textConcat "{at} has no slot \"{x}\"; " (boolIf (textEq (textJoin "" slots) "") "it has no slots" (textConcat "its slots are " (textJoin ", " slots)))) (filter (fun (x : Name) => boolNot (member slots x)) puts)
+def slotFaults : Place -> Name -> Text -> List Name -> List Complaint := fun (at : Place) (f : Name) (t : Text) (puts : List Name) => (fun (ls : List (List Chunk)) => listAppend (prWalk "{at}: {f}" ls puts) (prUnused "{at}: {f}" (prSlots ls) puts)) (linesOf t)
+
+def filesOf : Flow -> List Name := fun (p : Flow) => prOnce (map (fun (n : Flow) => txt n "name") (filter (fun (n : Flow) => textEq (kind n) "file") (nodesOf p)))
+-- The name of a prompt file: letters, digits, - and _ before .txt, without a folder.
+def isFileName : Name -> Bool := fun (f : Name) => (fun (base : Text) => boolAnd (textEq f "{base}.txt") (prOnly "{prLetters}0123456789_-" base)) (wfPiece ".txt" 0 f)
+-- review.txt gives reviewPrompt, a-b.txt gives a$bPrompt, and 2a.txt gives $2aText: only a name with a digit first ends with Text, so two files never have one name.
+def promptName : Name -> Name := fun (f : Name) => (fun (base : Text) => boolIf (prIsIn "0123456789" (textSlice base 0 1)) "${base}Text" "{base}Prompt") (textReplace "-" "$" (wfPiece ".txt" 0 f))
+
+-- The schemas of all ask and child nodes with their names in the JavaScript, first use first. Equal schemas are there one time.
+def Named : Type 0 := Prod Name Ty
+def prNoNamed : List Named := nil
+def prUse : Flow -> List Named := fun (n : Flow) => option prNoNamed (fun (t : Ty) => ([pair (txt n "x") t])) (boolIf (textEq (kind n) "child") (jsonField n "ty") (optOf n "schema"))
+def prNumbered : Name -> Int -> Name := fun (x : Name) (n : Int) => boolIf (intEq n 1) x "{x}{intToText n}"
+def prFree : List Name -> Name -> Name := fun (taken : List Name) (x : Name) => fold (fun (_ : Name) (again : Int -> Name) (n : Int) => boolIf (member taken (prNumbered x n)) (again (intAdd n 1)) (prNumbered x n)) (prNumbered x) taken 1
+def prSame : Ty -> Ty -> Bool := fun (a b : Ty) => textEq (jsonPrint a) (jsonPrint b)
+def prName : List Named -> Named -> List Named := fun (seen : List Named) (u : Named) => boolIf (allOf Named (fun (s : Named) => boolNot (prSame (second s) (second u))) seen) (listAppend seen [pair (prFree (cons "argsSchema" (map (fun (s : Named) => first s) seen)) (textConcat (first u) "Schema")) (second u)]) seen
+def schemasOf : Flow -> List Named := fun (p : Flow) => fold (fun (u : Named) (rest : List Named -> List Named) (seen : List Named) => rest (prName seen u)) (fun (seen : List Named) => seen) (bind (nodesOf p) prUse) prNoNamed
+
+-- All names that print.lang adds. The files are here for later rules; no rule needs their texts now.
+def derivedNames : Files -> Flow -> List Name := fun (_ : Files) (p : Flow) => listAppend ["argsSchema", "wfInput"] (listAppend (map (fun (s : Named) => first s) (schemasOf p)) (map promptName (filesOf p)))

@@ -1,0 +1,6 @@
+-- The complaints about the example repair-fix-build with its real files. langc run test/check-example-repair.lang main
+import "../publish.lang" (onInt)
+import "check-example.lang" (example)
+import "../examples/repair-fix-build/flow.lang" (flow)
+
+def main : Entry := entryOf 4000000 0 (example "repair-fix-build" flow) onInt

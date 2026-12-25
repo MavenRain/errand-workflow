@@ -1,0 +1,60 @@
+-- Shows that the gate can fail: it plants one fault at a time in a COPY of the library and wants exit 1 from the gate of the copy.
+-- langc run /Users/oobi/Documents/clonerun/clonerun.lang copy /Users/oobi/Documents/errand-workflow /ABS/COPY
+-- langc run /Users/oobi/Documents/errand-workflow/test/gate-faults.lang main /ABS/COPY      about 2 minutes
+-- It changes files only in the copy. A folder in the library, or one without the marker of clonerun, is refused.
+import "run.lang" (Ran, onInt, say)
+import "compare-files.lang" (root)
+import "readme.lang" (flat, langc)
+import "steps.lang"
+
+def CopyDir : Type 0 := Text
+-- A path below the root of the copy.
+def LibFile : Type 0 := Text
+def Word : Type 0 := Text
+
+-- A copy is an absolute path outside the library.
+def allowed : CopyDir -> Bool := fun (d : CopyDir) => boolAnd (textStartsWith "/" d) (boolNot (textStartsWith "{root}/" "{d}/"))
+def lawAllowed : Path (List Bool) (map allowed [root, "{root}/build/x", "{root}-2", "copy", "", "/a/copy"]) [false, false, true, false, false, true] := refl
+-- Failed preparation must stop before a gate can use the old root or plant a fault.
+def prepared : Checked -> Bool := fun (c : Checked) => boolNot (bad c)
+def lawPrepared : Path (List Bool) (map prepared [pair "move" none, pair "move" (some "edited"), pair "baseline" (some "failed")]) [true, false, false] := refl
+
+-- The files in the output of errgrep -l: one path on each line.
+def filesOf : Text -> List Text := fun (t : Text) => filter (fun (l : Text) => boolNot (textEq l "")) (textSplit "\n" t)
+def lawFilesOf : Path (List (List Text)) (map filesOf ["", "/a\n/b c\n", "/a"]) [[], ["/a", "/b c"], ["/a"]] := refl
+
+-- One fault: the file, the word that goes out, the word that comes in, and the step of the gate that must see it.
+def Planted : Type 0 := Prod LibFile (Prod (Prod Word Word) StepName)
+def planted : List Planted := [
+  pair "flow.lang" (pair (pair "wfOp \"<=\"" "wfOp \"<\"") "check test/flow-laws.lang"),
+  pair "examples/depot-check/flow.js" (pair (pair "Review the staged" "Review all the staged") "nothing changed in examples_depot-check_flow.js"),
+  pair "README.md" (pair (pair "`num 3`; `flag true`" "`num \"3\"`; `flag true`") "README.md: each block and each example")]
+
+def sd : Text := "/Users/oobi/.cargo/bin/sd"
+def errgrep : Text := "/Users/oobi/.local/bin/errgrep"
+def gate : CopyDir -> List Text := fun (d : CopyDir) => ([langc, "run", "{d}/test/gate.lang", "fast"])
+
+-- Source paths are absolute. Check the old seals before updating the generated footers.
+def moved : CopyDir -> Script Checked := fun (d : CopyDir) => command "move the paths to the copy" (exitIs 0) [langc, "run", "{root}/test/relocate.lang", "main", d]
+def noOldPath : Judge := fun (r : Ran) => option (listGet (filesOf (textIn r)) 0) (fun (f : Fault) => some f) (exitIs 1 r)
+def ready : CopyDir -> List (Script Checked) := fun (d : CopyDir) => ([
+  moved d,
+  command "the path of the library is nowhere in the copy" noOldPath [errgrep, "-l", "-F", "{root}/", d],
+  command "the gate of the copy without a fault gives 0" (exitSays 0 "\n{d}: ") (gate d)])
+
+def fault : CopyDir -> Planted -> List (Script Checked) := fun (d : CopyDir) (p : Planted) => (fun (file kept : Text) (words : Prod Word Word) => ([
+  command "keep {first p}" (exitIs 0) ["/bin/cp", file, kept],
+  command "plant a fault in {first p}" (exitIs 0) [sd, "-F", first words, second words, file],
+  command "{first p} is different" (exitIs 1) ["/usr/bin/cmp", "-s", kept, file],
+  command "the gate gives 1: FAIL {second (second p)}" (exitSays 1 "\nFAIL {second (second p)}") (gate d),
+  command "take back {first p}" (exitIs 0) ["/bin/mv", kept, file]])) "{d}/{first p}" "{d}/build/kept" (first (second p))
+
+def Continue : Type 0 := List Checked -> Script ExitCode
+def requireStep : CopyDir -> Script Checked -> Continue -> Continue := fun (d : CopyDir) (s : Script Checked) (next : Continue) (cs : List Checked) =>
+  scriptBind Checked ExitCode s (fun (c : Checked) => boolIf (prepared c) next (closing d) (cons c cs))
+def tests : CopyDir -> Script ExitCode := fun (d : CopyDir) => fold (requireStep d)
+  (fun (cs : List Checked) => scriptBind (List Checked) ExitCode (steps (flat (map (fault d) planted))) (fun (rs : List Checked) => closing d (listAppend cs rs))) (ready d) nil
+def refused : CopyDir -> Script ExitCode := fun (d : CopyDir) => scriptBind Unit ExitCode (say "refused: '{d}' is not a copy of clonerun outside {root}") (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 2))
+def marked : CopyDir -> Script ExitCode := fun (d : CopyDir) => scriptBind Ran ExitCode (raw ["/bin/test", "-f", "{d}.clonerun"]) (fun (r : Ran) => option (tests d) (fun (_ : Fault) => refused d) (exitIs 0 r))
+def dirOf : List Bytes -> CopyDir := fun (as : List Bytes) => option "" (fun (b : Bytes) => option "" (fun (t : Text) => t) (bytesToText b)) (listGet as 0)
+def main : Entry := entryOf 40000000 0 (scriptBind (List Bytes) ExitCode argv (fun (as : List Bytes) => (fun (d : CopyDir) => boolIf (allowed d) (marked d) (refused d)) (dirOf as))) onInt

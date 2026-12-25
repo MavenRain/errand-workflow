@@ -1,0 +1,57 @@
+-- The rules of the steps that start agents, and of the program itself (design/10-check.md sections 2 and 5).
+import "flow.lang" (Complaint, Flow, Name, Ty, tMaybe, tNever, tObj, tText, wfField, wfPiece)
+import "prompt.lang" (prOnce)
+import "read.lang" (flat, has, isOn, items, kind, lazyIf, member, optOf, part, txt, whole)
+import "sets.lang" (agentTypes, efforts, models)
+import "types.lang" (checkedType, fieldNames, orNull)
+import "tier.lang" (tierFaults)
+import "check-base.lang" (Check, CheckRule, Ctx, Out, bindName, clean, csOf, gives, inPlace, makes, makesKnown, markVar, marksOf, phasesOf, quiet, told, toldIf, twice, tyIn)
+import "check-parts.lang" (fnBody, inClass, schemaFaults, valueOf)
+import "check-values.lang" (isKind)
+import "check-labels.lang" (labelFaults)
+import "check-steps.lang" (known, mustBe, mustObj, noStart, phaseFits)
+
+-- The options of ask. crew sets agentType, model and effort at one time, so agentType stands for crew.
+def optNames : Flow -> List Name := fun (e : Flow) => map (fun (o : Flow) => boolIf (textEq (txt o "name") "agentType") "crew" (txt o "name")) (filter (fun (o : Flow) => boolNot (member ["model", "effort"] (txt o "name"))) (items e "opts"))
+def withOpt : Flow -> Name -> (Flow -> List Complaint) -> List Complaint := fun (e : Flow) (x : Name) (f : Flow -> List Complaint) => option quiet f (optOf e x)
+def optText : Flow -> Name -> Text := fun (e : Flow) (x : Name) => option "" (fun (o : Flow) => txt o "text") (optOf e x)
+def necessary : Ctx -> List Name := fun (c : Ctx) => listAppend ["label", "crew"] (fold (fun (_ : Text) (_ : List Name) => (["phase"])) nil (phasesOf c))
+def missing : Ctx -> Flow -> List Complaint := fun (c : Ctx) (e : Flow) => bind (filter (fun (x : Name) => boolNot (member (optNames e) x)) (necessary c)) (fun (x : Name) => told c "{x} is missing")
+
+-- What the launch hook reads as the label: the first literal of the printed label.
+def wordsOf : Flow -> Text := fun (l : Flow) => textLower (wfPiece "\"" 0 (boolIf (isKind "lit" l) (txt l "text") (boolIf (isKind "fill" l) (wfPiece "[[" 0 (txt l "text")) "")))
+def crewFaults : Ctx -> Flow -> List Complaint := fun (c : Ctx) (e : Flow) => (fun (cs : List Complaint) => boolIf (clean cs) (bind (tierFaults (marksOf c) (optText e "agentType") (optText e "model") (optText e "effort") (option "" wordsOf (optOf e "label"))) (told c)) cs) (flat [known c "agentType" (optText e "agentType") agentTypes, known c "model" (optText e "model") models, known c "effort" (optText e "effort") efforts])
+def optFaults : Check -> Flow -> Ctx -> List Complaint := fun (check : Check) (e : Flow) (c : Ctx) => flat [
+  twice c (optNames e),
+  missing c e,
+  withOpt e "label" (fun (l : Flow) => csOf (valueOf check tText l c)),
+  withOpt e "agentType" (fun (_ : Flow) => crewFaults c e),
+  withOpt e "phase" (fun (p : Flow) => phaseFits check p c),
+  withOpt e "schema" (fun (s : Flow) => mustObj c "schema" s)]
+
+-- A dead agent gives null, so the reply can always be null.
+def replyTy : Flow -> Ty := fun (e : Flow) => (fun (reply : Ty) => boolIf (isOn e "why") (tObj [wfField true "reply" reply, wfField true "error" (tMaybe tText)]) reply) (orNull (option tText (fun (s : Flow) => s) (optOf e "schema")))
+-- A schema without a fault gives the type of the reply, also when another part of the ask has a fault.
+def replyKnown : Ctx -> Flow -> List Complaint -> Bool := fun (c : Ctx) (e : Flow) (cs : List Complaint) => lazyIf Bool (clean cs) (fun (_ : Unit) => true) (fun (_ : Unit) => option false (fun (s : Flow) => clean (mustObj c "schema" s)) (optOf e "schema"))
+def ruleAsk : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (cs : List Complaint) => makesKnown (replyKnown c e cs) c cs (txt e "x") (replyTy e)) (flat [noStart c e, bindName c (txt e "x"), optFaults check e c, csOf (valueOf check tText (part e "prompt") c)])
+
+-- Another workflow. The library adds its own args, and their names start with wf.
+def ruleChild : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (given : Out) => makes c (flat [noStart c e, bindName c (txt e "x"), mustBe c "the share of a child" 1 56 (whole e "share"), schemaFaults c (txt e "x") (part e "ty"), csOf (inClass ["target"] check (part e "target") c), csOf given, bind (filter (textStartsWith "wf") (fieldNames (tyIn given))) (bindName c)]) (txt e "x") (orNull (checkedType false (part e "ty")))) (valueOf check (tObj nil) (part e "args") c)
+
+-- The program.
+def ruleTitle : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (boolIf (textEq "" (txt e "model")) quiet (known c "model" (txt e "model") models)) tNever
+def titlePlace : Flow -> Ctx -> Ctx := fun (t : Flow) (c : Ctx) => boolIf (isKind "title" t) (inPlace "title {txt t "title"}" (inPlace "workflow" c)) c
+-- The run tests the args for their type only, so a schemaKey in their type would be a rule that nothing tests. All keys of a type and below it, each one time.
+def noKeys : List Name := nil
+def keysIn : Ty -> List Name := fold (fun (again : Ty -> List Name) (u : Ty) => flat [map (fun (m : Flow) => txt m "name") (items u "more"), bind (boolIf (has u "of") [part u "of"] nil) again, bind (items u "items") again, bind (items u "fields") (fun (f : Flow) => again (part f "ty"))]) (fun (_ : Ty) => noKeys) 64
+def moreKeys : Ty -> List Name := fun (t : Ty) => prOnce (keysIn t)
+def argKeys : Ctx -> Text -> List Name -> List Complaint := fun (c : Ctx) (x : Text) (ks : List Name) => bind ks (fun (k : Name) => told c "{x} has the schema key {k}, but args are checked for their type only; use maxOf or when in the program")
+def argFaults : Ctx -> Ty -> List Complaint := fun (c : Ctx) (t : Ty) => (fun (cs : List Complaint) => lazyIf (List Complaint) (clean cs) (fun (_ : Unit) => listAppend (argKeys c "args" (map (fun (m : Flow) => txt m "name") (items t "more"))) (bind (items t "fields") (fun (f : Flow) => argKeys c "args.{txt f "name"}" (moreKeys (part f "ty"))))) (fun (_ : Unit) => cs)) (mustObj c "args" t)
+def ruleWorkflow : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => gives c (flat [
+  twice c (map (fun (t : Flow) => txt t "title") (items e "phases")),
+  bind (items e "phases") (fun (t : Flow) => csOf (inClass ["title"] check t (titlePlace t c))),
+  mustBe c "the agent cap" 1 1000 (whole e "cap"),
+  argFaults c (part e "args"),
+  bind (filter (textStartsWith "wf") (fieldNames (part e "args"))) (bindName c),
+  csOf (fnBody check "" [markVar "wf top"] (items e "body") c),
+  labelFaults c (items e "body")]) tNever

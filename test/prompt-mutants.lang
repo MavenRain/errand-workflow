@@ -1,0 +1,34 @@
+-- Tests the laws of prompt.lang. langc run /Users/oobi/Documents/errand-workflow/test/prompt-mutants.lang main
+-- Entries: main (the checks, then one changed word for each law), alone (each law without the others, against prompt.lang as it is),
+-- big (a prompt file at the size limit, and the format check).
+import "run.lang" (Ran, onInt, say, job, shown, every, lib, all, check)
+import "mutants.lang" (Mutant, quietly, told, tidy, after)
+import "../prompt.lang" (slotFaults)
+
+def dir : Text -> Bytes := fun (rel : Text) => lib "build/mutant-prompt/{rel}"
+def sd : List Bytes -> List Bytes := cons b"/Users/oobi/.cargo/bin/sd"
+def laws : Text := "prompt-laws"
+
+-- A clean copy, the changes, then the check of the laws in the copy.
+-- The first argument shows the result and tells if it is the wanted one.
+def inCopy : (Ran -> Script Bool) -> List (List Bytes) -> Script Bool := fun (tell : Ran -> Script Bool) (changes : List (List Bytes)) => scriptBind Unit Bool (quietly (listAppend [[b"/bin/mkdir", b"-p", dir "test"], [b"/bin/cp", lib "flow.lang", lib "sets.lang", lib "read.lang", lib "prompt.lang", dir ""], [b"/bin/cp", lib "test/{laws}.lang", dir "test"]] changes)) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", dir "test/{laws}.lang"]) tell)
+
+def tryOne : Mutant -> Script Bool := fun (m : Mutant) => inCopy (told (second (first m))) [sd [b"-F", textToBytes (first (second m)), textToBytes (second (second m)), dir "{first (first m)}.lang"]]
+-- The law gets another name, all other laws go away.
+def only : Text -> Script Bool := fun (l : Text) => inCopy (shown "only{l}") [sd [textToBytes "def {l} ", textToBytes "def only{l} ", dir "test/{laws}.lang"], sd [b"(?m)^def law.*$", b"", dir "test/{laws}.lang"]]
+
+def lawNames : List Text := ["lawLines", "lawPlain", "lawSlots", "lawPaths", "lawBadSlot", "lawSlotFaults", "lawToldOnce", "lawNoSlots", "lawFiles", "lawDerived", "lawSchemas", "lawPromptName", "lawFileNames", "lawPromptNames"]
+def inPrompt : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "prompt" l) (pair old new)
+def promptMutants : List Mutant := [inPrompt "lawLines" "(prButLast (textSplit \"\\n\" t))" "(textSplit \"\\n\" t)", inPrompt "lawPlain" "textConcat \"[[\" (first s)" "textConcat \"[\" (first s)", inPrompt "lawSlots" "=> prOnce (bind ls" "=> (bind ls", inPrompt "lawPaths" "0123456789-" "0123456789+", inPrompt "lawPaths" "prIsIn prStart" "prIsIn \"-abcdefghijklmnopqrstuvwxyz_$\"", inPrompt "lawBadSlot" "intSub (first s) 1" "intSub (first s) 2", inPrompt "lawSlotFaults" "\"its slots are \"" "\"the slots are \"", inPrompt "lawToldOnce" "boolNot (textEq (first t) (first u))" "true", inPrompt "lawNoSlots" "\"it has no slots\"" "\"\"", inPrompt "lawFiles" "=> prOnce (map" "=> (map", inPrompt "lawDerived" "[\"argsSchema\", \"wfInput\"]" "[\"wfInput\", \"argsSchema\"]", inPrompt "lawSchemas" "(cons \"argsSchema\" (map (fun (s : Named) => first s) seen))" "(map (fun (s : Named) => first s) seen)", inPrompt "lawSchemas" "\"child\") (jsonField n \"ty\")" "\"child\") (jsonField n \"args\")", inPrompt "lawPromptName" "\"$\" (wfPiece \".txt\" 0 f)" "\"$\" (textReplace \"1\" \"\" (wfPiece \".txt\" 0 f))",
+  inPrompt "lawFileNames" "(textEq f \"\{base}.txt\")" "true", inPrompt "lawFileNames" "0123456789_-\" base" "0123456789_-$\" base",
+  inPrompt "lawPromptNames" "(textReplace \"-\" \"$\"" "(textReplace \"-\" \"_\"", inPrompt "lawPromptNames" "\"$\{base}Text\"" "\"$\{base}Prompt\""]
+
+def main : Entry := entryOf 4000000 0 (after (all (map check ["prompt.lang", "test/prompt-laws.lang"])) (tidy (dir "") (every Mutant tryOne promptMutants))) onInt
+def alone : Entry := entryOf 4000000 0 (tidy (dir "") (every Text only lawNames)) onInt
+
+-- A prompt file at the limit of publish.lang: 2000 lines, about 200000 bytes, a slot in each line. Three complaints are right.
+def noLines : List Text := nil
+-- The line comes from a command, because langc computes a constant during the check and then stops with EVAL_FUEL.
+def longText : Text -> Text := fun (line : Text) => textConcat (textJoin "" (fold (fun (ls : List Text) => cons line ls) noLines 2000)) "[["
+def bigRun : Script Unit := scriptBind Ran Unit (job [b"/bin/echo", b"Read the file [[a]] in windows, then write what you found, with the line and the reason for it, [[b.c]]."]) (fun (r : Ran) => say (option "no line" (fun (p : Prod Nat Text) => textJoin "\n" (slotFaults "ask r" "big.txt" (longText (second p)) ["a", "d"])) r))
+def big : Entry := entryOf 4000000 0 (scriptBind Unit ExitCode bigRun (fun (_ : Unit) => all (map (fun (f : Text) => pair f [b"/Users/oobi/.local/bin/langc", b"fmt", b"--check", lib f]) ["prompt.lang", "test/prompt-laws.lang", "test/prompt-mutants.lang", "read.lang"]))) onInt

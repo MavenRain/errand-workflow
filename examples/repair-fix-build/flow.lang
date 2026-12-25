@@ -1,0 +1,47 @@
+-- P1 (design/41-ports.md section 4): one helper runs a part in rounds, five parts at once, then a join. original.js is the real script.
+import "../../flow.lang"
+import "../../publish.lang" (onInt, publish)
+
+def tStatus : Ty := closed (tObj [need "status" (tEnum ["done", "partial", "blocked"]), need "files" (tList tText),
+  need "checks" (about "the last command that ran and what it printed, at most 600 characters" tText),
+  need "handoff" (about "path of the hand-off file, or empty" tText),
+  need "next" (about "the exact next step, at most 400 characters" tText),
+  need "problems" (about "wrong or missing facts, denied calls, open defects; at most 7" (tList tText))])
+
+def before : Flow := choose (given "last") (file "again.txt" [own "round", put "last" (json (v "last"))]) (file "first.txt" nil)
+
+def relay : Flow := helper "relay" [need "name" tText, need "title" tPhase, need "spec" tText, need "count" tInt] [
+  keep "last" (tMaybe tStatus) noValue,
+  rounds "round" 4 [
+    when (gt (v "round") (v "count")) [stop],
+    ask "got" [label (say "build:[[name]]:[[round]]"), phaseFrom "title", crew "wf-builder" "opus" "xhigh", schema tStatus]
+      (file "part.txt" [own "name", own "round", put "formats" (file "formats.txt" nil), own "spec", put "before" before]),
+    ifNull "got" [log (say "[[name]]: the agent in round [[round]] died; no fallback is started"),
+      done (obj [own "name", put "dead" (flag true), own "round", own "last"])],
+    set "last" (v "got"),
+    log (say "[[name]] round [[round]]: [[got.status]]"),
+    when (differ (v "got.status") (lit "partial")) [stop]],
+  ifNull "last" [done (obj [own "name", put "dead" (flag true)])], -- never runs with a count of 1 or more; the types need it
+  done (obj [own "name", put "dead" (flag false), spread (v "last")])]
+
+def piece : Text -> Text -> Int -> Flow := fun (name spec : Text) (count : Int) =>
+  branch name [call "r" "relay" [lit name, lit "Build", file spec nil, num count], done (v "r")]
+
+def flow : Flow := workflow "repair-fix-build-1"
+  "Build the issue-to-patch command of repair-lang in private clones: locate, request, bind, driver, then join them and run an end-to-end test"
+  [title "Build" "three C tools, the Errand driver and the demo issue list, each in its own clone",
+    title "Join" "merge the parts into one clone and make the end-to-end test pass"]
+  noArgs [
+  relay,
+  startPhase "Build",
+  par [piece "locate" "locate.txt" 3, piece "request" "request.txt" 3, piece "bind" "bind.txt" 3, piece "driver" "driver.txt" 3, piece "demo" "demo.txt" 2],
+  val "parts" (listOf [v "locate", v "request", v "bind", v "driver", v "demo"]),
+  val "needed" (take 4 (v "parts")),
+  when (isNot (every "p" (v "needed") (allTrue [given "p", isNot (v "p.dead"), given "p.files", gt (countOf (v "p.files")) (num 0)])))
+    [log (lit "A part is missing, so the join stage does not start."), done (obj [own "parts", put "join" noValue])],
+  startPhase "Join",
+  val "facts" (each "p" (notNull (v "needed")) (obj [own "p.name", own "p.status", own "p.files", own "p.next", own "p.problems"])),
+  call "join" "relay" [lit "join", lit "Join", file "join.txt" [put "facts" (json (v "facts"))], num 4],
+  done (obj [own "parts", own "join"])]
+
+def main : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/examples/repair-fix-build/flow.lang" flow) onInt

@@ -1,0 +1,9 @@
+Collect the facts that a new session needs to start unit G of S11 in /Users/oobi/Documents/depot-lang: the test image with a proof role on AArch64 spt. Unit F (the mode proof inline) is staged there on HEAD 389ef66.
+
+[[rules]]
+
+Sources: row G of the unit table and the gate text in docs/ROLE-PROOF.md, docs/IMAGE.md, the image targets of the Makefile, the progress and prompt files in /Users/oobi/Documents/depot-lang-work and /Users/oobi/Documents/depot-lang-work/s11 (S11-F-PROMPT.md, s11/E-PROGRESS.md, s11/F-PROGRESS.md), and the files of S10 there for its spt gate.
+
+Give: what G must build and which gate closes it; the exact scripts or make targets of the S10 spt gate and what they need (Docker image, TAP device, Solo5, toolchain); what the present code does not do for an image of a proof role (langc build prints "image not linked"); the memory need of a proof role (a region of 82 to 101 MB) against the limits of the image and of the host; what the USER decided about Docker and what a session must ask again; the files that G probably changes.
+
+At most 14 facts of at most 300 characters, each with file:line as its source. In questions, at most 5 decisions that only the USER can make and that no file answers. Do not start Docker.

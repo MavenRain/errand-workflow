@@ -1,0 +1,6 @@
+-- The complaints about the example depot-check with its real files. langc run test/check-example-depot.lang main
+import "../publish.lang" (onInt)
+import "check-example.lang" (example)
+import "../examples/depot-check/flow.lang" (flow)
+
+def main : Entry := entryOf 4000000 0 (example "depot-check" flow) onInt

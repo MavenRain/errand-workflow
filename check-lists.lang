@@ -1,0 +1,50 @@
+-- The rules of operators, conditions, lists and texts (design/10-check.md section 5).
+import "flow.lang" (Complaint, Flow, Name, Ty, tAny, tBool, tEither, tEnum, tInt, tList, tMap, tMaybe, tNever, tNull, tNumber, tText)
+import "read.lang" (items, kind, member, nameOf, part, txt, whole)
+import "types.lang" (accepts, canBeNull, choicesOf, comparable, joinTy, orNull, typeName, withoutNull)
+import "narrow.lang" (facts)
+import "check-base.lang" (Check, CheckRule, Ctx, Out, Typed, Var, bindNames, clean, csOf, gives, isPathOf, knowing, leftFold, markVar, newVar, noVars, nullHere, quiet, tShown, told, toldIf, tyIn, wantAt, wanting, withVars)
+import "check-parts.lang" (fnBody, valueOf)
+import "check-values.lang" (Answer, Wants, always, anyValue, byTypes, gets, isKind, itemOf, lowest, never17, numberOf, simple, unlessNever)
+
+-- === and !==: null only through given, one side at most can be null, and the types must be comparable.
+def scalar : Ty := tEither [tText, tNumber, tBool]
+def isLit : Flow -> Bool := fun (e : Flow) => isKind "lit" e
+def scalarAt : Ctx -> Flow -> Ty -> List Complaint := fun (c : Ctx) (e : Flow) (t : Ty) => wantAt c (isPathOf e) (nameOf e) scalar (withoutNull t)
+def noChoices : Option (Prod (List Text) (List Text)) := none
+def unlike :Ctx -> Text -> Ty -> Ty -> List Complaint := fun (c : Ctx) (e : Text) (t u : Ty) => boolIf (comparable t u) quiet (option (told c "{e} is {typeName (withoutNull t)}, but {typeName (withoutNull u)} is necessary") (fun (p : Prod (List Text) (List Text)) => told c "{e} is never \"{option "" (fun (x : Text) => x) (listGet (second p) 0)}\"; its values are {textJoin ", " (first p)}") (option noChoices (fun (xs : List Text) => map (fun (ys : List Text) => pair xs ys) (choicesOf (withoutNull u))) (choicesOf (withoutNull t))))
+def pairOf : Ctx -> Flow -> Flow -> List Ty -> List Complaint := fun (c : Ctx) (a b : Flow) (ts : List Ty) => (fun (cs : List Complaint) => boolIf (clean cs) (boolIf (isLit a) (unlike c (nameOf b) (gets ts 1) (gets ts 0)) (unlike c (nameOf a) (gets ts 0) (gets ts 1))) cs) ((fun (cs : List Complaint) => boolIf (clean cs) (boolIf (boolAnd (canBeNull (gets ts 0)) (canBeNull (gets ts 1))) (nullHere c (isPathOf a) (nameOf a)) quiet) cs) (listAppend (scalarAt c a (gets ts 0)) (scalarAt c b (gets ts 1))))
+def throughGiven : Flow -> Text := fun (e : Flow) => boolIf (isPathOf e) "compare with null through given \"{nameOf e}\"" "give {nameOf e} a name with val, then compare with null through given"
+def ruleSame : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (isNo : Flow -> Bool) (a b : Flow) => boolIf (boolOr (isNo a) (isNo b)) (gives c (told c (throughGiven (boolIf (isNo b) a b))) tNever) ((fun (os : List Out) => (fun (cs : List Complaint) => gives c (boolIf (clean cs) (pairOf c a b (map tyIn os)) cs) tBool) (bind os csOf)) (map (fun (x : Flow) => anyValue check x c) [a, b]))) (isKind "noValue") (part e "a") (part e "b")
+def two : Ty -> Wants := fun (t : Ty) => ([pair "a" t, pair "b" t])
+def ruleOp : CheckRule := fun (check : Check) (e : Flow) => boolIf (member ["===", "!=="] (txt e "op")) (ruleSame check e) (simple (two tNumber) (byTypes (fun (ts : List Ty) => boolIf (member ["+", "-", "*"] (txt e "op")) (numberOf ts) tBool)) check e)
+
+-- Conditions. An item knows the facts of the items before it.
+def Row : Type 0 := Prod (List Complaint) Ctx
+def ruleAll : Bool -> CheckRule := fun (yes : Bool) (check : Check) (e : Flow) (c : Ctx) => gives c (first (leftFold Flow Row (fun (s : Row) (i : Flow) => pair (listAppend (first s) (csOf (valueOf check tBool i (second s)))) (knowing (facts yes i) (second s))) (pair quiet c) (items e "items"))) tBool
+def ruleChoose : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (os : List Out) => gives c (bind os csOf) ((fun (a b : Ty) => unlessNever [a, b] (joinTy a b)) (gets (map tyIn os) 1) (gets (map tyIn os) 2))) [valueOf check tBool (part e "if") c, anyValue check (part e "a") (knowing (facts true (part e "if")) c), anyValue check (part e "b") (knowing (facts false (part e "if")) c)]
+def ruleOrElse : CheckRule := simple [pair "of" tAny, pair "other" tAny] (fun (c : Ctx) (e : Flow) (ts : List Ty) => pair (never17 c (nameOf (part e "of")) (gets ts 0)) (unlessNever ts (joinTy (withoutNull (gets ts 0)) (gets ts 1))))
+
+-- Numbers with a limit (C29).
+def limited : Wants -> Name -> Int -> (Flow -> Text) -> (List Ty -> Ty) -> CheckRule := fun (ws : Wants) (key : Name) (low : Int) (word : Flow -> Text) (f : List Ty -> Ty) => simple ws (fun (c : Ctx) (e : Flow) (ts : List Ty) => pair (lowest low (word e) (whole e key) c) (f ts))
+def ruleDivUp : CheckRule := limited [pair "of" tNumber] "by" 1 kind (fun (ts : List Ty) => tInt)
+def ruleModOf : CheckRule := limited [pair "of" tNumber] "by" 1 kind numberOf
+def ruleJson : CheckRule := limited [pair "of" tAny] "indent" 0 (fun (e : Flow) => "jsonWide") (fun (ts : List Ty) => tText)
+def ruleClip : CheckRule := limited [pair "of" tText] "n" 0 kind (fun (ts : List Ty) => tText)
+-- take is a slice from 0 to N, drop a slice from N to the end; a computed number is not known here.
+def below : Flow -> Bool := fun (e : Flow) => boolAnd (isKind "num" e) (intLt (whole e "value") 0)
+def isZero : Flow -> Bool := fun (e : Flow) => boolAnd (isKind "num" e) (textEq (jsonPrint (part e "value")) "0")
+def ruleSlice : CheckRule := simple [pair "of" (tList tAny), pair "from" tInt, pair "to" (tMaybe tInt)] (fun (c : Ctx) (e : Flow) (ts : List Ty) => pair (listAppend (boolIf (boolAnd (isZero (part e "from")) (below (part e "to"))) (lowest 0 "take" (whole (part e "to") "value") c) quiet) (boolIf (boolAnd (below (part e "from")) (isKind "noValue" (part e "to"))) (lowest 0 "drop" (whole (part e "from") "value") c) quiet)) (gets ts 0))
+def ruleShards : CheckRule := simple [pair "n" tInt, pair "of" (tList tAny)] (fun (c : Ctx) (e : Flow) (ts : List Ty) => pair (boolIf (isKind "num" (part e "n")) (lowest 1 "shards" (whole (part e "n") "value") c) quiet) (tList (gets ts 1)))
+
+-- Lists. The item name is a variable of the inner part, and the mark says from which list it comes.
+def itemNames : Flow -> List Name := fun (e : Flow) => cons (txt e "x") (filter (fun (i : Name) => boolNot (textEq i "")) [txt e "i"])
+def itemVars : Flow -> Ty -> List Var := fun (e : Flow) (list : Ty) => listAppend [newVar (txt e "x") (itemOf list), newVar "wf item {txt e "x"}" (tEnum [nameOf (part e "list")])] (boolIf (textEq "" (txt e "i")) noVars [newVar (txt e "i") tInt])
+def noIndex : Flow -> Ctx -> List Complaint := fun (e : Flow) (c : Ctx) => boolIf (boolAnd (member ["sort", "sortDown"] (txt e "fn")) (boolNot (textEq "" (txt e "i")))) (told c "{txt e "x"} {txt e "i"} cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start") (bindNames c (itemNames e))
+def byWant : Name -> Ty := fun (fn : Name) => boolIf (member ["filter", "some", "every", "find"] fn) tBool (boolIf (textEq fn "flatMap") (tList tAny) (boolIf (textEq fn "sum") tNumber (boolIf (textEq fn "countBy") tText tAny)))
+def keyFaults : Ctx -> Flow -> Ty -> List Complaint := fun (c : Ctx) (e : Flow) (t : Ty) => wanting (boolIf (accepts tNumber (withoutNull t)) tNumber tText) "a number or text" "the key must be a number or text, but {nameOf e} is {typeName t}" c (isPathOf e) (nameOf e) t
+def overGives : Name -> Ty -> Ty -> Ty := fun (fn : Name) (list by : Ty) => fold (fun (p : Prod Name Ty) (rest : Ty) => boolIf (textEq (first p) fn) (second p) rest) list [pair "map" (tList by), pair "flatMap" (tList (itemOf by)), pair "some" tBool, pair "every" tBool, pair "find" (unlessNever [list] (orNull (itemOf list))), pair "sum" (numberOf [by]), pair "countBy" (tMap tInt)]
+def ruleOver : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) (fn : Name) => (fun (inner : Ctx) => (fun (by : Out) => gives c (listAppend (csOf list) (listAppend (noIndex e c) (listAppend (csOf by) (boolIf (boolAnd (member ["sort", "sortDown", "unique"] fn) (clean (csOf by))) (keyFaults inner (part e "by") (tyIn by)) quiet)))) (overGives fn (tyIn list) (tyIn by))) (valueOf check (byWant fn) (part e "by") inner)) (withVars (itemVars e (tyIn list)) c)) (valueOf check (tList tAny) (part e "list") c) (txt e "fn")
+def ruleMapOf : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) => (fun (inner : Ctx) => (fun (key value : Out) => gives c (listAppend (csOf list) (listAppend (bindNames c (itemNames e)) (listAppend (csOf key) (csOf value)))) (tMap (tyIn value))) (valueOf check tText (part e "key") inner) (anyValue check (part e "value") inner)) (withVars (itemVars e (tyIn list)) c)) (valueOf check (tList tAny) (part e "list") c)
+def ruleEachDo : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list : Out) => (fun (body : Out) => gives c (listAppend (csOf list) (listAppend (bindNames c (itemNames e)) (csOf body))) (tList (tyIn body))) (fnBody check "" (cons (markVar "wf eachDo") (itemVars e (tyIn list))) (items e "body") c)) (valueOf check (tList tAny) (part e "list") c)
+def ruleHasItem : CheckRule := fun (check : Check) (e : Flow) (c : Ctx) => (fun (list item : Out) => gives c (listAppend (csOf list) (listAppend (csOf item) (boolIf (boolAnd (clean (csOf list)) (clean (csOf item))) ((fun (cs : List Complaint) => boolIf (clean cs) (unlike c (nameOf (part e "item")) (tyIn item) (itemOf (tyIn list))) cs) (listAppend (scalarAt c (part e "of") (itemOf (tyIn list))) (wantAt c (isPathOf (part e "item")) (nameOf (part e "item")) scalar (tyIn item)))) quiet))) tBool) (valueOf check (tList tAny) (part e "of") c) (anyValue check (part e "item") c)

@@ -1,0 +1,83 @@
+-- Divides a Workflow script into its meta object and its body. The scan knows quotes, comments and nested braces.
+
+def Meta : Type 0 := Text
+
+def Body : Type 0 := Text
+
+-- No meta statement at the start, no end of the object, or more text on the line after the object.
+def Fault : Type 0 := Sum Unit (Sum Unit Unit)
+
+def noStart : Fault := inl unit
+
+def noEnd : Fault := inr (inl unit)
+
+def noStop : Fault := inr (inr unit)
+
+def faultText : Fault -> Text := fun (f : Fault) => either (fun (_ : Unit) => "the file does not start with export const meta = \{ (only comments may come before it)") (fun (g : Sum Unit Unit) => either (fun (_ : Unit) => "the end of the meta object was not found (a brace or a quote is open, or a template has a $\{ slot)") (fun (_ : Unit) => "there is more text on the line after the meta object") g) f
+
+def Split : Type 0 := Sum Fault (Prod Meta Body)
+
+def refused : Fault -> Split := fun (f : Fault) => inl f
+
+def parts : Meta -> Body -> Split := fun (m : Meta) (b : Body) => inr (pair m b)
+
+def newline : Pattern Unit := or (ahead (literal "\n")) textEnd
+
+def lineComment : Pattern Text := matched (then (literal "//") (then (zeroOrMore notNewline) newline))
+
+def blockComment : Pattern Text := matched (then (literal "/*") (then (zeroOrMore (skipThen (notAhead (literal "*/")) anyChar)) (literal "*/")))
+
+def comment : Pattern Text := or lineComment blockComment
+
+def gap : Pattern Text := matched (zeroOrMore (or (matched whitespace) comment))
+
+def spaces : Pattern Text := matched (zeroOrMore whitespace)
+
+-- The statement up to the brace. The value is the text before the word export.
+def head : Pattern Text := thenSkip gap (then (literal "export") (then (oneOrMore whitespace) (then (literal "const") (then (oneOrMore whitespace) (then (literal "meta") (then spaces (then (literal "=") (then spaces (ahead (literal "\{"))))))))))
+
+-- One quoted text: the quote, the characters that cannot stand alone in it, and more pieces that can.
+def quoted : Text -> Text -> Pattern Unit -> Pattern Text := fun (q barred : Text) (more : Pattern Unit) => matched (then (literal q) (then (zeroOrMore (or (matched (then (literal "\\") anyChar)) (or (matched (anyCharExcept (oneOf barred))) (matched more)))) (literal q)))
+
+def string : Pattern Text := or (quoted "'" "'\\\n" nothing) (or (quoted "\"" "\"\\\n" nothing) (quoted "`" "`\\$" (thenSkip (literal "$") (notAhead (literal "\{")))))
+
+-- What one token does to the depth of the braces. A quote that opens no string has no answer.
+def Move : Type 0 := Option Int
+
+def lost : Move := none
+
+def moves : Move -> Pattern Text -> Pattern Move := fun (m : Move) (p : Pattern Text) => patMap (fun (_ : Text) => m) p
+
+def token : Pattern Move := or (moves (some 0) (or comment string)) (or (moves (some 1) (matched (literal "\{"))) (or (moves (some (intNeg 1)) (matched (literal "}"))) (moves lost (matched (oneOf "'\"`")))))
+
+-- The depth on the way, or the answer: the position after the last brace, or none.
+def Walk : Type 0 := Sum Int (Option Nat)
+
+def open : Int -> Walk := fun (depth : Int) => inl depth
+
+def closed : Option Nat -> Walk := fun (at : Option Nat) => inr at
+
+def lostWalk : Walk := closed none
+
+def step : Found Move -> Walk -> Walk := fun (f : Found Move) (w : Walk) => either (fun (depth : Int) => option lostWalk (fun (d : Int) => boolIf (boolAnd (intLt d 0) (intEq depth 1)) (closed (some (foundEnd f))) (open (intAdd depth d))) (foundValue f)) closed w
+
+-- A fold from the left, because the first answer counts.
+def walk : List (Found Move) -> Walk -> Walk := fun (fs : List (Found Move)) => fold (fun (f : Found Move) (rest : Walk -> Walk) (w : Walk) => rest (step f w)) (fun (w : Walk) => w) fs
+
+def objectEnd : Text -> Option Nat := fun (t : Text) => either (fun (_ : Int) => none) (fun (at : Option Nat) => at) (walk (patFindAll token t) (open 0))
+
+def blanks : Pattern Text := matched (zeroOrMore (oneOf " \t\r"))
+
+-- The end of the statement. Only a semicolon is taken away; blanks and a comment stay in the body.
+def stop : Pattern Text := or (matched (then blanks (literal ";"))) (matched (ahead (then blanks (or (literal "\n") (or textEnd (or (literal "//") (literal "/*")))))))
+
+def from : Nat -> Text -> Text := fun (n : Nat) (t : Text) => textSlice t n (textLen t)
+
+def cut : Text -> Nat -> Split := fun (t : Text) (end : Nat) => (fun (rest : Text) => option (refused noStop) (fun (s : Found Text) => parts (textSlice t 0 end) (from (foundEnd s) rest)) (patMatchPrefix stop rest)) (from end t)
+
+def split : Text -> Split := fun (t : Text) => option (refused noStart) (fun (h : Found Text) => (fun (rest : Text) => option (refused noEnd) (cut rest) (objectEnd rest)) (from (foundEnd h) t)) (patMatchPrefix head t)
+
+-- A copy that is legal in a plain file: the runtime puts the body in an async function, so this does the same.
+def Plain : Type 0 := Text
+
+def plain : Text -> Plain := fun (t : Text) => "async function run(args, agent, workflow, parallel, pipeline, phase, log, budget) \{\n{option t (fun (h : Found Text) => "{foundValue h}const meta = {from (foundEnd h) t}") (patMatchPrefix head t)}\n}\n"

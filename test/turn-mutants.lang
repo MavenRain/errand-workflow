@@ -1,0 +1,19 @@
+-- Changes one word for each law of turn-laws.lang and tells if this law fails. langc run test/turn-mutants.lang main
+import "run.lang" (onInt)
+import "check-mutants.lang" (Special, ending, special, trySpecials)
+
+def turn : Text -> Text -> Text -> Text -> Special := special "turn-laws.lang"
+def changes : List Special := [
+  turn "lawTurnGood" "check-steps.lang" "(cons (markVar \"wf rounds\") (eachVars e (tyIn list)))" "(eachVars e (tyIn list))",
+  turn "lawTurnCap" "check-steps.lang" "outOf (listAppend (badCap c e)" "outOf (listAppend quiet",
+  turn "lawTurnList" "check-steps.lang" "(valueOf check (tList tAny) (part e \"list\") c) (dropPaths" "(anyValue check (part e \"list\") c) (dropPaths",
+  turn "lawTurnNames" "check-steps.lang" "tNever (varsOf c) kept (donesIn o)) (steps check (items e \"body\") (withVars (cons" "tNever (listAppend (varsOf c) (eachVars e tNever)) kept (donesIn o)) (steps check (items e \"body\") (withVars (cons",
+  turn "lawTurnTwice" "check-steps.lang" "(listAppend (bindNames c (eachNames e)) (csOf o)))) tNever" "(csOf o))) tNever",
+  turn "lawTurnStop" "check-steps.lang" "there is no rounds or inTurn to stop" "there is no rounds to stop",
+  turn "lawTurnLabel" "check-labels.lang" "pair \"inTurn\" (pair \"item\" \"body\")" "pair \"inTurn\" (pair \"\" \"body\")",
+  turn "lawTurnNull" "check-steps.lang" "(dropPaths (setsOf (items e \"body\")) (narrowedOf c))" "(narrowedOf c)",
+  turn "lawTurnDone" "check-steps.lang" "kept (donesIn o)) (steps check (items e \"body\") (withVars (cons" "kept noTypes) (steps check (items e \"body\") (withVars (cons",
+  turn "lawRows" "check.lang" "wfField true \"value\" (part (gets ts 0) \"of\")" "wfField true \"value\" tText",
+  turn "lawTurnJs" "print.lang" ".entries()) $body body$" ") $body body$", turn "lawRowsJs" "print.lang" "key, value })" "value })",
+  turn "lawTurnUses" "print.lang" "inTurn:wfCapped;" ""]
+def main : Entry := entryOf 4000000 0 (scriptBind Text ExitCode (trySpecials changes) (fun (t : Text) => ending "seen to fail:{t}")) onInt

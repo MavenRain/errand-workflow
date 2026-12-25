@@ -1,0 +1,15 @@
+-- A key __proto__ would set the prototype of the JavaScript object, so it gives C9 for each place that makes a key or a name.
+import "../flow.lang"
+import "check-base-laws.lang"
+
+def barred : Text -> Complaint := fun (p : Text) => "{p}: __proto__ cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"
+def proto : Name := "__proto__"
+def lawProtoKey : Path (List (List Complaint)) (map after [[val "a" (obj [put proto one])], [val "a" (obj [put "proto" one, put "x__proto__" one])], [val proto one], [val "a" (fill "[[__proto__]]" [put proto (lit "x")])], [keep "a" (tMaybe (tObj [opt proto tText])) noValue]]) [[barred "val a"], nil, [barred "val __proto__"], [barred "val a"], [barred "keep a"]] := refl
+-- With a spread between them a key can be there two times: JavaScript keeps its first place and its last value (and so its last type).
+def doubled : Complaint := "val a: \"n\" is there two times"
+def lawKeyPlace : Path (List (List Complaint)) (map after [
+  [val "a" (obj [put "n" (lit "x"), spread (v "r"), put "n" (num 1)]), val "m" (add (v "a.n") (num 1))],
+  [val "a" (obj [put "n" one, spread (v "r"), put "n" one, spread (v "r"), put "n" one])],
+  [val "a" (obj [put "n" one, put "n" one, spread (v "r")])], [val "a" (obj [spread (v "r"), put "n" one, put "n" one])],
+  [val "a" (obj [put "n" one, spread (v "r"), put "n" one, put "n" one])]]) [nil, nil, [doubled], [doubled], [doubled]] := refl
+def lawProtoTable : Path (List Complaint) (after [val "s" (trust tText (lit "x")), val "a" (look (table [put proto one]) (v "s"))]) [barred "val a"] := refl

@@ -1,0 +1,35 @@
+-- Runs Workflow scripts on planned replies, so no agent starts. It writes one script OUT.js for the Workflow tool.
+-- A port against its original (R10): langc run compare.lang main ORIGINAL.js PORT.js SCENARIOS.json OUT.js
+-- One script against wanted results: langc run compare.lang alone SCRIPT.js SCENARIOS.json OUT.js
+-- Exit 0: OUT.js is written. Exit 1: refused, the reasons are on stderr and no file is written. Exit 2: usage or file fault.
+import "build.lang" (Files, Path1, Made, Complaint, compose, composeAlone)
+import "harness.lang" (JsText)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def readText : Text -> Script (Option Text) := fun (f : Text) => option (scriptPure (Option Text) none) (fun (p : FsPath) => scriptBind (Capped FsErr Bytes) (Option Text) (fsRead p 400000) (fun (r : Capped FsErr Bytes) => scriptPure (Option Text) (fold (fun (b : Bytes) => bytesToText b) none (fun (_ : FsErr) => none) r))) (fsPath (textToBytes f))
+
+def writeText : Text -> Text -> Script Bool := fun (f t : Text) => option (scriptPure Bool false) (fun (p : FsPath) => scriptBind (Result FsErr Unit) Bool (fsReplace p (textToBytes t)) (fun (r : Result FsErr Unit) => scriptPure Bool (resultCase FsErr Unit Bool (fun (_ : FsErr) => false) (fun (_ : Unit) => true) r))) (fsPath (textToBytes f))
+
+def tell : Text -> ExitCode -> Script ExitCode := fun (t : Text) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStderr (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode code)
+
+def withFile : Path1 -> (Text -> Script ExitCode) -> Script ExitCode := fun (f : Path1) (next : Text -> Script ExitCode) => scriptBind (Option Text) ExitCode (readText f) (option (tell "compare: cannot read {f} (missing, over 400000 bytes, or not UTF-8)" (exitCodeOf 2)) next)
+
+def save : Path1 -> JsText -> Script ExitCode := fun (out : Path1) (t : JsText) => scriptBind Bool ExitCode (writeText out t) (fun (ok : Bool) => boolIf ok (tell "compare: wrote {out}" (exitCodeOf 0)) (tell "compare: cannot write {out}" (exitCodeOf 2)))
+
+def finish : Path1 -> Made -> Script ExitCode := fun (out : Path1) (m : Made) => either (fun (c : Complaint) => tell "compare: refused, no file written\n{c}" (exitCodeOf 1)) (save out) m
+
+def work : Files -> Path1 -> Path1 -> Script ExitCode := fun (f : Files) (scenarios out : Path1) => withFile (first f) (fun (a : Text) => withFile (second f) (fun (b : Text) => withFile scenarios (fun (s : Text) => finish out (compose f a b s))))
+
+def workAlone : Path1 -> Path1 -> Path1 -> Script ExitCode := fun (f scenarios out : Path1) => withFile f (fun (a : Text) => withFile scenarios (fun (s : Text) => finish out (composeAlone f a s)))
+
+def usage : Script ExitCode := tell "usage: langc run compare.lang main ORIGINAL.js PORT.js SCENARIOS.json OUT.js\n   or: langc run compare.lang alone SCRIPT.js SCENARIOS.json OUT.js" (exitCodeOf 2)
+
+-- The argument with this number, or the usage.
+def withArg : List Bytes -> Nat -> (Path1 -> Script ExitCode) -> Script ExitCode := fun (args : List Bytes) (n : Nat) (next : Path1 -> Script ExitCode) => option usage next (bind (listGet args n) bytesToText)
+
+def withCount : Int -> (List Bytes -> Script ExitCode) -> List Bytes -> Script ExitCode := fun (n : Int) (next : List Bytes -> Script ExitCode) (args : List Bytes) => boolIf (intEq (natToInt (listLen args)) n) (next args) usage
+
+def main : Entry := entryOf 2000000 0 (scriptBind (List Bytes) ExitCode argv (withCount 4 (fun (args : List Bytes) => withArg args 0 (fun (a : Path1) => withArg args 1 (fun (b : Path1) => withArg args 2 (fun (s : Path1) => withArg args 3 (work (pair a b) s))))))) onInt
+
+def alone : Entry := entryOf 2000000 0 (scriptBind (List Bytes) ExitCode argv (withCount 3 (fun (args : List Bytes) => withArg args 0 (fun (a : Path1) => withArg args 1 (fun (s : Path1) => withArg args 2 (workAlone a s)))))) onInt

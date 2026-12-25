@@ -1,0 +1,4 @@
+REPOS:
+- cairn-lang (HEAD a56e602). Files: Makefile SPEC.md docs/PLAN.md docs/TOKEN-BASELINE.md docs/VALIDATION.md test/review.sh. Date of the last comparison 2026-11-01, from SPEC.md:49, commit 0175ef1. Untracked .kanon-* files are not part of the change.
+- lien-lang. Files: Makefile docs/TOKEN-BASELINE.md docs/VALIDATION.md test/review.sh. Date 2026-11-12, from /Users/oobi/Documents/lien-lang-work/s11/RECORD.md:669. This date is uncertain: check in /Users/oobi/Documents/lien-lang-work and in the repo whether a LATER Rust run is recorded (for example at the S16 close of 2026-11-20). Check also the new wording of docs/VALIDATION.md V21, which credits a 10-of-10 run to cairn-lang S15.
+- relay-lang (HEAD 68a9bec). Files: AGENTS.md Makefile docs/PLAN.md docs/TOKEN-BASELINE.md docs/VALIDATION.md test/review.sh. Date 2026-11-03.

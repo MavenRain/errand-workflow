@@ -1,0 +1,108 @@
+-- Types and shared rules of the checker (design/10-check.md section 4, 11-check-laws.md sections 6 to 10).
+-- check-values.lang and check-steps.lang have the rule of each kind, check.lang has the table.
+import "flow.lang" (Complaint, Files, Flow, Name, Place, Ty, tBool, tEither, tNever, tNumber, tObj, tText, wfPiece)
+import "read.lang" (has, isJsName, kind, lazyIf, member, nameOf, names, txt)
+import "sets.lang" (objectNames, takenNames)
+import "types.lang" (accepts, canBeNull, fieldNames, fieldTy, tyWhy, typeName, withoutNull)
+
+def Var : Type 0 := Prod Name (Prod Bool Ty)
+def Narrowed : Type 0 := List Text
+def Scope : Type 0 := Prod (List Text) (Prod Files (Prod (List Text) (List Name)))
+def Ctx : Type 0 := Prod Place (Prod Scope (Prod (List Var) Narrowed))
+def Out : Type 0 := Prod (List Complaint) (Prod Ty (Prod (List Var) (Prod Narrowed (List Ty))))
+def Check : Type 0 := Flow -> Ctx -> Out
+def CheckRule : Type 0 := Check -> Check
+
+def quiet : List Complaint := nil
+def noTypes : List Ty := nil
+def noVars : List Var := nil
+def backwards : (A : Type 0) -> List A -> List A := fun (A : Type 0) (xs : List A) => (fun (none : List A) => fold (fun (a : A) (rest : List A -> List A) (done : List A) => rest (cons a done)) (fun (done : List A) => done) xs none) nil
+-- From the first item to the last. The state is the value of the fold and no function: langc gives the memory of a step back only then.
+def leftFold : (A : Type 0) -> (S : Type 0) -> (S -> A -> S) -> S -> List A -> S := fun (A : Type 0) (S : Type 0) (f : S -> A -> S) (start : S) (xs : List A) => fold (fun (a : A) (s : S) => f s a) start (backwards A xs)
+
+-- Readers and changes of a Ctx.
+def ctxOf : Place -> Scope -> List Var -> Narrowed -> Ctx := fun (p : Place) (s : Scope) (vs : List Var) (n : Narrowed) => pair p (pair s (pair vs n))
+def placeOf : Ctx -> Place := fun (c : Ctx) => first c
+def scopeOf : Ctx -> Scope := fun (c : Ctx) => first (second c)
+def varsOf : Ctx -> List Var := fun (c : Ctx) => first (second (second c))
+def narrowedOf : Ctx -> Narrowed := fun (c : Ctx) => second (second (second c))
+def phasesOf : Ctx -> List Text := fun (c : Ctx) => first (scopeOf c)
+def filesIn : Ctx -> Files := fun (c : Ctx) => first (second (scopeOf c))
+def marksOf : Ctx -> List Text := fun (c : Ctx) => first (second (second (scopeOf c)))
+def derivedOf : Ctx -> List Name := fun (c : Ctx) => second (second (second (scopeOf c)))
+def inPlace : Text -> Ctx -> Ctx := fun (w : Text) (c : Ctx) => ctxOf (boolIf (textEq "" (placeOf c)) w "{placeOf c} > {w}") (scopeOf c) (varsOf c) (narrowedOf c)
+def withVars : List Var -> Ctx -> Ctx := fun (vs : List Var) (c : Ctx) => ctxOf (placeOf c) (scopeOf c) (listAppend (varsOf c) vs) (narrowedOf c)
+def withNarrowed : Narrowed -> Ctx -> Ctx := fun (n : Narrowed) (c : Ctx) => ctxOf (placeOf c) (scopeOf c) (varsOf c) n
+def knowing : List Text -> Ctx -> Ctx := fun (ps : List Text) (c : Ctx) => withNarrowed (listAppend (narrowedOf c) ps) c
+def without : List Name -> Ctx -> Ctx := fun (xs : List Name) (c : Ctx) => ctxOf (placeOf c) (scopeOf c) (filter (fun (w : Var) => boolNot (member xs (first w))) (varsOf c)) (narrowedOf c)
+
+-- One complaint at this place.
+def told : Ctx -> Text -> List Complaint := fun (c : Ctx) (t : Text) => ([textConcat (boolIf (textEq "" (placeOf c)) "workflow" (placeOf c)) ": {t}"])
+def toldIf : Bool -> Ctx -> Text -> List Complaint := fun (bad : Bool) (c : Ctx) (t : Text) => boolIf bad (told c t) quiet
+def clean : List Complaint -> Bool := fun (cs : List Complaint) => fold (fun (_ : Complaint) (_ : Bool) => false) true cs
+
+def outOf : List Complaint -> Ty -> List Var -> Narrowed -> List Ty -> Out := fun (cs : List Complaint) (t : Ty) (vs : List Var) (n : Narrowed) (ds : List Ty) => pair cs (pair t (pair vs (pair n ds)))
+def csOf : Out -> List Complaint := fun (o : Out) => first o
+def tyIn : Out -> Ty := fun (o : Out) => first (second o)
+def varsIn : Out -> List Var := fun (o : Out) => first (second (second o))
+def narrowedIn : Out -> Narrowed := fun (o : Out) => first (second (second (second o)))
+def donesIn : Out -> List Ty := fun (o : Out) => second (second (second (second o)))
+-- A part with a complaint has the type never, which fits everywhere, so one fault gives one line.
+def gives : Ctx -> List Complaint -> Ty -> Out := fun (c : Ctx) (cs : List Complaint) (t : Ty) => outOf cs (boolIf (clean cs) t tNever) (varsOf c) (narrowedOf c) noTypes
+-- A step that makes the variable x. The Bool tells that its type is known, also when the step has a complaint.
+def makesKnown : Bool -> Ctx -> List Complaint -> Name -> Ty -> Out := fun (known : Bool) (c : Ctx) (cs : List Complaint) (x : Name) (t : Ty) => outOf cs tNever (listAppend (varsOf c) [pair x (pair false (boolIf known t tNever))]) (narrowedOf c) noTypes
+def makes : Ctx -> List Complaint -> Name -> Ty -> Out := fun (c : Ctx) (cs : List Complaint) => makesKnown (clean cs) c cs
+
+-- Variables. The marks of the checker are variables with a space in the name: wf top, wf rounds, wf eachDo, wf item X.
+def newVar : Name -> Ty -> Var := fun (x : Name) (t : Ty) => pair x (pair false t)
+def markVar : Text -> Var := fun (m : Text) => newVar m tBool
+def isMark : Name -> Bool := fun (x : Name) => option false (fun (_ : Nat) => true) (textFind " " x)
+def noVar : Option Var := none
+def findVar : Ctx -> Name -> Option Var := fun (c : Ctx) (x : Name) => fold (fun (w : Var) (found : Option Var) => option (boolIf (textEq (first w) x) (some w) noVar) (fun (u : Var) => some u) found) noVar (varsOf c)
+def sees : Ctx -> Name -> Bool := fun (c : Ctx) (x : Name) => option false (fun (_ : Var) => true) (findVar c x)
+
+-- C25, one for each name that is there before.
+def Seen : Type 0 := Prod (List Name) (List Complaint)
+def noSeen : Seen := pair nil nil
+def seeName : Ctx -> Seen -> Name -> Seen := fun (c : Ctx) (s : Seen) (x : Name) => pair (cons x (first s)) (listAppend (second s) (toldIf (member (first s) x) c "\"{x}\" is there two times"))
+def twice : Ctx -> List Name -> List Complaint := fun (c : Ctx) (xs : List Name) => second (leftFold Name Seen (seeName c) noSeen xs)
+def notName : Name -> Text := fun (x : Name) => "{x} cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"
+-- C25 and C9 for the keys of a record. In JavaScript the key __proto__ sets the prototype, and each object has the names of objectNames.
+def inheritedName : Name -> Text := fun (x : Name) => "{x} cannot be a name, because every JavaScript object has it from the start; use another name"
+def badNames : Ctx -> List Name -> List Complaint := fun (c : Ctx) (xs : List Name) => listAppend (toldIf (member xs "__proto__") c (notName "__proto__")) (bind (filter (member xs) objectNames) (fun (x : Name) => told c (inheritedName x)))
+def badKeys : Ctx -> List Name -> List Complaint := fun (c : Ctx) (xs : List Name) => listAppend (twice c xs) (badNames c xs)
+def once : List Name -> List Name := fun (xs : List Name) => leftFold Name (List Name) (fun (seen : List Name) (x : Name) => boolIf (member seen x) seen (listAppend seen [x])) nil xs
+
+-- C9 and C8.
+def bindName : Ctx -> Name -> List Complaint := fun (c : Ctx) (x : Name) => lazyIf (List Complaint) (boolOr (boolNot (isJsName x)) (boolOr (member takenNames x) (textStartsWith "wf" x))) (fun (_ : Unit) => told c (notName x)) (fun (_ : Unit) => toldIf (boolOr (sees c x) (member (derivedOf c) x)) c "the name {x} is in use already")
+def bindNames : Ctx -> List Name -> List Complaint := fun (c : Ctx) (xs : List Name) => listAppend (twice c xs) (bind (once xs) (bindName c))
+
+-- C3. The mark wf item X holds the name of the list of the item X.
+def itemList : Ctx -> Text -> Option Text := fun (c : Ctx) (path : Text) => map (fun (w : Var) => textJoin "" (names (second (second w)) "enum")) (findVar c "wf item {wfPiece "." 0 path}")
+def advice : Ctx -> Bool -> Text -> Text := fun (c : Ctx) (isPath : Bool) (e : Text) => boolIf isPath (option "add ifNull \"{e}\" before it, or use orElse" (fun (l : Text) => boolIf (textEq "" (wfPiece "." 1 e)) "put notNull around its list ({l})" "use orElse, or ifNull \"{e}\" in eachDo") (itemList c e)) "use orElse, or give it a name with val and then use ifNull; in a list do this in eachDo"
+def nullHere : Ctx -> Bool -> Text -> List Complaint := fun (c : Ctx) (isPath : Bool) (e : Text) => told c "{e} can be null here; {advice c isPath e}"
+def anyHere : Ctx -> Text -> Text -> List Complaint := fun (c : Ctx) (e as : Text) => told c "{e} is any value; write trust TYPE before you use it as {as}"
+-- The value comes from a field that an open object does not name (types.lang, tHidden).
+def hiddenHere : Ctx -> Text -> Name -> List Complaint := fun (c : Ctx) (e : Text) (x : Name) => told c "{e} is any value, because an object that is not closed can bring its own {x}; put {x} after the spread, or write closed around the type of that object"
+
+-- The type T that must fit: C34, C3 or the last text. as is the name of the wanted type, no is the text for a wrong type.
+def wanting : Ty -> Text -> Text -> Ctx -> Bool -> Text -> Ty -> List Complaint := fun (t : Ty) (as no : Text) (c : Ctx) (isPath : Bool) (e : Text) (g : Ty) => (fun (bare : Ty) => boolIf (accepts t g) quiet (boolIf (textEq (kind bare) "any") (boolIf (has bare "hides") (hiddenHere c e (txt bare "hides")) (anyHere c e as)) (boolIf (boolAnd (canBeNull g) (boolAnd (boolNot (textEq (kind g) "null")) (accepts t bare))) (nullHere c isPath e) (told c no)))) (withoutNull g)
+def wantAt : Ctx -> Bool -> Text -> Ty -> Ty -> List Complaint := fun (c : Ctx) (isPath : Bool) (e : Text) (t g : Ty) => lazyIf (List Complaint) (accepts t g) (fun (_ : Unit) => quiet) (fun (_ : Unit) => wanting t (typeName t) (tyWhy e t g) c isPath e g)
+def isPathOf : Flow -> Bool := fun (e : Flow) => textEq (kind e) "v"
+def want : Ctx -> Ty -> Flow -> Ty -> List Complaint := fun (c : Ctx) (t : Ty) (e : Flow) (g : Ty) => wantAt c (isPathOf e) (nameOf e) t g
+-- C26, for a slot and for log.
+def tShown : Ty := tEither [tText, tNumber]
+def wantShown : Ctx -> Bool -> Text -> Ty -> List Complaint := fun (c : Ctx) (isPath : Bool) (e : Text) (g : Ty) => wanting tShown (typeName tShown) "{e} is {typeName g}, not text or a number; use json" c isPath e g
+
+-- The type of one field of a value with the name E: C3, C34, C4 and C2.
+def Typed : Type 0 := Prod (List Complaint) Ty
+def fieldAt : Ctx -> Bool -> Text -> Ty -> Name -> Typed := fun (c : Ctx) (isPath : Bool) (e : Text) (g : Ty) (f : Name) => (fun (cs : List Complaint) => boolIf (clean cs) (option (pair (told c (textConcat "{e} has no field \"{f}\"; " (fold (fun (_ : Name) (_ : Text) => "its fields are {textJoin ", " (fieldNames g)}") "it has no fields" (fieldNames g)))) tNever) (fun (t : Ty) => pair quiet t) (fieldTy g f)) (pair cs tNever)) (wantAt c isPath e (tObj nil) g)
+
+-- The type of a path. Each part before a field must not be null; a narrowed path is not null.
+def Walk : Type 0 := Prod Text Typed
+def bared : Ctx -> Text -> Ty -> Ty := fun (c : Ctx) (path : Text) (t : Ty) => boolIf (member (narrowedOf c) path) (withoutNull t) t
+def noWalk : Option Walk := none
+-- Only an unknown name needs the list of the names.
+def walkFirst : Ctx -> Name -> Walk := fun (c : Ctx) (x : Name) => pair x (option (fun (_ : Unit) => pair (told c "unknown variable {x}; the names here are {textJoin ", " (once (filter (fun (n : Name) => boolNot (isMark n)) (map (fun (w : Var) => first w) (varsOf c))))}") tNever) (fun (w : Var) (_ : Unit) => pair quiet (bared c x (second (second w)))) (boolIf (isMark x) noVar (findVar c x)) unit)
+def walkNext : Ctx -> Walk -> Name -> Walk := fun (c : Ctx) (s : Walk) (f : Name) => (fun (path : Text) => boolIf (clean (first (second s))) (pair path ((fun (r : Typed) => pair (first r) (bared c path (second r))) (fieldAt c true (first s) (second (second s)) f))) (pair path (second s))) "{first s}.{f}"
+def typeAt : Ctx -> List Name -> Typed := fun (c : Ctx) (xs : List Name) => second (option (fun (_ : Unit) => walkFirst c "") (fun (s : Walk) (_ : Unit) => s) (leftFold Name (Option Walk) (fun (s : Option Walk) (x : Name) => some (option (fun (_ : Unit) => walkFirst c x) (fun (w : Walk) (_ : Unit) => walkNext c w x) s unit)) noWalk xs) unit)

@@ -1,0 +1,4 @@
+REPOS:
+- permit-lang (HEAD 279f3c2). Files: Makefile docs/PLAN.md docs/TOKEN-BASELINE.md docs/VALIDATION.md test/review.sh. Date 2026-11-05.
+- accrue-lang (HEAD 1674bcc). Files: Makefile docs/TOKEN-BASELINE.md. Date 2026-11-05.
+- ratify-lang. Files: Makefile README.md AGENTS.md docs/TOKEN-BASELINE.md test/review.sh. Date 2026-11-11, INFERRED from commit 22caa70 (no run log was found): check whether the repo or /Users/oobi/Documents/ratify-lang-work supports or contradicts it, and whether the docs state it more firmly than the evidence allows.

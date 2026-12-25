@@ -1,0 +1,43 @@
+-- An open object can have fields that its type does not name. Such a field is possible in a spread, for an opt field and in a join.
+-- langc check test/check-open-laws.lang
+import "../flow.lang"
+import "check-base-laws.lang"
+
+-- p has the field a with a number. The type of q does not name it.
+def hiding : Ty -> List Flow -> List Flow := fun (t : Ty) (ss : List Flow) => listAppend [val "p" (obj [put "a" (num 3), put "b" (lit "k")]), keep "q" t (v "p")] ss
+def openB : Ty := tObj [need "b" tText]
+def asked : Name -> List Flow := fun (e : Name) => ([ifNull e [done (lit "none")], done (lower (v e))])
+
+def hiddenField : Text -> Complaint := fun (e : Text) => "done: {e} is any value, because an object that is not closed can bring its own a; put a after the spread, or write closed around the type of that object"
+def lawHiddenSpread : Path (List Complaint) (after (hiding openB [val "z" (obj [put "a" (lit "x"), spread (v "q")]), done (lower (v "z.a"))])) [hiddenField "z.a"] := refl
+def lawHiddenJoin : Path (List Complaint) (after (hiding openB (cons (val "s" (choose cond (v "q") (obj [put "a" (lit "x"), put "b" (lit "y")]))) (asked "s.a")))) [hiddenField "s.a"] := refl
+
+-- The complaint about an object names the field and tells what to do.
+def lawHiddenOpt : Path (List Complaint) (after (hiding openB (cons (keep "s" (tObj [need "b" tText, opt "a" tText]) (v "q")) (asked "s.a")))) ["keep s: q is an object, but its field a can be any value, because its type is not closed and does not name a; name a in that type, or write closed around it"] := refl
+
+-- The field note of a reply is optional, so a reply does not fit a type that needs note: as it is, after a spread, after a join, in a list, as the result of a helper and as its parameter.
+def tNoted : Ty := tObj [need "note" tText]
+def noNote : Text -> Complaint := fun (e : Text) => "{e} is an object, but its field note can be absent, and note is necessary"
+def lawOptField : Path (List (List Complaint)) (map after [
+  [keep "k" tNoted (v "r")], [keep "k" tNoted (obj [spread (v "r")])], [val "s" (choose cond (v "r") (obj [put "note" (lit "x")])), keep "k" tNoted (v "s")], [keep "k" (tList tNoted) (v "xs")]])
+  [[noNote "keep k: r"], [noNote "keep k: this obj"], [noNote "keep k: s"], [noNote "keep k: an item of xs"]] := refl
+def lawOptHelper : Path (List (List Complaint)) (map after [[helper "h" [need "p" tReply] [done (v "p")], call "c" "h" [v "r"], keep "k" tNoted (v "c")], [helper "h" [need "p" tNoted] [done noValue], call "c" "h" [v "r"]]]) [[noNote "keep k: c"], [noNote "call c: r"]] := refl
+-- An earlier put gives the field when the reply does not have it.
+def lawOptCure : Path (List Complaint) (after [keep "k" tNoted (obj [put "note" (lit "x"), spread (v "r")])]) nil := refl
+
+-- wfArgs fills missing top-level keys with null. An explicit null is also accepted in nested and child inputs.
+def notes : Ty := tObj [opt "note" tText]
+def readNote : List Flow -> List Flow := fun (ps : List Flow) => ([val "z" (obj ps), done (lower (v "z.note"))])
+def beforeNote : Name -> List Flow := fun (x : Name) => readNote [put "note" (lit "x"), spread (v x)]
+def checkNote : Ty -> List Flow -> List Complaint := fun (ty : Ty) (ss : List Flow) => cs (workflow "p" "w" nil ty ss)
+def nullableNote : List Complaint := ["done: z.note can be null here; add ifNull \"z.note\" before it, or use orElse"]
+def hasNote : Name -> List Flow := fun (x : Name) => ([keep "k" (tObj [need "note" (tMaybe tText)]) (v x), out])
+def lawInputPresence : Path (List (List Complaint)) [checkNote notes (hasNote "args"), checkNote (tObj [need "r" notes]) (hasNote "args.r"), checkNote (tObj [need "r" tNoted]) (hasNote "args.r"), faults (listAppend [child "r" (byName "sub") 1 notes (obj nil), ifNull "r" [out]] (hasNote "r"))] [nil, [noNote "keep k: args.r"], nil, [noNote "keep k: r"]] := refl
+def lawSpreadNull : Path (List (List Complaint)) [checkNote notes (beforeNote "args"), checkNote (tObj [need "r" notes]) (beforeNote "args.r"), faults (listAppend [child "r" (byName "sub") 1 notes (obj nil), ifNull "r" [out]] (beforeNote "r")), checkNote notes (readNote [spread (v "args"), put "note" (lit "x")]), checkNote (tObj [need "note" tText]) (beforeNote "args")] [nullableNote, nullableNote, nullableNote, nil, nil] := refl
+
+-- The two cures of the complaint, and a closed object from the start.
+def lawCures : Path (List (List Complaint)) [after (hiding openB [val "z" (obj [spread (v "q"), put "a" (lit "x")]), done (lower (v "z.a"))]), after [val "p" (obj [put "b" (lit "k")]), keep "q" (closed openB) (v "p"), val "z" (obj [put "a" (lit "x"), spread (v "q")]), done (lower (v "z.a"))]] [nil, nil] := refl
+def lawArgsClosed : Path (List Complaint) (after [val "z" (obj [put "a" (lit "x"), spread (v "args")]), done (lower (v "z.a"))]) nil := refl
+
+-- A copy of run includes the effective integer cap and can overwrite earlier fields.
+def lawRunCap : Path (List (List Complaint)) (map faults [[keep "n" tInt (v "run.cap")], [keep "z" (tObj [need "cap" tInt]) (obj [put "cap" (lit "x"), spread (v "run")])]]) [nil, nil] := refl

@@ -1,0 +1,43 @@
+-- Laws of types.lang (design/10-check.md section 3, 11-check-laws.md section 9). langc check test/types-laws.lang
+import "../flow.lang" (Name, Ty, about, closed, need, noArgs, opt, tAny, tBool, tEither, tEnum, tInt, tList, tMap, tMaybe, tNever, tNull, tNumber, tObj, tPhase, tText, wfNode, wfTexts)
+import "../types.lang" (accepts, canBeNull, choicesOf, comparable, fieldNames, fieldTy, itemTy, joinTy, orNull, tHidden, typeName, withoutNull)
+
+def Two : Type 0 := Prod Ty Ty
+def fit : Two -> Bool := fun (p : Two) => accepts (first p) (second p)
+def abc : Text -> Ty := fun (t : Text) => tEnum (textSplit " " t)
+def tTable : Ty -> Ty := fun (t : Ty) => wfNode "table" [pair "keys" (wfTexts ["A"]), pair "of" t]
+def tHelper : Ty := wfNode "helper" [pair "params" (jsonArray nil), pair "gives" tText]
+
+-- Pairs WANT, GOT for the rows of accepts, in the order of the table.
+def good : List Two := [pair tText tNever, pair tAny tNull, pair (tMaybe tText) tNull, pair (tMaybe tText) (tMaybe (abc "A")), pair (tMaybe tText) (tEither [tPhase, tNull]), pair (tMaybe tNumber) tInt, pair (tMaybe tText) (tMaybe (tMaybe tText)), pair (tMaybe tAny) (tMaybe tAny), pair tNull tNull, pair (tEither [tText, tNumber]) (tEither [tInt, abc "A"]), pair (tEither [tPhase, abc "A B"]) (abc "B"), pair tText tPhase, pair tText (abc "A"), pair (abc "A B") (abc "B"), pair tNumber tInt, pair tBool tBool, pair tPhase tPhase, pair (tList tNumber) (tList tInt), pair (tMap tText) (tMap tPhase), pair (tMap tText) (tTable (abc "x")), pair (tObj [need "s" tText, opt "n" tInt]) (closed (tObj [need "x" tBool, need "s" tPhase])), pair (closed (tObj [need "s" tText, opt "n" tInt])) (closed (tObj [need "s" tText])), pair (tObj [opt "n" tAny]) (tObj nil)]
+def bad : List Two := [pair tText tAny, pair (tMaybe tText) tAny, pair (tMaybe tText) (tMaybe tInt), pair (tMaybe tText) (tEither [tInt, tNull]), pair (tMaybe tText) tInt, pair tText tNull, pair tText (tMaybe tText), pair tText (tEither [tText, tInt]), pair (tEither [tPhase, tInt]) tText, pair tText tInt, pair (abc "A") (abc "A B"), pair (abc "A") tText, pair tNumber tBool, pair tInt tNumber, pair tPhase tText, pair (tList tInt) (tList tNumber), pair (tList tText) (tMap tText), pair (tMap tInt) (tTable tText), pair (tObj [need "s" tText]) (tObj nil), pair (tObj [opt "n" tInt]) (tObj [need "n" tText]), pair (closed (tObj [need "s" tText])) (closed (tObj [need "s" tText, need "x" tInt])), pair (tObj [opt "n" tInt]) (tObj nil), pair (closed (tObj [need "s" tText])) (tObj [need "s" tText]), pair tNever tText, pair (tObj nil) tText]
+def misses : Prod (List Two) (List Two) := pair (filter (fun (p : Two) => boolNot (fit p)) good) (filter fit bad)
+def noTwos : List Two := nil
+def lawAccepts : Path (Prod (List Two) (List Two)) misses (pair noTwos noTwos) := refl
+def lawOptional : Path Bool (accepts (tObj [need "s" tText]) (tObj [opt "s" tText])) false := refl
+
+def bothWays : Two -> Prod Bool Bool := fun (p : Two) => pair (comparable (first p) (second p)) (comparable (second p) (first p))
+def lawComparable : Path (List (Prod Bool Bool)) (map bothWays [pair (abc "OK NO") (abc "OK NO DEAD"), pair (abc "OK NO") tText, pair (abc "OK NO") (abc "NO X"), pair (abc "OK NO") (abc "X"), pair (tMaybe (abc "OK NO")) (abc "NO X"), pair tInt tNumber, pair tInt tText]) [pair true true, pair true true, pair true true, pair false false, pair true true, pair true true, pair false false] := refl
+
+def join : Two -> Ty := fun (p : Two) => joinTy (first p) (second p)
+def lawJoinRows : Path (List Ty) (map join [pair (about "one" tText) tText, pair tNever tInt, pair tInt tNever, pair tAny tText, pair tText tAny, pair tNull tText, pair (tMaybe tText) tNull, pair (tMaybe tInt) tNumber, pair (abc "B") (tMaybe (abc "A")), pair tNull (tMaybe tNull), pair (abc "A B") (abc "C B"), pair tPhase (abc "A"), pair tInt tNumber, pair (tList tInt) (tList tNumber), pair (tMap tInt) (tMap tNever), pair (tTable tInt) (tTable tNumber), pair (tTable tInt) (tMap tNumber), pair (tMap tNumber) (tTable tInt), pair tInt tText, pair (tEither [tInt, tText]) (tEither [tText, tBool])]) [about "one" tText, tInt, tInt, tAny, tAny, tMaybe tText, tMaybe tText, tMaybe tNumber, tMaybe (abc "B A"), tNull, abc "A B C", tText, tNumber, tList tNumber, tMap tInt, tMap tNumber, tMap tNumber, tMap tNumber, tEither [tInt, tText], tEither [tInt, tText, tBool]] := refl
+def lawJoinObjects : Path (List Ty) (map join [pair (closed (tObj [need "a" tInt, need "b" tText])) (tObj [need "c" tBool, need "a" tNumber]), pair (tObj [need "a" tInt]) (tObj [opt "a" tInt]), pair (closed (tObj [need "a" tInt])) (closed (tObj [need "b" tInt])), pair (closed (tObj [need "a" tInt])) (tObj [need "a" tInt])]) [tObj [need "a" tNumber, opt "b" (tHidden "b"), opt "c" tBool], tObj [opt "a" tInt], closed (tObj [opt "a" tInt, opt "b" tInt]), tObj [need "a" tInt]] := refl
+def judged : Ty -> Ty := fun (t : Ty) => tObj [need "judged" (tList t)]
+def lawJoinJudged : Path (List Ty) [joinTy (judged tNever) (judged (tObj [need "id" tText])), joinTy (judged (tObj [need "id" tText])) (judged tNever)] [judged (tObj [need "id" tText]), judged (tObj [need "id" tText])] := refl
+def lawJoinText : Path (List Ty) [joinTy (tEnum [""]) tText, joinTy tText (tEnum [""])] [tText, tText] := refl
+
+-- A join accepts both of its sides. Without any, table and helper, because no wanted type but any takes them (rows 3 and 16).
+def samples : List Ty := [tNever, tNull, tText, abc "A", abc "B C", tPhase, tInt, tNumber, tBool, tMaybe tInt, tMaybe (abc "A"), tList tInt, tList tNever, tList tText, tMap tInt, tMap tNumber,tObj [need "a" tInt], tObj [opt "a" tText, need "b" tBool], closed (tObj [need "b" tNull]), tEither [tInt, tText]]
+def grid : List Two := bind samples (fun (a : Ty) => map (fun (b : Ty) => pair a b) samples)
+def takesBoth : Two -> Bool := fun (p : Two) => boolAnd (accepts (join p) (first p)) (accepts (join p) (second p))
+def lawJoinTakes : Path (List Two) (filter (fun (p : Two) => boolNot (takesBoth p)) grid) nil := refl
+
+def lawNull : Path (List (Prod Bool (Prod Ty Ty))) (map (fun (t : Ty) => pair (canBeNull t) (pair (withoutNull t) (orNull t))) [tNull, tMaybe tText, tAny, tNever, tText, tMaybe (tMaybe tText), tMaybe tNull]) [pair true (pair tNever tNull), pair true (pair tText (tMaybe tText)), pair true (pair tAny tAny), pair false (pair tNever tNull), pair false (pair tText (tMaybe tText)), pair true (pair tText (tMaybe (tMaybe tText))), pair true (pair tNever (tMaybe tNull))] := refl
+
+def lawTypeName : Path (List Text) (map typeName [tText, abc "A", abc "A B", abc "A B C D E F", abc "A B C D E F G", tInt, tNumber, tBool, tNull, tAny, tPhase, tNever, tList tText, tMap tText, tTable tText, noArgs, tHelper, tMaybe tInt, tEither [tText, tInt], tMaybe (tEither [tText, tBool])]) ["text", "\"A\"", "one of A, B", "one of A, B, C, D, E, F", "one of A, B, C, D, E, F, ...", "a whole number", "a number", "true or false", "null", "any value", "a phase title", "an unknown value", "a list", "a map", "a table", "an object", "a helper", "a whole number or null", "text or a whole number", "text or true or false or null"] := refl
+
+def reply : Ty := tObj [need "s" tText, opt "n" tInt, opt "m" (tMaybe tText)]
+def lawFieldTy : Path (List (Option Ty)) [fieldTy reply "s", fieldTy reply "n", fieldTy reply "m", fieldTy reply "x", fieldTy tNever "x", fieldTy (tMap tText) "x"] [some tText, some (tMaybe tInt), some (tMaybe tText), none, some tNever, none] := refl
+def lawFieldNames : Path (List (List Name)) (map fieldNames [reply, tText]) [["s", "n", "m"], nil] := refl
+def lawItemTy : Path (List (Option Ty)) (map itemTy [tList tInt, tNever, tMap tInt, tAny]) [some tInt, some tNever, none, none] := refl
+def lawChoices : Path (List (Option (List Text))) (map choicesOf [abc "A B", tText, tInt]) [some ["A", "B"], none, none] := refl

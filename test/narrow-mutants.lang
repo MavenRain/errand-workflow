@@ -1,0 +1,17 @@
+-- Changes one word of narrow.lang for each law and tells if this law fails. langc run test/narrow-mutants.lang main
+import "run.lang" (onInt)
+import "mutants.lang" (Mutant)
+import "types-mutants.lang" (runOn)
+
+def inNarrow : Text -> Text -> Text -> Mutant := fun (l old new : Text) => pair (pair "narrow" l) (pair old new)
+def changes : List Mutant := [
+  inNarrow "lawFacts" "again (boolNot b)" "again (boolOr b b)",
+  inNarrow "lawFacts" "nwIs \"given\" e" "nwIs \"give\" e",
+  inNarrow "lawFactsMany" "boolIf b \"allTrue\" \"anyTrue\"" "boolIf b \"anyTrue\" \"allTrue\"",
+  inNarrow "lawSetsOf" "\"branches\", \"stages\"" "\"stages\"",
+  inNarrow "lawSetsOf" "nwIs \"helper\" e" "nwIs \"helpers\" e",
+  inNarrow "lawEnds" "[\"done\", \"stop\"]" "[\"done\"]",
+  inNarrow "lawEnds" "boolAnd (again (items e \"then\"))" "boolOr (again (items e \"then\"))",
+  inNarrow "lawDropPaths" "wfPiece \".\" 0 p" "wfPiece \".\" 1 p"
+]
+def main : Entry := entryOf 4000000 0 (runOn "narrow" changes) onInt

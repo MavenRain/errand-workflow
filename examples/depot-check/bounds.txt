@@ -1,0 +1,4 @@
+Your part: bounds and lengths. Can a program that build accepts, or any client input, make the emitted unit of an inline role read or write outside a buffer, or send a wrong length?
+Look at: the size of the HTTP buffer against 256 bytes of head room + 4 + the largest reply that build accepts + 200; the memmove in inline_reply_text; the largest head that proof_head writes; who bounds the size of the reply of a step, and where the reply is before the copy; proof_size and the slot index; the length of the view; the width of each integer.
+Look also at the TCP send path, which takes bytes first from the HTTP buffer and then from c->data: a segment that crosses the border, a retransmission, a partial acknowledgement, and the arithmetic with una and the end.
+Find the place where build refuses a reply that is too large, or show that no place does.

@@ -1,0 +1,24 @@
+-- Checks the laws of the self-test programs, and changes one word of the programs for each law. langc run test/selftest-mutants.lang main
+import "run.lang" (Ran, onInt, job, every, lib, all, check)
+import "mutants.lang" (Mutant, quietly, told, tidy, after)
+
+def checked : Script ExitCode := all (map check ["test/selftest-cases.lang", "test/selftest-laws.lang", "test/selftest-op-laws.lang", "test/selftest-name-laws.lang"])
+def dir : Text -> Bytes := fun (rel : Text) => lib "build/mutant-selftest/{rel}"
+def modules : List Bytes := map (fun (m : Text) => lib "{m}.lang") ["flow", "sets", "read"]
+def tests : Text -> List Bytes := fun (laws : Text) => map (fun (m : Text) => lib "test/{m}.lang") ["run", "selftest-cases", laws]
+-- The first word of a mutant is the file with the law; the change is always in selftest-cases.lang.
+def tryCase : Mutant -> Script Bool := fun (m : Mutant) => scriptBind Unit Bool (quietly [[b"/bin/mkdir", b"-p", dir "test"], cons b"/bin/cp" (listAppend modules [dir ""]), cons b"/bin/cp" (listAppend (tests (first (first m))) [dir "test"]), [b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), dir "test/selftest-cases.lang"]]) (fun (_ : Unit) => scriptBind Ran Bool (job [b"/Users/oobi/.local/bin/langc", b"check", dir "test/{first (first m)}.lang"]) (told (second (first m))))
+
+def inCases : Text -> Text -> Text -> Text -> Mutant := fun (laws l old new : Text) => pair (pair laws l) (pair old new)
+def mutants : List Mutant := [
+  inCases "selftest-laws" "lawKinds" "startPhase \"Steps\"" "log (lit \"Steps\")",
+  inCases "selftest-laws" "lawOver" "(countBy " "(uniqueBy ",
+  inCases "selftest-op-laws" "lawOps" "le (v \"three\") (num 3)" "lt (v \"three\") (num 3)",
+  inCases "selftest-name-laws" "lawOnce" "testCase \"clipTail\"" "testCase \"clip\"",
+  inCases "selftest-name-laws" "lawControl" "testCase control (v \"three\")" "testCase \"wrong\" (v \"three\")",
+  inCases "selftest-name-laws" "lawControl" "testCase control (v \"s\")" "testCase \"wrong\" (v \"s\")"
+]
+def tried : Script ExitCode := tidy (dir "") (every Mutant tryCase mutants)
+def checks : Entry := entryOf 4000000 0 checked onInt
+def changes : Entry := entryOf 4000000 0 tried onInt
+def main : Entry := entryOf 4000000 0 (after checked tried) onInt

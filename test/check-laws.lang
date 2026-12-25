@@ -1,0 +1,67 @@
+-- Laws of check.lang, first half (design/11-check-laws.md section 9). The numbers are in check-number-laws.lang.
+import "../flow.lang"
+import "../read.lang" (kind, member, nodesOf)
+import "../check.lang" (checkRules, complaints)
+import "../check-base.lang" (CheckRule)
+import "check-base-laws.lang"
+
+def lawKinds : Path (List Name) (map (fun (r : Prod Name CheckRule) => first r) checkRules) wfKinds := refl
+
+-- One correct program with every kind.
+def every1 : List Flow := [startPhase "A", go "r", ifNull "r" [out], askWhy "w" (listAppend good [worktree, remark "[builder-tier-explicit]"]) (say "go [[args.task]]"),
+  val "n" (add (num 1) (countOf (v "args.task"))), val "f" (flag true), val "m" (minOf (v "n") (num 3)), val "d" (divUp (v "n") 3), val "e" (modOf (v "n") 3),
+  val "o" (obj [spread (v "r"), put "n" (get "status" (v "r"))]), val "t" (table [put "OK" (num 1), put "NO" (num 2)]), val "l" (look (v "t") (v "r.status")),
+  val "xs" (listOf [v "r"]), val "ys" (each "x i" (v "xs") (say "[[i]] [[x.status]]")), val "by" (mapOf "x" (v "xs") (v "x.status") (v "x")), val "zs" (eachDo "x" (v "xs") [done (v "x.status")]),
+  val "c" (allTrue [v "f", isNot (given "w.reply")]), val "g" (anyTrue [v "f", lt (v "n") (num 2)]), val "h" (choose (v "f") (num 1) (num 2)), val "j" (orElse (v "r.note") (lit "none")),
+  val "k" (take 2 (append (v "ys") (notNull (v "ys")))), val "a1" (itemAt (v "ys") (num 0)), val "a2" (hasItem (v "ys") (lit "x")), val "a3" (shards (num 2) (v "ys")), val "a4" (joinWith ", " (v "ys")), val "a5" (splitOn "," (v "a4")),
+  val "b1" (clip 9 (json (trust tReply (v "o")))), val "b2" (lower (v "b1")), val "b3" (hasText "x" (v "b2")), val "b4" (hasCount "x" (v "b2")), val "b5" (budgetSpent), val "b6" (rowsOf (v "by"))]
+def every2 : List Flow := [keep "last" (tMaybe tReply) noValue, set "last" (v "r"), whenElse (v "f") [log (v "n")] [log (v "last.status")],
+  rounds "round" 3 [when (gt (v "round") (num 1)) [stop]], par [branch "p1" [done (num 1)], branch "p2" [go "q", done (v "q")]],
+  fanOut "votes" "z i" 7 (v "xs") [ask "vote" good (file "a.txt" [own "z.status"]), done (v "vote")], inTurn "chain" "z" 7 (v "xs") [set "last" (v "z")], pipe "out" "z" 7 (v "xs") [stage "s1" [done (v "z")], stage "s2" [done (v "s1.status")]],
+  helper "relay" [need "p" tPhase, need "s" tText] [ask "u" [label (lit "build"), phaseFrom "p", ok] (v "s"), done (v "u")], call "c1" "relay" [lit "A", lit "go"],
+  child "c2" (byPath "/a.js") 10 tReply (obj [own "args.task"]), done (obj [own "votes", own "out", own "c1", own "c2", own "run.dead"])]
+def whole1 : Flow := prog (listAppend every1 every2)
+def kinds1 : List Name := map kind (nodesOf whole1)
+def lawGoodKinds : Path (List Name) (filter (fun (k : Name) => boolNot (member kinds1 k)) wfKinds) nil := refl
+def lawGood : Path (List Complaint) (complaints (mapInsert noFiles "a.txt" "look at [[status]]") whole1) nil := refl
+
+def lastNull : Text := "last can be null here; add ifNull \"last\" before it, or use orElse"
+def lawLoopNull : Path (List Complaint) (after [set "last" (v "r"), rounds "round" 3 [log (v "last.status"), go "got", set "last" (v "got")], done (v "last.status")]) ["rounds round > log: {lastNull}", "done: {lastNull}"] := refl
+def lawWhenNull : Path (List Complaint) (after [set "last" (v "r"), when cond [set "last" noValue], done (v "last.status")]) ["done: {lastNull}"] := refl
+def lawWhenKeeps : Path (List Complaint) (after [ifNull "last" [set "last" (obj [put "status" (lit "OK")])], done (v "last.status")]) nil := refl
+def lawBothArms : Path (List (List Complaint)) (map after [[whenElse cond [out] [set "last" (v "r")], log (v "last.status")], [whenElse cond [set "last" (v "r")] [set "last" (v "r")], log (v "last.status")], [whenElse cond [set "last" (v "r")] nil, log (v "last.status")]]) [nil, nil, ["log: {lastNull}"]] := refl
+def lawAnyTrue : Path (List (List Complaint)) (map after [[done (anyTrue [isNot (given "last"), same (v "last.status") (lit "OK")])], [done (allTrue [given "last", same (v "last.status") (lit "OK")])], [done (allTrue [same (v "last.status") (lit "OK"), given "last"])], [done (choose (given "last") (v "last.status") (lit "x"))], [done (choose (given "last") (lit "x") (v "last.status"))]]) [nil, nil, ["done: {lastNull}"], nil, ["done: {lastNull}"]] := refl
+def lawHelperNull : Path (List Complaint) (after [set "last" (v "r"), helper "h" nil [done (v "last.status")], call "x" "h" nil]) ["helper h > done: {lastNull}"] := refl
+
+def lawCapture : Path (List Complaint) (after [val "all" (each "x" (v "xs") (findIn "x" (v "xs") (same (v "x.status") (v "x.status"))))]) ["val all: the name x is in use already"] := refl
+def badName : Text -> Complaint := fun (x : Text) => "val {x}: {x} cannot be a name; use letters, digits and _, no JavaScript word, and no wf at the start"
+def lawBadNames : Path (List Complaint) (faults (map (fun (x : Text) => val x (num 1)) ["log", "new", "a-b", "wfRun"])) (map badName ["log", "new", "a-b", "wfRun"]) := refl
+def lawThree : Path (List Complaint) (after [log (v "nope"), val "b" (same (v "r.status") (lit "YES")), startPhase "C"]) ["log: unknown variable nope; the names here are args, run, r, xs, last", "val b: r.status is never \"YES\"; its values are OK, NO", "startPhase: phase \"C\" is not known; use one of A, B"] := refl
+def lawStageNull : Path (List Complaint) (faults [pipe "o" "x" 3 one [stage "found" [done (v "x")], stage "two" [ifNull "found" [out], done (v "found")]]]) ["pipe o > stage two > when: found cannot be null here, so this case never runs"] := refl
+-- The printed stage gives null back at once, so a later stage never sees a null of the stage before it.
+def mayEnd : List Flow -> Flow := fun (ss : List Flow) => pipe "o" "x" 3 one [stage "found" [done (findIn "y" one (same (v "y") (v "x")))], stage "two" ss]
+def lawStageAfterNull : Path (List (List Complaint)) (map (fun (ss : List Flow) => faults [mayEnd ss]) [[log (v "found"), done (v "found")], [ifNull "found" [out], done (v "found")]]) [nil, ["pipe o > stage two > when: found cannot be null here, so this case never runs"]] := refl
+def lawUndefined :Path (List (List Complaint)) (map after [[done (get "note" (v "r"))], [val "a" (get "note" (v "r")), log (v "a")]]) [nil, ["log: a can be null here; add ifNull \"a\" before it, or use orElse"]] := refl
+
+-- The tiers. Each text is in tier-laws.lang; here it stands at its place.
+def calls : Text -> Opt -> List Opt -> List Complaint := fun (l : Text) (who : Opt) (more : List Opt) => faults [ask "r" (listAppend [label (lit l), phase "A", who] more) (lit "go")]
+def strong : Opt := crew "wf-reviewer" "opus" "xhigh"
+def lawFinder : Path (List Complaint) (calls "find:bounds" strong nil) ["ask r: this call is a finder call because of find; use crew \"wf-reviewer\" \"sonnet\" \"high\", or add remark \"[finder-tier-explicit]\""] := refl
+def lawWords : Path (List Complaint) (faults [helper "h" [need "x" (tObj [need "id" tText])] [ask "r" [label (say "[[x.id]]:scan"), phase "A", strong] (lit "go"), done (v "r")]]) nil := refl
+def lawMark : Path (List Complaint) (calls "find:bounds" strong [remark "[finder-tier-explicit]"]) nil := refl
+def lawNoSonnet : Path (List Complaint) (calls "build" (crew "wf-builder" "sonnet" "high") [remark "[builder-tier-explicit]"]) ["ask r: a builder call never runs on sonnet; no marker permits it; use crew \"wf-builder\" \"opus\" \"xhigh\""] := refl
+def lawVerifierWord : Path (List Complaint) (calls "check findings" (crew "wf-verifier" "opus" "xhigh") nil) ["ask r: the word find in the label makes this a finder call, but wf-verifier never runs on sonnet; use another label or type"] := refl
+
+def lawClass : Path (List (List Complaint)) (listAppend (map faults [[val "r" (ask "reply" good (lit "go"))], [val "open" (keep "f" (v "all") cond)], [v "x"], [pipe "o" "x" 3 one [go "a"]], [par [go "a"]], [val "o" (obj [v "x"])], [ask "r" (listAppend good [schema (tObj [put "a" tText])]) (lit "go")], [val "t" tText], [val "j" (jsonText "x")]]) [cs (obj nil)]) [
+  ["val r: ask is a step, but a value is necessary here; write it as a step of its own, then use v \"reply\""], ["val open: keep is a step, but a value is necessary here; to filter a list use keepIf"],
+  ["workflow: v is a value, but a step is necessary here; give it a name with val, or return it with done"], ["pipe o: ask is a step, but a stage is necessary here; write stage \"NAME\" [STEPS]"], ["par: ask is a step, but a branch is necessary here; write branch \"NAME\" [STEPS]"],
+  ["val o: v is a value, but a put is necessary here; write put \"NAME\" VALUE"], ["ask r: put is a put, but a field is necessary here; write need \"NAME\" TYPE"], ["val t: tText is a type, but a value is necessary here"],
+  ["val j: this Json value is no node, but a value is necessary here"], ["workflow: obj is a value, but a program is necessary here; write workflow NAME WHAT TITLES ARGS STEPS"]] := refl
+
+def lawAdvice : Path (List Complaint) (after [fanOut "reviews" "g" 3 one [go "q", done (v "q")], val "all" (each "r2" (v "reviews") (v "r2.status")), val "b" (each "x" (v "xs") (clip 3 (v "x.note"))), val "g" (get "status" (findIn "x" (v "xs") (flag true))), log (v "last.status")]) [
+  "val all: r2 can be null here; put notNull around its list (reviews)", "val b: x.note can be null here; use orElse, or ifNull \"x.note\" in eachDo", "val g: this findIn can be null here; use orElse, or give it a name with val and then use ifNull; in a list do this in eachDo", "log: {lastNull}"] := refl
+def lawLitSlot : Path (List (List Complaint)) (map faults [[ask "r" [label (lit "review:[[g.key]]"), phase "A", ok] (lit "go")], [val "a" (fill "[[open]]x" [put "open" (lit "[[")])]]) [["ask r: this lit has the slot [[g.key]], but lit has no slots; use say"], nil] := refl
+def lawTwice : Path (List (List Complaint)) (map faults [[par [branch "a" [out], branch "a" [out]]], [fanOut "o" "f f" 3 one [out]], [helper "h" [need "p" tText, need "p" tText] [out]], [pipe "o" "d" 3 one [stage "d" [out]]]]) [["par: \"a\" is there two times"], ["fanOut o: \"f\" is there two times"], ["helper h: \"p\" is there two times"], ["pipe o: \"d\" is there two times"]] := refl
+def lawTitleModel : Path (List Complaint) (cs (workflow "p" "w" [titleOn "Build" "" "haiku"] noArgs [out])) ["workflow > title Build: model \"haiku\" is not known; use one of opus, sonnet"] := refl
+def two : Flow := listOf [lit "OK", lit "X"]
+def lawHasItem : Path (List (List Complaint)) (map after [[val "a" (hasItem two (v "r.status"))], [val "a" (hasItem two (v "args.task"))], [val "a" (hasItem (v "xs") (lit "a"))], [val "a" (hasItem (listOf [lit "a"]) (v "r.status"))], [val "a" (hasItem two (num 1))], [val "a" (hasItem two (v "r.note"))]]) [nil, nil, ["val a: xs is an object, but text or a number or true or false is necessary"], ["val a: r.status is never \"a\"; its values are OK, NO"], ["val a: this num is a whole number, but one of OK, X is necessary"], ["val a: r.note can be null here; add ifNull \"r.note\" before it, or use orElse"]] := refl

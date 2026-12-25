@@ -1,0 +1,50 @@
+-- A small script for the arms of the comparison tool that the three real scripts do not use, and a port of it.
+-- Scenarios: arms.json (command alone), arms-pair.json (command main). test/compare-files.lang writes the .js files.
+import "harness.lang" (JsText)
+import "build.lang" (Made, stopped, made, swapOnce)
+
+-- The launch hook reads these options as literal text at each call.
+def crew : JsText := "agentType: 'wf-mechanical', model: 'opus', effort: 'medium'"
+
+def arms : JsText := textJoin "\n" [
+  "export const meta = \{",
+  "  name: 'compare-arms',",
+  "  description: 'Small script for the arms of the comparison tool. It runs only inside a file that compare.lang wrote.',",
+  "  phases: [\{ title: 'Arms' }],",
+  "};",
+  "",
+  "phase('Arms');",
+  "if (!args || typeof args.part !== 'string') \{",
+  "  throw new Error('args.part is not a text');",
+  "}",
+  "if (args.part === 'nothing') \{",
+  "  return;",
+  "}",
+  "const plain = await agent(`Read part $\{args.part}.`, \{ {crew} });",
+  "const named = await agent(`Check part $\{args.part}.`, \{ label: `check:$\{args.part}`, phase: 'Arms', {crew} });",
+  "const counted = await agent('Count the words.', \{ label: 'count', phase: 'Arms', {crew} }).catch((e) => (\{ failed: e.message }));",
+  "const byName = await workflow('child-one', \{ part: args.part });",
+  "const byPath = await workflow(\{ scriptPath: '/flows/child-two.js' }, [1, 2]);",
+  "log(`part $\{args.part}, budget $\{budget.total}`);",
+  "return \{ plain, named, counted, byName, byPath, budget: [budget.total, budget.spent(), budget.remaining() > 1000] };",
+  ""
+]
+
+-- An old text and the text in its place.
+def Change : Type 0 := Prod JsText JsText
+
+def prompt : Change := pair "Count the words." "Count all words."
+
+-- The library writes this line for a rejected call, and a hand-written script does not.
+def caught : Change := pair ".catch((e) => (\{ failed: e.message }))" ".catch((e) => \{ log(`agent count failed: $\{e.message}`); return \{ failed: e.message }; })"
+
+def change : Change -> JsText -> Made := fun (c : Change) (t : JsText) => swapOnce (first c) (second c) t
+
+def back : Change -> Change := fun (c : Change) => pair (second c) (first c)
+
+def changed : List Change -> JsText -> Made := fun (cs : List Change) (t : JsText) => fold (fun (c : Change) (rest : Made) => either stopped (change c) rest) (made t) cs
+
+def port : Made := changed [prompt, caught] arms
+
+-- The port with both changes taken back is the script, so each new text is in the port exactly once.
+def lawPort : Path Made (either stopped (changed [back prompt, back caught]) port) (made arms) := refl

@@ -1,0 +1,32 @@
+SHARED FORMATS (all parts depend on them, do not change them; if one is wrong, report it in problems)
+Rows end in LF, fields are separated by TAB. Offsets are bytes, end exclusive. Lines are 1-based, both ends included. Hashes are "sha256:" plus 64 hex digits. PATHS is the output of git ls-files, one path in each row.
+
+1. fix-locate TREE PATHS ISSUE prints:
+   cite PATH LINE                 a tracked path that the issue names, in order of first mention, LINE 0 if none, at most 50 rows
+   def RANK PATH KIND NAME FROMLINE TOLINE START END SCORE WHY     at most 400 rows, best first; SCORE an integer; WHY is cited, named or text
+2. fix-request TREE PATHS RANK ISSUE GRANTS FEEDBACK ROUND MAX LIMIT prints the text for the model. RANK is the output of 1. GRANTS holds "read PATH FROMLINE TOLINE" rows. FEEDBACK is free text. Both can be empty files. LIMIT is the largest size of the output in bytes.
+3. The answer of the model is text in one of two forms. Lines outside these forms are ignored, and so is a Markdown fence line.
+   Form 1:  READ path        or  READ path:120-260        (at most 12)
+   Form 2, any number of:
+     EDIT path
+     <<<<<<< SEARCH
+     whole lines, copied exactly from the file
+     =======
+     new whole lines (can be none, which deletes)
+     >>>>>>> REPLACE
+     CREATE path
+     <<<<<<< CONTENT
+     all lines of the new file
+     >>>>>>> END
+     WHY one line of reason
+   One EDIT line can be followed by several SEARCH blocks for the same file. A marker counts only when it is a complete line.
+4. fix-bind check TREE PATHS ANSWER, and fix-bind apply TREE PATHS ANSWER, print the same rows, sorted by path and then by start:
+   file PATH HASH BYTES                      each file that gets an edit, as it is in TREE now
+   edit PATH START END OLDHASH NEWHASH NEWLEN
+   create PATH NEWHASH NEWLEN
+   read PATH FROMLINE TOLINE
+   why TEXT
+   refuse REASON ANSWERLINE PATH            REASON: absent, ambiguous, overlap, path, forbidden, exists, missing, empty, same, syntax, parse, limit, symlink
+   total EDITS CREATES READS REFUSALS
+   Exit 0: at least one edit or create and no refusal. Exit 4: only reads. Exit 1: refused, or nothing usable. If the answer has edits or creates, its READ lines are ignored.
+5. Gates file, given by the user: rows "NAME SECONDS ARG ARG ...". In each ARG the text {tree} is replaced by the absolute path of the tree under test. The gate runs on the base tree once and on the patched tree. Verdicts: base pass and patched pass = kept; pass then fail = broken; fail then pass = fixed; fail then fail = unresolved; a time-out, a signal or a start failure on either side = unresolved.

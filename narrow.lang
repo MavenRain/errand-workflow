@@ -1,0 +1,21 @@
+-- Which paths are not null, for check.lang (design/11-check-laws.md section 7).
+import "flow.lang" (Flow, Name, wfPiece)
+import "read.lang" (items, kind, lazyIf, member, names, part, txt)
+
+def nwNone : List Text := nil
+def nwIs : Name -> Flow -> Bool := fun (k : Name) (e : Flow) => textEq (kind e) k
+
+-- Paths that are not null when the condition is true (or false).
+def facts : Bool -> Flow -> List Text := fold (fun (again : Bool -> Flow -> List Text) (b : Bool) (e : Flow) => lazyIf (List Text) (nwIs "isNot" e) (fun (_ : Unit) => again (boolNot b) (part e "of")) (fun (_ : Unit) => boolIf (boolAnd b (nwIs "given" e)) [textJoin "." (names e "names")] (boolIf (nwIs (boolIf b "allTrue" "anyTrue") e) (bind (items e "items") (again b)) nwNone))) (fun (_ : Bool) (_ : Flow) => nwNone) 64
+
+-- Names that these steps set, also in nested bodies, not in helpers.
+def nwSets : Flow -> List Name := fold (fun (again : Flow -> List Name) (e : Flow) => boolIf (nwIs "helper" e) nwNone (listAppend (boolIf (nwIs "set" e) [txt e "x"] nwNone) (bind ["then", "other", "body", "branches", "stages"] (fun (key : Name) => bind (items e key) again)))) (fun (_ : Flow) => nwNone) 64
+def setsOf : List Flow -> List Name := fun (ss : List Flow) => bind ss nwSets
+
+-- The last step is done, stop, or a when in which both lists end.
+def nwNoStep : Option Flow := none
+def nwLast : List Flow -> Option Flow := fun (ss : List Flow) => fold (fun (e : Flow) (found : Option Flow) => some (option e (fun (l : Flow) => l) found)) nwNoStep ss
+def ends : List Flow -> Bool := fold (fun (again : List Flow -> Bool) (ss : List Flow) => option false (fun (e : Flow) => lazyIf Bool (nwIs "when" e) (fun (_ : Unit) => boolAnd (again (items e "then")) (again (items e "other"))) (fun (_ : Unit) => member ["done", "stop"] (kind e))) (nwLast ss)) (fun (_ : List Flow) => false) 64
+
+-- Removes x and x.f for each name x.
+def dropPaths : List Name -> List Text -> List Text := fun (xs : List Name) (ps : List Text) => filter (fun (p : Text) => boolNot (member xs (wfPiece "." 0 p))) ps

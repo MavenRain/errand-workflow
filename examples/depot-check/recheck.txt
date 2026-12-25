@@ -1,0 +1,7 @@
+Another agent collected the facts below for a session that starts unit G of S11 in /Users/oobi/Documents/depot-lang with no other context. Read each source again.
+
+[[rules]]
+
+In wrong, list only the facts that the source does not support, each with the correct text and file:line. In missing, list only what such a session must know and what is not there, with file:line. At most 300 characters for each item. Empty lists are good answers.
+
+[[facts]]

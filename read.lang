@@ -1,0 +1,58 @@
+-- Total readers of nodes, shared by the checker and the printer (design/01-exports.md). A missing part is null, and null has no kind.
+import "flow.lang" (Flow, Name, JsText, wfBlank, wfKeys, wfRow, wfWith)
+import "sets.lang" (classes)
+
+def part : Json -> Name -> Json := fun (n : Json) (key : Name) => option jsonNull (fun (j : Json) => j) (jsonField n key)
+def rdText : Json -> Text := fun (j : Json) => option "" (fun (t : Text) => t) (jsonAsText j)
+def txt : Json -> Name -> Text := fun (n : Json) (key : Name) => rdText (part n key)
+def whole : Json -> Name -> Int := fun (n : Json) (key : Name) => option 0 (fun (i : Int) => i) (jsonAsInt (part n key))
+def items : Json -> Name -> List Json := fun (n : Json) (key : Name) => option nil (fun (xs : List Json) => xs) (jsonAsArray (part n key))
+def names : Json -> Name -> List Text := fun (n : Json) (key : Name) => map rdText (items n key)
+def has : Json -> Name -> Bool := fun (n : Json) (key : Name) => option false (fun (_ : Json) => true) (jsonField n key)
+def isOn : Json -> Name -> Bool := fun (n : Json) (key : Name) => option false (fun (c : Bool) => c) (jsonAsBool (part n key))
+def kind : Json -> Name := fun (n : Json) => txt n "k"
+def withKey : Name -> Json -> Json -> Json := wfWith
+
+def flat : List (List Text) -> List Text := fun (ts : List (List Text)) => bind ts (fun (t : List Text) => t)
+def member : List Text -> Text -> Bool := fun (cs : List Text) (t : Text) => fold (fun (c : Text) (rest : Bool) => boolOr (textEq c t) rest) false cs
+def allOf : (A : Type 0) -> (A -> Bool) -> List A -> Bool := fun (A : Type 0) (f : A -> Bool) (xs : List A) => fold (fun (x : A) (rest : Bool) => boolAnd (f x) rest) true xs
+-- Computes only the arm that c selects.
+def lazyIf : (A : Type 0) -> Bool -> (Unit -> A) -> (Unit -> A) -> A := fun (A : Type 0) (c : Bool) (yes no : Unit -> A) => boolIf c yes no unit
+
+-- The value of an option of ask.
+def optOf : Flow -> Name -> Option Json := fun (e : Flow) (x : Name) => fold (fun (p : Json) (found : Option Json) => boolIf (textEq (txt p "name") x) (jsonField p "value") found) none (items e "opts")
+
+def quote : Text -> JsText := fun (t : Text) => textReplace "\u{2028}" "\\u2028" (textReplace "\u{2029}" "\\u2029" (jsonPrint (jsonText t)))
+
+-- A name without its letters and digits is empty, and it does not start with a digit.
+def rdDigits : List Text := textSplit " " "0 1 2 3 4 5 6 7 8 9"
+def rdLetters : List Text := textSplit " " "a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z _ $"
+def isJsName : Text -> Bool := fun (t : Text) => boolAnd (boolNot (member (cons "" rdDigits) (textSlice t 0 1))) (textEq "" (fold (fun (c left : Text) => textReplace c "" left) t (listAppend rdDigits rdLetters)))
+
+-- The row of a kind in a table of names, else the given names.
+def rdRow : List (Prod Name (List Name)) -> List Name -> Name -> List Name := fun (rows : List (Prod Name (List Name))) (other : List Name) (k : Name) => fold (fun (r : Prod Name (List Name)) (rest : List Name) => boolIf (textEq (first r) k) (second r) rest) other rows
+
+-- The constructor that authors write. One kind can have more than one: the word after the kind tells them apart.
+def rdMakers : List (Prod Name (List Name)) := map wfRow (textSplit ";" "over map:each;over flatMap:flatEach;over filter:keepIf;over some:someOf;over every:every;over find:findIn;over sort:sortBy;over sortDown:sortDown;over unique:uniqueBy;over sum:sumOf;over countBy:countBy;op ===:same;op !==:differ;op <:lt;op <=:le;op >:gt;op >=:ge;op +:add;op -:sub;op *:mul;best min:minOf;best max:maxOf;textFn toLowerCase:lower;textFn trim:trim;budget total:budgetTotal;budget spent:budgetSpent;budget left:budgetLeft;field on:need;field :opt;target name:byName;target path:byPath;text enum:tEnum;text :tText;int :tInt;number :tNumber;bool :tBool;null :tNull;any :tAny;never :tNever;phase :tPhase;list :tList;map :tMap;maybe :tMaybe;either :tEither;object :tObj")
+def rdWord : Json -> Text := fun (n : Json) => textJoin "" (listAppend (map (txt n) ["fn", "op", "part", "by"]) [boolIf (isOn n "must") "on" "", boolIf (has n "enum") "enum" ""])
+def makerOf : Json -> Name := fun (n : Json) => textJoin "" (rdRow rdMakers [kind n] "{kind n} {rdWord n}")
+-- Only a node that is no path needs the search for its constructor.
+def nameOf : Flow -> Text := fun (e : Flow) => lazyIf Text (textEq (kind e) "v") (fun (_ : Unit) => textJoin "." (names e "names")) (fun (_ : Unit) => "this {makerOf e}")
+
+-- The tables as maps, because the readers below look in them for each node. Of two rows with one name the first counts, as in rdRow.
+def rdMap : List (Prod Name (List Name)) -> Map Name (List Name) := fun (rows : List (Prod Name (List Name))) => fold (fun (r : Prod Name (List Name)) (m : Map Name (List Name)) => mapInsert m (first r) (second r)) mapEmpty rows
+-- From each word of a row to the name of the row.
+def rdKinds : List (Prod Name (List Name)) -> Map Name Name := fun (rows : List (Prod Name (List Name))) => fold (fun (r : Prod Name (List Name)) (m : Map Name Name) => fold (fun (k : Name) (n : Map Name Name) => mapInsert n k (first r)) m (second r)) mapEmpty rows
+def rdKeys : Map Name (List Name) := rdMap wfKeys
+def rdClasses : Map Name Name := rdKinds classes
+
+-- The class of a node; "" for all that is no node.
+def classOf : Json -> Name := fun (n : Json) => option "" (fun (c : Name) => c) (mapLookup rdClasses (kind n))
+
+-- The nodes directly below, in source order, without types.
+def rdBelow : Json -> List Json := fun (j : Json) => filter (fun (n : Json) => boolNot (member ["", "type"] (classOf n))) (option [j] (fun (xs : List Json) => xs) (jsonAsArray j))
+def partsOf : Flow -> List Flow := fun (e : Flow) => bind (option nil (fun (ks : List Name) => ks) (mapLookup rdKeys (kind e))) (fun (key : Name) => rdBelow (part e key))
+-- The node and all below it. 64 is the deepest nesting; the checker refuses a deeper program.
+-- Folds and not bind: langc gives the memory of a step back only in a fold.
+def rdNone : List Flow := nil
+def nodesOf : Flow -> List Flow := fold (fun (again : Flow -> List Flow) (e : Flow) => cons e (fold (fun (x : Flow) (rest : List Flow) => listAppend (again x) rest) rdNone (partsOf e))) (fun (e : Flow) => nil) 64

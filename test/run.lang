@@ -1,0 +1,49 @@
+-- Runs the checks of the core modules and shows each exit code. langc run lib/test/run.lang main
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def Ran : Type 0 := Option (Prod Nat Text)
+def Job : Type 0 := Prod Text (List Bytes)
+
+def say : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def ran : ProcResult -> Ran := fun (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => map (fun (t : Text) => pair code t) (bytesToText (bytesConcat out err))) (fun (_ : Nat) (_ _ : Bytes) => none) (fun (_ : FsErr) => none) (fun (_ _ : Bytes) => none) none r
+
+def job : List Bytes -> Script Ran := fun (c : List Bytes) => option (scriptPure Ran none) (fun (sp : CmdSpec) => scriptBind ProcResult Ran (procRun sp b"") (fun (r : ProcResult) => scriptPure Ran (ran r))) (cmdSpec c (durationOf 100000000000) 4000 400000)
+
+def show : Text -> Ran -> Script Unit := fun (cap : Text) (r : Ran) => say (option "== {cap}: no result" (fun (p : Prod Nat Text) => "== {cap}: exit {intToText (natToInt (first p))}\n{textSlice (second p) 0 900}") r)
+
+def each : (A : Type 0) -> (A -> Script Unit) -> List A -> Script Unit := fun (A : Type 0) (f : A -> Script Unit) (xs : List A) => fold (fun (x : A) (rest : Script Unit) => scriptBind Unit Unit (f x) (fun (_ : Unit) => rest)) (scriptPure Unit unit) xs
+
+def good : Ran -> Bool := fun (r : Ran) => option false (fun (p : Prod Nat Text) => intEq (natToInt (first p)) 0) r
+def lawGood: Path (List Bool) (map good [some (pair 0 "ok"), some (pair 1 ""), some (pair 125 ""), none]) [true, false, false, false] := refl
+-- Shows a result and tells if it was good.
+def shown : Text -> Ran -> Script Bool := fun (cap : Text) (r : Ran) => scriptBind Unit Bool (show cap r) (fun (_ : Unit) => scriptPure Bool (good r))
+
+-- Does each step, also after a bad one. True when each step was good.
+def every : (A : Type 0) -> (A -> Script Bool) -> List A -> Script Bool := fun (A : Type 0) (f : A -> Script Bool) (xs : List A) => fold (fun (x : A) (rest : Script Bool) => scriptBind Bool Bool (f x) (fun (ok : Bool) => boolIf ok rest (scriptBind Bool Bool rest (fun (_ : Bool) => scriptPure Bool false)))) (scriptPure Bool true) xs
+def inOrder : List (Script Bool) -> Script Bool := every (Script Bool) (fun (s : Script Bool) => s)
+-- The exit code is 1 when a step was not good.
+def ended : Script Bool -> Script ExitCode := fun (s : Script Bool) => scriptBind Bool ExitCode s (fun (ok : Bool) => scriptPure ExitCode (boolIf ok (exitCodeOf 0) (exitCodeOf 1)))
+def steps : (A : Type 0) -> (A -> Script Bool) -> List A -> Script ExitCode := fun (A : Type 0) (f : A -> Script Bool) (xs : List A) => ended (every A f xs)
+
+-- Says x, then gives the Bool: a bad step does not stop the steps after it.
+def spoken : Bool -> Script Bool := fun (ok : Bool) => scriptBind Unit Bool (say "x") (fun (_ : Unit) => scriptPure Bool ok)
+def lawEvery : Path (List (Script Bool)) (map inOrder [[scriptPure Bool true, scriptPure Bool true], [scriptPure Bool false, scriptPure Bool true], [scriptPure Bool true, scriptPure Bool false], nil, [scriptPure Bool false, spoken true]]) [scriptPure Bool true, scriptPure Bool false, scriptPure Bool false, scriptPure Bool true, spoken false] := refl
+def lawEnded : Path (List (Script ExitCode)) (map ended [scriptPure Bool true, scriptPure Bool false]) [scriptPure ExitCode (exitCodeOf 0), scriptPure ExitCode (exitCodeOf 1)] := refl
+
+def lib : Text -> Bytes := fun (rel : Text) => textToBytes "/Users/oobi/Documents/errand-workflow/{rel}"
+def check : Text -> Job := fun (f : Text) => pair f [b"/Users/oobi/.local/bin/langc", b"check", lib f]
+def all : List Job -> Script ExitCode := fun (js : List Job) => steps Job (fun (j : Job) => scriptBind Ran Bool (job (second j)) (shown (first j))) js
+
+def look : Text -> Text -> Job := fun (pat file : Text) => pair pat [b"/Users/oobi/.local/bin/errgrep", textToBytes pat, textToBytes file]
+def errand : Text -> Text := fun (rel : Text) => "/Users/oobi/Documents/errand-lang/{rel}"
+
+def coreFiles : List Job := map check ["flow.lang", "test/flow-laws.lang", "test/three-laws.lang", "sets.lang", "read.lang", "test/read-laws.lang", "test/sets-laws.lang", "prompt.lang", "test/prompt-laws.lang", "types.lang", "test/types-laws.lang", "tier.lang", "test/tier-laws.lang", "runtime.lang", "test/runtime-laws.lang", "narrow.lang", "test/narrow-laws.lang",
+  "check-base.lang", "check-parts.lang", "check-values.lang", "check-steps.lang", "check-agents.lang", "check.lang", "test/check-base-laws.lang", "test/check-read-laws.lang", "test/check-laws.lang", "test/author-laws.lang", "test/check-key-laws.lang", "test/check-type-laws.lang", "test/check-number-laws.lang", "test/check-open-laws.lang", "test/check-shape-laws.lang", "test/check-label-laws.lang", "test/turn-laws.lang", "test/check-fault-laws.lang", "test/check-example-laws.lang", "check-lists.lang",
+  "print.lang", "test/print-laws.lang", "test/print-step-laws.lang", "publish.lang", "test/publish-laws.lang", "test/selftest-laws.lang", "test/selftest-name-laws.lang", "test/selftest-op-laws.lang", "compare/split-laws.lang", "compare/build-laws.lang",
+  "examples/repair-fix-build/flow.lang", "examples/review-no-rust/flow.lang", "examples/depot-check/flow.lang", "test/agents.lang", "test/selftest.lang", "test/ports.lang", "test/calls.lang", "test/lines.lang"]
+def main : Entry := entryOf 4000000 0 (all coreFiles) onInt
+def few : Text -> Text -> Job := fun (pat place : Text) => pair pat [b"/Users/oobi/.local/bin/errgrep", b"-t", b"lang", b"--limit", b"3", b"--max-columns", b"260", textToBytes pat, textToBytes place]
+def probes : List Job := [look "partsOf|nodesOf|nameOf|makerOf" "/Users/oobi/Documents/errand-workflow/read.lang", look " 64( |\\)|$)" "/Users/oobi/Documents/errand-workflow/check.lang", look "^#|^```" "/Users/oobi/Documents/errand-workflow/README.md"]
+def lawProbeFiles : Path (List Job) probes (map (fun (p : Prod Text Text) => pair (first p) [b"/Users/oobi/.local/bin/errgrep", textToBytes (first p), lib (second p)]) [pair "partsOf|nodesOf|nameOf|makerOf" "read.lang", pair " 64( |\\)|$)" "check.lang", pair "^#|^```" "README.md"]) := refl
+def probe : Entry := entryOf 4000000 0 (all probes) onInt

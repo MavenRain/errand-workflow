@@ -1,0 +1,25 @@
+-- Prints whole programs and gives them to node --check. langc run test/print-node.lang main (texts shows the start of each text)
+-- The files stay in build/print. The text is in a function, because the runtime permits return at the top level and node does not.
+import "run.lang" (Ran, onInt, say, job, lib)
+import "mutants.lang" (quietly)
+import "runtime-mutants.lang" (node)
+import "../flow.lang" (Files, Flow, JsText, Name)
+import "../prompt.lang" (filesOf)
+import "../print.lang" (programJs)
+import "../examples/review-no-rust/flow.lang" (flow)
+import "selftest-cases.lang" (stepProgram, valueProgram)
+
+def noFiles : Files := mapEmpty
+def withFile : Files -> Name -> Ran -> Files := fun (fs : Files) (f : Name) (r : Ran) => option fs (fun (p : Prod Nat Text) => boolIf (intEq (natToInt (first p)) 0) (mapInsert fs f (second p)) fs) r
+def reading : Text -> List Name -> (Files -> Script Unit) -> Files -> Script Unit := fun (folder : Text) (fs : List Name) (go : Files -> Script Unit) => fold (fun (f : Name) (rest : Files -> Script Unit) (got : Files) => scriptBind Ran Unit (job [b"/bin/cat", lib "{folder}/{f}"]) (fun (r : Ran) => rest (withFile got f r))) go fs
+def wrapped : JsText -> JsText := fun (t : JsText) => textJoin "" ["const wfMain = async (args, agent, log, phase, parallel, pipeline, workflow, budget) => \{\n", textReplace "export const meta" "const meta" t, "\n};\n"]
+def endOf : Text -> Text := fun (t : Text) => option "no body" (fun (b : Text) => textSlice b 0 1800) (listGet (textSplit "const wfInput = " t) 1)
+-- What an entry does with the text of a program.
+def Use : Type 0 := Text -> JsText -> Script Unit
+def checking : Use := fun (name : Text) (t : JsText) => scriptBind Unit Unit (node "build/print/{name}.js" (wrapped t)) (fun (_ : Unit) => node "build/print/{name}-broken.js" (textConcat (wrapped t) "}"))
+def showing : Use := fun (_ : Text) (t : JsText) => say (endOf t)
+def printed : Use -> Text -> Text -> Flow -> Script Unit := fun (use : Use) (name folder : Text) (p : Flow) => reading folder (filesOf p) (fun (fs : Files) => use name (programJs fs "/ABS/{name}.lang" p)) noFiles
+def programs : Use -> Script Unit := fun (use : Use) => scriptBind Unit Unit (printed use "review-no-rust" "examples/review-no-rust" flow) (fun (_ : Unit) => scriptBind Unit Unit (printed use "selftest" "test" valueProgram) (fun (_ : Unit) => printed use "selftest-steps" "test" stepProgram))
+def ended : Script Unit -> Script ExitCode := fun (s : Script Unit) => scriptBind Unit ExitCode s (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 0))
+def main : Entry := entryOf 16000000 0 (ended (scriptBind Unit Unit (quietly [[b"/bin/mkdir", b"-p", lib "build/print"]]) (fun (_ : Unit) => programs checking))) onInt
+def texts : Entry := entryOf 16000000 0 (ended (programs showing)) onInt

@@ -1,0 +1,107 @@
+-- What a type accepts, joins and is called (design/10-check.md section 3). Nesting deeper than 64 fits nothing and joins to any.
+import "flow.lang" (Flow, Name, Ty, closed, tAny, tEither, tEnum, tList, tMap, tMaybe, tNever, tNull, tNumber, tObj, tText, wfBlank, wfField, wfNode, wfRow, wfWith)
+import "read.lang" (allOf, has, isOn, items, kind, member, names, part, quote, txt)
+
+-- The first row whose condition is true. Only its arm is computed.
+def tyPick : (A : Type 0) -> List (Prod Bool (Unit -> A)) -> (Unit -> A) -> A := fun (A : Type 0) (rows : List (Prod Bool (Unit -> A))) (other : Unit -> A) => fold (fun (r : Prod Bool (Unit -> A)) (rest : Unit -> A) => boolIf (first r) (second r) rest) other rows unit
+def tyIs : Text -> Ty -> Bool := fun (ks : Text) (t : Ty) => member (textSplit " " ks) (kind t)
+def tyBoth : Text -> Ty -> Ty -> Bool := fun (ks : Text) (a b : Ty) => boolAnd (tyIs ks a) (tyIs ks b)
+def tyEnum : Ty -> Bool := fun (t : Ty) => boolAnd (tyIs "text" t) (has t "enum")
+def tyOf : Ty -> Ty := fun (t : Ty) => part t "of"
+def tyMust : Flow -> Bool := fun (f : Flow) => isOn f "must"
+def tyField : Ty -> Name -> Option Flow := fun (t : Ty) (x : Name) => fold (fun (f : Flow) (found : Option Flow) => boolIf (textEq (txt f "name") x) (some f) found) none (items t "fields")
+def fieldNames : Ty -> List Name := fun (t : Ty) => map (fun (f : Flow) => txt f "name") (items t "fields")
+
+-- Equality: about, more and max do not count.
+def tyCore : Json -> Json := fold (fun (again : Json -> Json) (j : Json) => option (option j (fun (xs : List Json) => jsonArray (map again xs)) (jsonAsArray j)) (fun (m : Map Text Json) => jsonObject (mapFold (fun (key : Text) (x : Json) (acc : Map Text Json) => boolIf (member ["about", "more", "max", "hides"] key) acc (mapInsert acc key (again x))) wfBlank m)) (jsonAsObject j)) (fun (j : Json) => j) 64
+def tySame : Ty -> Ty -> Bool := fun (a b : Ty) => textEq (jsonPrint (tyCore a)) (jsonPrint (tyCore b))
+
+-- Null.
+def canBeNull : Ty -> Bool := tyIs "null maybe any"
+def withoutNull : Ty -> Ty := fold (fun (again : Ty -> Ty) (t : Ty) => tyPick Ty [pair (tyIs "maybe" t) (fun (_ : Unit) => again (tyOf t)), pair (tyIs "null" t) (fun (_ : Unit) => tNever)] (fun (_ : Unit) => t)) (fun (t : Ty) => t) 64
+def orNull : Ty -> Ty := fun (t : Ty) => boolIf (canBeNull t) t (boolIf (tyIs "never" t) tNull (tMaybe t))
+
+-- wfFault accepts explicit null on optional fields. Only wfArgs also supplies the absent top-level keys.
+def checkedField : (Ty -> Ty) -> Bool -> Flow -> Flow := fun (inside : Ty -> Ty) (fill : Bool) (f : Flow) => (fun (t : Ty) => wfField (boolOr fill (tyMust f)) (txt f "name") (boolIf (tyMust f) t (orNull t))) (inside (part f "ty"))
+def checkedType : Bool -> Ty -> Ty := fold (fun (again : Bool -> Ty -> Ty) (fill : Bool) (t : Ty) => tyPick Ty [
+  pair (tyIs "object" t) (fun (_ : Unit) => wfWith "fields" (jsonArray (map (checkedField (again false) fill) (items t "fields"))) t),
+  pair (tyIs "either" t) (fun (_ : Unit) => wfWith "items" (jsonArray (map (again false) (items t "items"))) t),
+  pair (tyIs "list map maybe" t) (fun (_ : Unit) => wfWith "of" (again false (tyOf t)) t)
+] (fun (_ : Unit) => t)) (fun (_ : Bool) (_ : Ty) => tAny) 64
+
+-- The field x of an object that is not closed and does not name x: it can be absent and can have any value. The type keeps the name for the complaint.
+def tHidden : Name -> Ty := fun (x : Name) => wfNode "any" [pair "hides" (jsonText x)]
+def tyNoField : Option Flow := none
+def tyPossible : Ty -> Name -> Option Flow := fun (t : Ty) (x : Name) => option (boolIf (isOn t "closed") tyNoField (some (wfField false x (tHidden x)))) (fun (f : Flow) => some f) (tyField t x)
+
+-- WANT, GOT: each field of WANT fits; a closed WANT takes only a closed GOT, and has all its fields.
+def tyFields : (Ty -> Ty -> Bool) -> Ty -> Ty -> Bool := fun (again : Ty -> Ty -> Bool) (w g : Ty) => boolAnd (allOf Flow (fun (f : Flow) => option (boolNot (tyMust f)) (fun (h : Flow) => boolAnd (boolOr (tyMust h) (boolNot (tyMust f))) (again (part f "ty") (part h "ty"))) (tyPossible g (txt f "name"))) (items w "fields")) (boolOr (boolNot (isOn w "closed")) (boolAnd (isOn g "closed") (allOf Name (member (fieldNames w)) (fieldNames g))))
+def accepts : Ty -> Ty -> Bool := fold (fun (again : Ty -> Ty -> Bool) (w g : Ty) => tyPick Bool [
+  pair (boolOr (tyIs "never" g) (tyIs "any" w)) (fun (_ : Unit) => true),
+  pair (tyIs "any" g) (fun (_ : Unit) => false),
+  pair (boolAnd (tyIs "maybe" w) (tyIs "null" g)) (fun (_ : Unit) => true),
+  pair (boolAnd (tyIs "maybe" w) (tyIs "either" g)) (fun (_ : Unit) => allOf Ty (again w) (items g "items")),
+  pair (tyIs "maybe" w) (fun (_ : Unit) => again (withoutNull w) (withoutNull g)),
+  pair (tyIs "null maybe" g) (fun (_ : Unit) => tyBoth "null" w g),
+  pair (tyIs "either" g) (fun (_ : Unit) => allOf Ty (again w) (items g "items")),
+  pair (tyIs "either" w) (fun (_ : Unit) => boolNot (allOf Ty (fun (t : Ty) => boolNot (again t g)) (items w "items"))),
+  pair (tyEnum w) (fun (_ : Unit) => boolAnd (tyEnum g) (allOf Text (member (names w "enum")) (names g "enum"))),
+  pair (tyIs "text" w) (fun (_ : Unit) => tyIs "text phase" g),
+  pair (tyIs "number" w) (fun (_ : Unit) => tyIs "int number" g),
+  pair (tyIs "int bool phase" w) (fun (_ : Unit) => textEq (kind w) (kind g)),
+  pair (boolOr (tyBoth "list" w g) (boolAnd (tyIs "map" w) (tyIs "map table" g))) (fun (_ : Unit) => again (tyOf w) (tyOf g)),
+  pair (tyBoth "object" w g) (fun (_ : Unit) => tyFields again w g)
+] (fun (_ : Unit) => false)) (fun (_ _ : Ty) => false) 64
+
+-- The one rule for same, differ and hasItem. The null of a side has its own rule in check.lang.
+def tyShare : Ty -> Ty -> Bool := fun (a b : Ty) => boolOr (boolOr (accepts a b) (accepts b a)) (boolAnd (boolAnd (tyEnum a) (tyEnum b)) (boolNot (allOf Text (fun (c : Text) => boolNot (member (names a "enum") c)) (names b "enum"))))
+def comparable : Ty -> Ty -> Bool := fun (a b : Ty) => tyShare (withoutNull a) (withoutNull b)
+
+-- Joins: the parts of A first, then what B has more.
+def tyEnums : Ty -> Ty -> Ty := fun (a b : Ty) => tEnum (listAppend (names a "enum") (filter (fun (c : Text) => boolNot (member (names a "enum") c)) (names b "enum")))
+def tyShared : (Ty -> Ty -> Ty) -> Ty -> Flow -> Flow := fun (again : Ty -> Ty -> Ty) (other : Ty) (f : Flow) => option (wfField false (txt f "name") (part f "ty")) (fun (h : Flow) => wfField (boolAnd (tyMust f) (tyMust h)) (txt f "name") (again (part f "ty") (part h "ty"))) (tyPossible other (txt f "name"))
+def tyObjects : (Ty -> Ty -> Ty) -> Ty -> Ty -> Ty := fun (again : Ty -> Ty -> Ty) (a b : Ty) => boolIf (boolAnd (isOn a "closed") (isOn b "closed")) closed (fun (t : Ty) => t) (tObj (listAppend (map (tyShared again b) (items a "fields")) (map (tyShared again a) (filter (fun (f : Flow) => boolNot (member (fieldNames a) (txt f "name"))) (items b "fields")))))
+def tyItems : Ty -> List Ty := fun (t : Ty) => boolIf (tyIs "either" t) (items t "items") [t]
+def tyEithers : Ty -> Ty -> Ty := fun (a b : Ty) => tEither (listAppend (tyItems a) (filter (fun (t : Ty) => allOf Ty (fun (s : Ty) => boolNot (tySame s t)) (tyItems a)) (tyItems b)))
+def joinTy : Ty -> Ty -> Ty := fold (fun (again : Ty -> Ty -> Ty) (a b : Ty) => tyPick Ty [
+  pair (boolOr (tySame a b) (tyIs "never" b)) (fun (_ : Unit) => a),
+  pair (tyIs "never" a) (fun (_ : Unit) => b),
+  pair (boolOr (tyIs "any" a) (tyIs "any" b)) (fun (_ : Unit) => boolIf (has a "hides") a (boolIf (has b "hides") b tAny)),
+  pair (boolOr (tyIs "null maybe" a) (tyIs "null maybe" b)) (fun (_ : Unit) => orNull (again (withoutNull a) (withoutNull b))),
+  pair (boolAnd (tyEnum a) (tyEnum b)) (fun (_ : Unit) => tyEnums a b),
+  pair (tyBoth "text phase" a b) (fun (_ : Unit) => tText),
+  pair (tyBoth "int number" a b) (fun (_ : Unit) => tNumber),
+  pair (tyBoth "list" a b) (fun (_ : Unit) => tList (again (tyOf a) (tyOf b))),
+  pair (tyBoth "map table" a b) (fun (_ : Unit) => tMap (again (tyOf a) (tyOf b))),
+  pair (tyBoth "object" a b) (fun (_ : Unit) => tyObjects again a b)
+] (fun (_ : Unit) => tyEithers a b)) (fun (_ _ : Ty) => tAny) 64
+
+-- Fields, items and words.
+def fieldTy : Ty -> Name -> Option Ty := fun (t : Ty) (x : Name) => boolIf (tyIs "never" t) (some tNever) (map (fun (f : Flow) => boolIf (tyMust f) (part f "ty") (orNull (part f "ty"))) (tyField t x))
+def itemTy : Ty -> Option Ty := fun (t : Ty) => boolIf (tyIs "never" t) (some tNever) (boolIf (tyIs "list" t) (some (tyOf t)) none)
+def choicesOf : Ty -> Option (List Text) := fun (t : Ty) => boolIf (tyEnum t) (some (names t "enum")) none
+
+-- The name of a type in a complaint.
+def tyWords : List (Prod Text Text) := [pair "text" "text", pair "int" "a whole number", pair "number" "a number", pair "bool" "true or false", pair "null" "null", pair "any" "any value", pair "phase" "a phase title", pair "list" "a list", pair "map" "a map", pair "table" "a table", pair "object" "an object", pair "helper" "a helper"]
+def tyWord : Name -> Text := fun (k : Name) => fold (fun (r : Prod Text Text) (rest : Text) => boolIf (textEq (first r) k) (second r) rest) "an unknown value" tyWords
+def tyFirst : List Text -> List Text := fun (cs : List Text) => bind [0, 1, 2, 3, 4, 5] (fun (n : Nat) => option nil (fun (c : Text) => ([c])) (listGet cs n))
+def tyChoices : List Text -> Text := fun (cs : List Text) => boolIf (intLt 1 (natToInt (listLen cs))) "one of {textJoin ", " (tyFirst cs)}{boolIf (intLt 6 (natToInt (listLen cs))) ", ..." ""}" (textJoin "" (map quote cs))
+def typeName : Ty -> Text := fold (fun (again : Ty -> Text) (t : Ty) => tyPick Text [
+  pair (tyEnum t) (fun (_ : Unit) => tyChoices (names t "enum")),
+  pair (tyIs "maybe" t) (fun (_ : Unit) => "{again (tyOf t)} or null"),
+  pair (tyIs "either" t) (fun (_ : Unit) => textJoin " or " (map again (items t "items")))
+] (fun (_ : Unit) => tyWord (kind t))) (fun (_ : Ty) => "a deep type") 64
+
+-- Why the value E of the type GOT does not fit WANT: the first field or item that does not fit.
+def tyLeaf : Text -> Ty -> Ty -> Text := fun (e : Text) (w g : Ty) => "{e} is {typeName g}, but {typeName w} is necessary"
+def tyFieldWhy : (Text -> Ty -> Ty -> Text) -> Text -> Ty -> Flow -> List Text := fun (again : Text -> Ty -> Ty -> Text) (e : Text) (g : Ty) (f : Flow) => (fun (x : Name) => option (boolIf (tyMust f) ["{e} is an object without the field {x}, which is necessary"] nil) (fun (h : Flow) => tyPick (List Text) [
+  pair (boolAnd (tyMust f) (has (part h "ty") "hides")) (fun (_ : Unit) => (["{e} is an object without the field {x}, which is necessary"])),
+  pair (boolAnd (tyMust f) (boolNot (tyMust h))) (fun (_ : Unit) => (["{e} is an object, but its field {x} can be absent, and {x} is necessary"])),
+  pair (accepts (part f "ty") (part h "ty")) (fun (_ : Unit) => nil),
+  pair (has (part h "ty") "hides") (fun (_ : Unit) => (["{e} is an object, but its field {x} can be any value, because its type is not closed and does not name {x}; name {x} in that type, or write closed around it"]))
+] (fun (_ : Unit) => ([again "{e}.{x}" (part f "ty") (part h "ty")]))) (tyPossible g x)) (txt f "name")
+def tyClosedWhy : Text -> Ty -> Ty -> List Text := fun (e : Text) (w g : Ty) => boolIf (isOn w "closed") (listAppend (map (fun (x : Name) => "{e} is an object with the field {x}, which is not permitted here") (filter (fun (x : Name) => boolNot (member (fieldNames w) x)) (fieldNames g))) (boolIf (isOn g "closed") nil ["{e} is an object that can have more fields than its type names, and that is not permitted here; write closed around its type"])) nil
+def tyWhy : Text -> Ty -> Ty -> Text := fold (fun (again : Text -> Ty -> Ty -> Text) (e : Text) (w g : Ty) => (fun (a b : Ty) => option (tyLeaf e w g) (fun (t : Text) => t) (listGet (tyPick (List Text) [
+  pair (tyBoth "object" a b) (fun (_ : Unit) => listAppend (bind (items a "fields") (tyFieldWhy again e b)) (tyClosedWhy e a b)),
+  pair (tyBoth "list map table" a b) (fun (_ : Unit) => boolIf (boolOr (boolNot (textEq (kind a) (kind b))) (accepts (tyOf a) (tyOf b))) nil [again "an item of {e}" (tyOf a) (tyOf b)])
+] (fun (_ : Unit) => nil)) 0)) (withoutNull w) (withoutNull g)) tyLeaf 64

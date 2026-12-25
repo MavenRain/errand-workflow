@@ -1,0 +1,58 @@
+-- Changes one word of the comparison tool for each law and tells if this law fails: langc run test/compare-mutants.lang main
+-- Entry laws: each law alone, PASS or FAIL. The copies are in build/mutant-compare.
+import "run.lang" (Ran, onInt, say, job, good, every, lib)
+import "mutants.lang" (Mutant, quietly, told, tidy)
+import "../compare/compare.lang" (readText, writeText)
+
+def inFile : Text -> Text -> Text -> Text -> Mutant := fun (file l old new : Text) => pair (pair file l) (pair old new)
+
+def place : Text := "/Users/oobi/Documents/errand-workflow/build/mutant-compare"
+
+def fresh : Script Unit := quietly [[b"/bin/mkdir", b"-p", textToBytes place], [b"/bin/cp", lib "compare/split.lang", lib "compare/harness.lang", lib "compare/build.lang", lib "compare/split-laws.lang", lib "compare/build-laws.lang", textToBytes place]]
+
+def checkOf : Text -> Script Ran := fun (name : Text) => job [b"/Users/oobi/.local/bin/langc", b"check", textToBytes "{place}/{name}.lang"]
+
+-- Does the first step, then gives the verdict of the second.
+def then1 : Script Unit -> Script Bool -> Script Bool := fun (x : Script Unit) (y : Script Bool) => scriptBind Unit Bool x (fun (_ : Unit) => y)
+
+def try1 : Mutant -> Script Bool := fun (m : Mutant) => then1 fresh (then1 (quietly [[b"/Users/oobi/.cargo/bin/sd", b"-F", textToBytes (first (second m)), textToBytes (second (second m)), textToBytes "{place}/{first (first m)}.lang"]]) (scriptBind Ran Bool (checkOf (boolIf (textEq (first (first m)) "harness") "build-laws" "{first (first m)}-laws")) (told (second (first m)))))
+
+def mutants : List Mutant := [
+  inFile "split" "lawForms" "oneOf \" \\t\\r\"" "oneOf \"\\t\\r\"",
+  inFile "split" "lawNested" "(intEq depth 1)" "(intLt depth 3)",
+  inFile "split" "lawQuotes" "(literal \"\\\\\") anyChar" "(literal \"\\\\\") (literal \"\\\\\")",
+  inFile "split" "lawComments" ":= or lineComment blockComment" ":= lineComment",
+  inFile "split" "lawFaults" "option (refused noStop)" "option (refused noEnd)",
+  inFile "split" "lawPlain" "\{foundValue h}const" "const",
+  inFile "build" "lawAccepts" "\"name\", \"args\", \"replies\"" "\"name\", \"replies\"",
+  inFile "build" "lawRefuses" "are not a list" "are no list",
+  inFile "build" "lawExpect" "\"original\", \"port\"]" "\"original\"]",
+  inFile "build" "lawExpect" "(intEq (natToInt (listLen (fields m))) 4)" "(intLt 3 (natToInt (listLen (fields m))))",
+  inFile "build" "lawWant" "intLt n 0" "intLt n (intNeg 5)",
+  inFile "build" "lawParts" "\{b}\\n} };" "\{b}} };",
+  inFile "build" "lawCompose" "inl \"\{c}\\n\{d}\"" "inl \"\{d}\\n\{c}\"",
+  inFile "build" "lawAlone" "checked aloneRule" "checked pairRule",
+  inFile "harness" "lawDiffScan" "at < short" "at <= short",
+  inFile "build" "lawStart" "asFunction \"pairScript\"" "asFunction \"pairScripts\"",
+  inFile "build" "lawStart" "report, judge," "report,",
+  inFile "build" "lawSwap" "(intEq n 1)" "(intLt n 3)"
+]
+
+-- The exit code is 1 when a law was not seen to fail.
+def main : Entry := entryOf 4000000 0 (tidy (textToBytes place) (every Mutant try1 mutants)) onInt
+
+-- One probe file for each law: the text above the first law, the helpers between the laws, and this law.
+def result : Text -> Ran -> Text := fun (name : Text) (r : Ran) => option "{name}: no result" (fun (p : Prod Nat Text) => boolIf (intEq (natToInt (first p)) 0) "PASS {name}" "FAIL {name}: {textReplace place "" (textSlice (second p) 0 330)}") r
+
+def isLaw : Text -> Bool := fun (d : Text) => textStartsWith "law" d
+
+def notThis : Text -> Text -> Bool := fun (one d : Text) => boolOr (boolNot (isLaw d)) (textEq one d)
+
+def nameOf : Text -> Text := fun (d : Text) => option "?" (fun (n : Text) => n) (listGet (textSplit " " d) 0)
+
+-- A probe file that was not written is bad: langc would check the one before it.
+def tryLaw : List Text -> Text -> Script Bool := fun (all : List Text) (one : Text) => scriptBind Bool Bool (writeText "{place}/probe.lang" (textJoin "\ndef " (filter (notThis one) all))) (fun (ok : Bool) => scriptBind Ran Bool (checkOf "probe") (fun (r : Ran) => then1 (say (result (nameOf one) r)) (scriptPure Bool (boolAnd ok (good r)))))
+
+def lawsIn : Text -> Script Bool := fun (name : Text) => scriptBind (Option Text) Bool (readText "{place}/{name}.lang") (option (then1 (say "no file {name}") (scriptPure Bool false)) (fun (t : Text) => (fun (all : List Text) => every Text (tryLaw all) (filter isLaw all)) (textSplit "\ndef " t)))
+
+def laws : Entry := entryOf 8000000 0 (tidy (textToBytes place) (then1 fresh (every Text lawsIn ["split-laws", "build-laws"]))) onInt

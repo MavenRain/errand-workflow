@@ -1,0 +1,12 @@
+-- The complaints about the example review-no-rust with its real files. langc run test/check-example.lang main
+-- check-example-depot.lang and check-example-repair.lang do the same for the other two examples.
+import "../flow.lang" (Complaint, Files, Flow, Name)
+import "../check.lang" (complaints)
+import "../prompt.lang" (filesOf)
+import "../publish.lang" (onInt, pubFiles, tell)
+import "../examples/review-no-rust/flow.lang" (flow)
+
+-- Exit 1 when there is a complaint.
+def shown : List Complaint -> Script ExitCode := fun (cs : List Complaint) => tell "complaints: {intToText (natToInt (listLen cs))}\n{textJoin "\n" cs}" (boolIf (intLt 0 (natToInt (listLen cs))) (exitCodeOf 1) (exitCodeOf 0))
+def example : Name -> Flow -> Script ExitCode := fun (n : Name) (f : Flow) => pubFiles "/Users/oobi/Documents/errand-workflow/examples/{n}/flow.lang" (filesOf f) (fun (fs : Files) => shown (complaints fs f))
+def main : Entry := entryOf 4000000 0 (example "review-no-rust" flow) onInt

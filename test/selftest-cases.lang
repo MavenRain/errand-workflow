@@ -1,0 +1,167 @@
+-- Self-test of the library in the real Workflow runtime, without agents (design/30-publish.md section 3).
+-- langc run /ABS/test/selftest.lang main                               writes selftest.js: the values
+-- langc run /ABS/test/selftest.lang steps /ABS/test/selftest-steps.js  writes the steps; without the path it replaces selftest.js
+-- langc run /ABS/test/selftest-cases.lang count                        prints how many cases each program has
+-- A run is good only when `failed` has exactly the case `wrong on purpose` and `count` is the printed number.
+import "../flow.lang" (Flow, Name, Ty, add, allTrue, anyTrue, append, branch, budgetLeft, budgetSpent, budgetTotal, call, choose, clip, clipMark, clipTail, countBy, countOf, differ, divUp, done, drop, each, eachDo, every, fanOut, file, fill, findIn, firstOf, flag, flatEach, ge, get, given, gt, hasCount, hasItem, hasText, helper, inTurn, isNot, itemAt, joinWith, json, jsonWide, keep, keepIf, lastOf, le, listOf, lit, log, look, lower, lt, mapOf, maxOf, minOf, modOf, mul, need, noArgs, noValue, notNull, num, obj, opt, orElse, own, par, pipe, put, rounds, rowsOf, same, say, set, shards, slice, someOf, sortBy, sortDown, splitOn, spread, stage, startPhase, stop, sub, sumOf, tInt, tList, tMaybe, tObj, tText, table, take, title, trim, trust, uniqueBy, v, val, when, whenElse, workflow)
+import "run.lang" (onInt)
+
+def Case : Type 0 := Flow
+def testCase : Name -> Flow -> Text -> Case := fun (n : Name) (e : Flow) (want : Text) => obj [put "name" (lit n), put "got" (json e), put "want" (lit want)]
+def control : Name := "wrong on purpose"
+def judge : List Flow -> List Case -> List Flow := fun (before : List Flow) (cs : List Case) => listAppend before [
+  val "cases" (listOf cs),
+  val "failed" (keepIf "c" (v "cases") (differ (v "c.got") (v "c.want"))),
+  done (obj [put "count" (countOf (v "cases")), own "failed"])]
+
+-- Inputs. A lit has a type with one value, so trust gives most of them a wide type.
+def tRow : Ty := tObj [need "id" tText, need "n" tInt, opt "note" tText]
+def word : Text -> Flow := fun (t : Text) => trust tText (lit t)
+def rowOf : Text -> Int -> Flow := fun (id : Text) (n : Int) => obj [put "id" (lit id), put "n" (num n)]
+def ints : List Int -> Flow := fun (ns : List Int) => listOf (map num ns)
+def texts : List Text -> Flow := fun (ts : List Text) => trust (tList tText) (listOf (map lit ts))
+def inputs : List Flow := [
+  val "s" (word "abc"),
+  val "hard" (word "q\"b\\s\nn\u{2028}e"),
+  val "three" (num 3),
+  keep "none" (tMaybe tText) noValue,
+  val "r" (trust (tObj [opt "note" tText]) (obj nil)),
+  val "nums" (ints [10, 9, 1]),
+  val "words" (texts ["9", "10", "b", "a"]),
+  val "empty" (texts nil),
+  val "rows" (trust (tList tRow) (listOf [rowOf "b" 2, rowOf "a" 10, rowOf "c" 2, rowOf "b" 9])),
+  val "one" (trust tRow (rowOf "a" 2)),
+  val "byId" (mapOf "x i" (v "rows") (v "x.id") (v "i")),
+  val "key" (word "constructor"),
+  val "found" (findIn "x" (v "nums") (lt (v "x") (num 10))),
+  val "total" budgetTotal,
+  val "left" budgetLeft]
+def answers : Flow := table [put "abc" (lit "yes"), put "x" (lit "no")]
+
+def valueCases : List Case := [
+  testCase "text with quotes, a backslash, a line break and U+2028" (v "hard") "\"q\\\"b\\\\s\\nn\u{2028}e\"",
+  testCase "numbers" (ints [3, intNeg 1, 0]) "[3,-1,0]",
+  testCase "flags" (listOf [flag true, flag false]) "[true,false]",
+  testCase "null" noValue "null",
+  testCase "path" (v "one.id") "\"a\"",
+  testCase "get" (get "id" (obj [put "id" (v "s")])) "\"abc\"",
+  testCase "say" (listOf [say "[[s]]:[[three]]", say "[[three]]", say "n[[one.n]]"]) "[\"abc:3\",\"3\",\"n2\"]",
+  testCase "fill" (listOf [fill "N: [[k]]!" [put "k" (add (v "three") (num 1))], fill "[[k]]" [put "k" (choose (given "none") (lit "a") (lit "b"))]]) "[\"N: 4!\",\"b\"]",
+  testCase "file" (file "selftest.txt" [put "who" (v "s"), put "n" (v "three")]) "\"Hello abc, `code` $\{x} \{y} 'q' \\\"w\\\" \\\\n\\n\\n3 of 3 ]]\"",
+  testCase "record keeps the key order" (obj [put "z" (num 1), spread (v "one"), put "id" (lit "new"), put "a-b" (num 2), put "none" (v "none")]) "\{\"z\":1,\"id\":\"new\",\"n\":2,\"a-b\":2,\"none\":null}",
+  testCase "record, a missing field is null and its key stays" (obj [put "note" (v "r.note"), put "k" (num 1)]) "\{\"note\":null,\"k\":1}",
+  testCase "record, a spread adds no key for a missing field" (obj [spread (v "r"), put "k" (num 1)]) "\{\"k\":1}",
+  testCase "record, a key two times has its first place and its last value" (obj [put "id" (num 1), spread (v "one"), put "id" (num 2)]) "\{\"id\":2,\"n\":2}",
+  testCase "look in a table" (listOf [look answers (v "s"), look answers (v "key")]) "[\"yes\",null]",
+  testCase "look in a map" (listOf [look (v "byId") (v "one.id"), look (v "byId") (v "s"), look (v "byId") (v "key")]) "[1,null,null]",
+  testCase "mapOf, the last one wins" (v "byId") "\{\"b\":3,\"a\":1,\"c\":2}",
+  testCase "rowsOf" (rowsOf (v "byId")) "[\{\"key\":\"b\",\"value\":3},\{\"key\":\"a\",\"value\":1},\{\"key\":\"c\",\"value\":2}]",
+  testCase "rowsOf, whole numbers come first" (each "row" (rowsOf (mapOf "t" (texts ["x", "2", "1"]) (v "t") (v "t"))) (v "row.key")) "[\"1\",\"2\",\"x\"]",
+  testCase "itemAt" (listOf [itemAt (v "nums") (num 0), itemAt (v "nums") (num (intNeg 1)), itemAt (v "nums") (num 3), itemAt (v "nums") (num (intNeg 4)), firstOf (v "nums"), lastOf (v "nums")]) "[10,1,null,null,10,1]",
+  testCase "firstOf the empty list" (firstOf (v "empty")) "null",
+  testCase "compare numbers" (listOf [lt (v "three") (num 3), le (v "three") (num 3), gt (v "three") (num 2), ge (v "three") (num 4), same (v "three") (num 3), differ (v "three") (num 3)]) "[false,true,true,false,true,false]",
+  testCase "compare texts" (listOf [same (v "s") (lit "abc"), differ (v "s") (lit "abd")]) "[true,true]",
+  testCase "arithmetic" (listOf [sub (num 10) (sub (num 5) (num 2)), sub (sub (num 10) (num 5)) (num 2), mul (add (num 1) (num 2)) (num 4), add (num 1) (mul (num 2) (num 4)), sub (num 10) (add (num 1) (num 2))]) "[7,3,12,9,7]",
+  testCase "addition keeps the right operand together" (listOf [add (num 9007199254740991) (sub (num 2) (num 2)), sumOf "x i" (ints [9007199254740991, 2]) (sub (v "x") (mul (v "i") (num 2)))]) "[9007199254740991,9007199254740991]",
+  testCase "minOf, maxOf" (listOf [minOf (v "three") (num 5), maxOf (v "three") (num 5)]) "[3,5]",
+  testCase "logic" (listOf [allTrue nil, anyTrue nil, allTrue [flag true, flag false], anyTrue [flag true, flag false], allTrue [anyTrue [flag true, flag false], isNot (flag false)], isNot (allTrue [flag true, flag false])]) "[true,false,false,true,true,true]",
+  testCase "given" (listOf [given "none", given "r.note", given "found", isNot (given "none"), isNot (given "found")]) "[false,false,true,true,false]",
+  testCase "choose" (listOf [choose (gt (v "three") (num 2)) (lit "yes") (lit "no"), choose (gt (v "three") (num 3)) (lit "yes") (lit "no")]) "[\"yes\",\"no\"]",
+  testCase "orElse" (listOf [orElse (v "none") (lit "d"), orElse (v "r.note") (lit "d"), orElse (orElse (v "none") (v "r.note")) (lit "e")]) "[\"d\",\"d\",\"e\"]",
+  testCase "divUp, modOf" (listOf [divUp (num 7) 3, divUp (num 6) 3, divUp (num 0) 3, divUp (add (num 1) (num 3)) 3, modOf (num 7) 3, modOf (add (num 4) (num 4)) 3]) "[3,2,0,2,1,2]",
+  testCase "each" (listOf [each "x" (v "nums") (add (v "x") (num 1)), each "x i" (v "nums") (mul (v "x") (v "i"))]) "[[11,10,2],[0,9,2]]",
+  testCase "each gives records" (each "x" (v "rows") (obj [own "x.id"])) "[\{\"id\":\"b\"},\{\"id\":\"a\"},\{\"id\":\"c\"},\{\"id\":\"b\"}]",
+  testCase "flatEach" (flatEach "x i" (v "nums") (listOf [v "x", v "i"])) "[10,0,9,1,1,2]",
+  testCase "keepIf" (listOf [keepIf "x" (v "nums") (gt (v "x") (num 1)), keepIf "x i" (v "nums") (gt (v "i") (num 1))]) "[[10,9],[1]]",
+  testCase "someOf, every" (listOf [someOf "x" (v "nums") (gt (v "x") (num 9)), every "x" (v "nums") (gt (v "x") (num 9)), someOf "x" (v "empty") (same (v "x") (lit "a")), every "x" (v "empty") (same (v "x") (lit "a"))]) "[true,false,false,true]",
+  testCase "findIn" (listOf [findIn "x" (v "nums") (lt (v "x") (num 10)), findIn "x" (v "nums") (gt (v "x") (num 10))]) "[9,null]",
+  testCase "sort of numbers, 9 before 10" (sortBy "x" (v "nums") (v "x")) "[1,9,10]",
+  testCase "sort of texts, 10 before 9" (sortBy "x" (v "words") (v "x")) "[\"10\",\"9\",\"a\",\"b\"]",
+  testCase "sort keeps the order of equal keys" (each "y" (sortBy "x" (v "rows") (v "x.n")) (say "[[y.id]][[y.n]]")) "[\"b2\",\"c2\",\"b9\",\"a10\"]",
+  testCase "sortDown keeps the order of equal keys" (each "y" (sortDown "x" (v "rows") (v "x.n")) (say "[[y.id]][[y.n]]")) "[\"a10\",\"b9\",\"b2\",\"c2\"]",
+  testCase "sort does not change its input" (v "nums") "[10,9,1]",
+  testCase "uniqueBy keeps the first one" (each "y" (uniqueBy "x" (v "rows") (v "x.id")) (v "y.n")) "[2,10,2]",
+  testCase "uniqueBy keeps the first item whose key is no number" (uniqueBy "x" (v "words") (sub (trust tInt (v "x")) (num 0))) "[\"9\",\"10\",\"b\"]",
+  testCase "sumOf" (listOf [sumOf "x" (v "nums") (v "x"), sumOf "x" (take 0 (v "nums")) (v "x")]) "[20,0]",
+  testCase "countBy" (countBy "x" (v "rows") (v "x.id")) "\{\"b\":2,\"a\":1,\"c\":1}",
+  testCase "countBy accepts object names as keys" (countBy "x" (texts ["constructor", "__proto__", "constructor"]) (v "x")) "\{\"constructor\":2,\"__proto__\":1}",
+  testCase "eachDo" (eachDo "x i" (v "nums") [when (gt (v "x") (num 9)) [done (num 0)], val "y" (add (v "x") (v "i")), done (v "y")]) "[0,10,3]",
+  testCase "notNull" (notNull (listOf [v "none", v "s"])) "[\"abc\"]",
+  testCase "countOf" (listOf [countOf (v "nums"), countOf (v "s"), countOf (v "empty")]) "[3,3,0]",
+  testCase "slice, take, drop" (listOf [slice (num 1) (num 2) (v "nums"), slice (num 1) noValue (v "nums"), take 2 (v "nums"), drop 2 (v "nums"), take 0 (v "nums"), drop 5 (v "nums")]) "[[9],[9,1],[10,9],[1],[],[]]",
+  testCase "append" (append (v "nums") (ints [4])) "[10,9,1,4]",
+  testCase "hasItem" (listOf [hasItem (v "words") (lit "a"), hasItem (v "words") (v "s")]) "[true,false]",
+  testCase "shards" (shards (num 2) (v "words")) "[[\"9\",\"b\"],[\"10\",\"a\"]]",
+  testCase "shards with 0 lanes" (shards (trust tInt (num 0)) (v "words")) "[[\"9\",\"10\",\"b\",\"a\"]]",
+  testCase "shards, 2.5 lanes count as 2 and no number counts as 1" (listOf [shards (trust tInt (lit "2.5")) (v "words"), shards (trust tInt (v "s")) (v "words")]) "[[[\"9\",\"b\"],[\"10\",\"a\"]],[[\"9\",\"10\",\"b\",\"a\"]]]",
+  testCase "shards with more lanes than items" (shards (num 9) (take 2 (v "words"))) "[[\"9\"],[\"10\"]]",
+  testCase "shards of the empty list" (shards (num 3) (v "empty")) "[]",
+  testCase "joinWith" (listOf [joinWith ", " (v "words"), joinWith ", " (v "empty")]) "[\"9, 10, b, a\",\"\"]",
+  testCase "splitOn" (splitOn "b" (v "s")) "[\"a\",\"c\"]",
+  testCase "json, a missing field is null and its key stays" (json (obj [put "n" (v "three"), put "note" (v "r.note")])) "\"\{\\\"n\\\":3,\\\"note\\\":null}\"",
+  testCase "jsonWide" (jsonWide 2 (obj [put "n" (v "three")])) "\"\{\\n  \\\"n\\\": 3\\n}\"",
+  testCase "json of a missing field" (listOf [json (v "r.note"), jsonWide 1 (v "r.note"), clip 2 (json (v "r.note"))]) "[\"null\",\"null\",\"nu\"]",
+  testCase "clip" (listOf [clip 2 (v "s"), clip 3 (v "s"), clip 9 (v "s"), clip 0 (v "s")]) "[\"ab\",\"abc\",\"abc\",\"\"]",
+  testCase "clipTail" (listOf [clipTail 2 (v "s"), clipTail 3 (v "s"), clipTail 9 (v "s"), clipTail 0 (v "s")]) "[\"bc\",\"abc\",\"abc\",\"\"]",
+  testCase "clipMark" (listOf [clipMark 2 "+" (v "s"), clipMark 3 "+" (v "s")]) "[\"ab+\",\"abc\"]",
+  testCase "lower, trim" (listOf [lower (word "AbC"), trim (word " a b ")]) "[\"abc\",\"a b\"]",
+  testCase "hasText" (listOf [hasText "bc" (v "s"), hasText "x" (v "s")]) "[true,false]",
+  testCase "hasCount" (each "t" (texts ["3 wrong", "0 wrong", "10 wrong", "wrong"]) (hasCount "wrong" (v "t"))) "[true,false,true,false]",
+  testCase "hasCount with a point" (each "t" (texts ["2 a.b", "2 axb"]) (hasCount "a.b" (v "t"))) "[true,false]",
+  testCase "budget" (listOf [ge budgetSpent (num 0), same (given "total") (given "left")]) "[true,true]",
+  testCase "run" (obj [own "run.agents", own "run.dead", own "run.dropped"]) "\{\"agents\":0,\"dead\":[],\"dropped\":[]}",
+  testCase control (v "s") "\"abd\""]
+def valueProgram : Flow := workflow "selftest" "Self-test of errand-workflow: values" nil noArgs (judge inputs valueCases)
+
+def stepInputs : List Flow := [
+  startPhase "Steps",
+  val "three" (num 3),
+  keep "none" (tMaybe tText) noValue,
+  val "few" (ints [1, 2, 3]),
+  log (say "[[three]] inputs"),
+  par [
+    branch "pa" [done (v "three")],
+    branch "pb" [done noValue],
+    branch "early" [when (gt (v "three") (num 2)) [done (lit "early")], done (lit "late")]],
+  fanOut "most" "x i" 7 (ints [1, 2, 3, 4, 5, 6, 7, 8, 9]) [done (add (v "x") (v "i"))],
+  pipe "gone" "x i" 5 (v "few") [stage "a" [when (same (v "x") (num 2)) [done noValue], done (mul (v "x") (num 10))], stage "b" [done (add (v "a") (v "i"))]],
+  pipe "lost" "x" 5 (trust (tList (tObj [opt "note" tText])) (listOf [obj [put "note" (lit "k")], obj nil])) [stage "a" [done (v "x.note")], stage "b" [done (say "got [[a]]")]],
+  helper "above" [need "n" tInt] [rounds "r" 5 [when (gt (mul (v "r") (v "r")) (v "n")) [done (v "r")]], done noValue],
+  call "four" "above" [num 10],
+  call "nothing" "above" [num 99],
+  keep "sum" tInt (num 0),
+  rounds "r" 5 [set "sum" (add (v "sum") (v "r")), when (ge (v "r") (v "three")) [stop]],
+  keep "list" (tList tInt) (listOf nil),
+  rounds "r" 3 [set "list" (append (v "list") (listOf [v "r"]))],
+  keep "arm" tText (lit "none"),
+  whenElse (lt (v "three") (num 2)) [set "arm" (lit "then")] [set "arm" (lit "other")],
+  keep "turned" tInt (num 0),
+  inTurn "turns" "t" 3 (ints [1, 2, 3, 4]) [set "turned" (add (v "turned") (v "t"))],
+  keep "places" (tList tInt) (listOf nil),
+  inTurn "indexes" "t at" 5 (ints [7, 8, 9]) [set "places" (append (v "places") (listOf [v "at"]))],
+  keep "until" tInt (num 0),
+  inTurn "halt" "t" 5 (ints [1, 2, 3]) [when (same (v "t") (num 2)) [stop], set "until" (add (v "until") (v "t"))],
+  helper "over" [need "n" tInt] [inTurn "search" "t" 5 (ints [1, 2, 3]) [when (gt (v "t") (v "n")) [done (v "t")]], done noValue],
+  call "two" "over" [num 1],
+  call "beyond" "over" [num 3]]
+def stepCases : List Case := [
+  testCase "par, one branch gives null" (obj [own "pa", own "pb"]) "\{\"pa\":3,\"pb\":null}",
+  testCase "early done in a branch" (v "early") "\"early\"",
+  testCase "fanOut with 9 items and cap 7" (v "most") "[1,3,5,7,9,11,13]",
+  testCase "run.dropped" (v "run.dropped") "[\"most: 2 of 9 items are over the cap of 7 and were not started\",\"turns: 1 of 4 items are over the cap of 3 and were not started\"]",
+  testCase "pipe, a first stage gives null" (v "gone") "[10,null,32]",
+  testCase "pipe, a first stage gives a missing field" (v "lost") "[\"got k\",null]",
+  testCase "helper with done in rounds" (listOf [v "four", v "nothing"]) "[4,null]",
+  testCase "rounds with stop" (v "sum") "6",
+  testCase "rounds to the cap" (v "list") "[1,2,3]",
+  testCase "whenElse" (v "arm") "\"other\"",
+  testCase "inTurn with 4 items and cap 3" (v "turned") "6",
+  testCase "inTurn with an index" (v "places") "[0,1,2]",
+  testCase "inTurn with stop" (v "until") "1",
+  testCase "inTurn with done in a helper" (listOf [v "two", v "beyond"]) "[2,null]",
+  testCase "eachDo with whenElse" (eachDo "x" (v "few") [whenElse (same (modOf (v "x") 2) (num 0)) [done (lit "even")] [done (lit "odd")]]) "[\"odd\",\"even\",\"odd\"]",
+  testCase control (v "three") "4"]
+def stepProgram : Flow := workflow "selftest-steps" "Self-test of errand-workflow: steps" [title "Steps" ""] noArgs (judge stepInputs stepCases)
+
+def countText : Text := "selftest {intToText (natToInt (listLen valueCases))}, selftest-steps {intToText (natToInt (listLen stepCases))}"
+def count : Entry := entryOf 4000000 0 (scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{countText}\n")) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (exitCodeOf 0))) onInt

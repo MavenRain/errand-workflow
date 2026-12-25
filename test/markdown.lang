@@ -1,0 +1,52 @@
+-- The pure part of readme.lang: the code blocks and the example tables of a README, and one program for each example.
+import "steps.lang" (firstLine, lastOfTexts)
+
+def Markdown : Type 0 := Text
+def FileName : Type 0 := Text
+-- The name after the fence word, and the lines.
+def Block : Type 0 := Prod FileName Text
+
+def textAt : Text -> Text -> Nat -> Text := fun (by t : Text) (n : Nat) => option "" (fun (x : Text) => x) (listGet (textSplit by t) n)
+def after : Nat -> Text -> Text := fun (n : Nat) (t : Text) => textSlice t n (textLen t)
+-- A closing fence has the line end after it, a fence that opens a block has a word there.
+def pieces : Markdown -> List Text := fun (t : Markdown) => textSplit "\n```" "\n\n{t}"
+def opens : Text -> Bool := fun (s : Text) => boolNot (boolOr (textEq s "") (textStartsWith "\n" s))
+def blockOf : Text -> Block := fun (s : Text) => (fun (head : Text) => pair (textAt " " head 1) (after (textLen "{head}\n") "{s}\n")) (firstLine s)
+def blocksOf : Markdown -> List Block := fun (t : Markdown) => map blockOf (filter opens (pieces t))
+def allNamed : Markdown -> Bool := fun (t : Markdown) => (fun (n : Int) => intEq (natToInt (listLen (pieces t))) (intAdd 1 (intAdd n n))) (natToInt (listLen (filter (fun (b : Block) => boolNot (textEq (first b) "")) (blocksOf t))))
+def ending : FileName -> Text := fun (f : FileName) => lastOfTexts (textSplit "." f)
+
+-- The first cell of the head row gives the kind of the examples. Tables with another head have no examples.
+def Heading : Type 0 := Text
+def stepTable : Heading := "Step"
+def programTable : Heading := "Program"
+def typeTable : Heading := "Type"
+def valueTable : Heading := "Value"
+def headings : List Heading := [stepTable, programTable, typeTable, valueTable]
+def Example : Type 0 := Prod Heading Text
+-- The words of the first cell, and the examples in backticks of the second one.
+def Row : Type 0 := Prod Text (List Example)
+
+def isCode : Text -> Bool := fun (s : Text) => boolNot (textEq "" (textReplace "|" "" (textReplace ";" "" (textReplace " " "" s))))
+def rowOf : Heading -> Text -> Row := fun (h : Heading) (line : Text) => pair (after 2 (textAt " | " line 0)) (map (fun (e : Text) => pair h e) (filter isCode (textSplit "`" (textAt " | " line 1))))
+def isRow : Heading -> Text -> Bool := fun (h : Heading) (line : Text) => boolAnd (textStartsWith "| " line) (boolNot (textStartsWith "| {h} |" line))
+def joined : List (List Row) -> List Row := fun (rs : List (List Row)) => fold (fun (r rest : List Row) => listAppend r rest) nil rs
+def tableRows : Text -> List Row := fun (part : Text) => joined (map (fun (h : Heading) => map (rowOf h) (filter (isRow h) (textSplit "\n" part))) (filter (fun (h : Heading) => textStartsWith "| {h} |" part) headings))
+def rowsOf : Markdown -> List Row := fun (t : Markdown) => joined (map tableRows (textSplit "\n\n" t))
+
+def inProgram : Text -> Text := fun (steps : Text) => "workflow \"row\" \"one row\" [title \"Find\" \"one agent\"] tArgs [{steps}]"
+def programOf : Example -> Text := fun (x : Example) => (fun (h e : Text) =>
+  boolIf (textEq h programTable) e (inProgram (
+  boolIf (textEq h typeTable) "val \"x\" (trust ({e}) (v \"args\")), done noValue" (
+  boolIf (textEq h valueTable) "val \"x\" ({e}), done noValue" (
+  boolIf (textStartsWith "done " e) e "{e}, done noValue"))))) (first x) (second x)
+
+-- The text without the lines that start with these words.
+def dropLines : Text -> Text -> Text := fun (start t : Text) => textJoin "\n" (filter (fun (l : Text) => boolNot (textStartsWith start l)) (textSplit "\n" t))
+
+-- The words of flow.lang for authors: no wf name and no name of a type.
+def Word : Type 0 := Text
+def isWordLine : Text -> Bool := fun (l : Text) => boolAnd (textStartsWith "def " l) (boolNot (boolOr (textStartsWith "def wf" l) (textStartsWith "def {textAt " " l 1} : Type 0 " l)))
+def wordsOf : Text -> List Word := fun (t : Text) => map (fun (l : Text) => textAt " " l 1) (filter isWordLine (textSplit "\n" t))
+def spaced : Text -> Text := fun (t : Text) => fold (fun (c : Text) (rest : Text) => textReplace c " " rest) t ["(", ")", "[", "]", ",", ";", "\n"]
+def missing : List Word -> List Text -> List Word := fun (ws : List Word) (used : List Text) => (fun (all : Text) => filter (fun (w : Word) => option true (fun (_ : Nat) => false) (textFind " {w} " all)) ws) " {spaced (textJoin " " used)} "

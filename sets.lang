@@ -1,0 +1,21 @@
+-- Closed sets of design/10-check.md section 1. No logic.
+import "flow.lang" (Name, wfRow)
+
+def models : List Name := ["opus", "sonnet"]
+def efforts : List Name := ["low", "medium", "high", "xhigh"]
+def agentTypes : List Name := ["wf-builder", "wf-reviewer", "wf-verifier", "wf-closer", "wf-mechanical"]
+
+-- The tier table of section 2 as data: tier, its model and effort; then the words that the rows look for in a label. tier.lang has the rule.
+def tiers : List (Prod Name (List Name)) := map wfRow (textSplit ";" "builder:opus xhigh;finder:sonnet high;reviewer:opus xhigh;closer:sonnet high;verifier:opus xhigh;mechanical:opus medium;judge:opus xhigh")
+def tierWords : List (Prod Name (List Name)) := map wfRow (textSplit ";" "strong:verify refute adjudicat judge synth escalat fix build patch;finder:find lens hunt scan;reviewer:review audit critic;judge:judge synth escalat design plan panel arbit")
+
+-- The keys that an author can add with schemaKey. No key that the library prints itself, and none that changes the type.
+def schemaKeys : List Name := textSplit " " "pattern minLength maxLength minimum maximum format minItems uniqueItems title default examples"
+-- Each JavaScript object has these names from the start, so a field with such a name is never absent.
+def objectNames : List Name := textSplit " " "constructor toString valueOf toLocaleString hasOwnProperty isPrototypeOf propertyIsEnumerable __defineGetter__ __defineSetter__ __lookupGetter__ __lookupSetter__"
+
+-- Words that an author cannot take as a name: JavaScript words, the hooks of the Workflow tool, globals.
+def takenNames : List Name := textSplit " " "__proto__ await break case catch class const continue debugger default delete do else enum export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof var void while with yield undefined NaN Infinity arguments eval agent args log phase parallel pipeline workflow budget meta run Math JSON Object Set Map Array String Number Error Promise"
+
+-- Class, its kinds. The kinds table and helper of a type occur only in the checker, so here they are a value and a step.
+def classes : List (Prod Name (List Name)) := map wfRow (textSplit ";" "value:lit num flag noValue v get trust fill file obj table listOf look op allTrue anyTrue isNot given choose orElse best divUp modOf over mapOf rowsOf eachDo notNull countOf slice itemAt append hasItem shards joinWith splitOn json clip textFn hasText hasCount budget;step:ask val keep set when rounds stop done startPhase log par fanOut inTurn pipe helper call child;put:put;spread:spread;branch:branch;stage:stage;field:field;title:title;target:target;type:text int number bool null any never phase list map maybe either object;program:workflow")

@@ -1,0 +1,8 @@
+Try to refute each finding below. A reviewer reported them about uncommitted edits. Read the files yourself; do not trust the quoted evidence. A finding is 'confirmed' only when you saw the defect in the current files and it is caused by this change or made false by it. Say 'refuted' when the text or code is right, when the point is one of the fixed decisions, or when it was the same before the change and still correct. Say 'unsure' when the files do not decide it. Return one verdict for each id.
+
+[[change]]
+
+FINDINGS:
+[[findings]]
+
+[[tools]]

@@ -1,0 +1,108 @@
+-- The text parts of the comparison tool: the check of the scenarios, the assembly of OUT.js, the exact replacement of a text.
+import "split.lang" (Meta, Body, Fault, split, faultText)
+import "harness.lang" (JsText, top, topAlone, values, side, report, compare, judge, rows, end, endAlone)
+
+def Complaint : Type 0 := Text
+
+def Scenario : Type 0 := Json
+
+def Key : Type 0 := Text
+
+def Checked : Type 0 := Sum Complaint (List Scenario)
+
+def refuse : Complaint -> Checked := fun (c : Complaint) => inl c
+
+def accept : List Scenario -> Checked := fun (xs : List Scenario) => inr xs
+
+def Field : Type 0 := Prod Key Json
+
+def fields : Map Text Json -> List Field := fun (m : Map Text Json) => mapFold (fun (k : Text) (v : Json) (rest : List Field) => cons (pair k v) rest) nil m
+
+def quiet : List Complaint := nil
+
+def flat : List (List Complaint) -> List Complaint := fun (xs : List (List Complaint)) => fold (fun (x acc : List Complaint) => listAppend x acc) quiet xs
+
+def when : Bool -> Complaint -> List Complaint := fun (bad : Bool) (c : Complaint) => boolIf bad [c] quiet
+
+def notList : Json -> Bool := fun (j : Json) => option true (fun (_ : List Json) => false) (jsonAsArray j)
+
+def isText : Json -> Bool := fun (j : Json) => option false (fun (_ : Text) => true) (jsonAsText j)
+
+def allTrue : List Bool -> Bool := fun (bs : List Bool) => fold (fun (b rest : Bool) => boolAnd b rest) true bs
+
+def anyTrue : List Bool -> Bool := fun (bs : List Bool) => fold (fun (b rest : Bool) => boolOr b rest) false bs
+
+-- The faults of one scenario, from its name and its value.
+def Faults : Type 0 := Text -> Scenario -> List Complaint
+
+-- What one command asks of a scenario: the keys that it can have, and the faults that only this command looks for.
+def Rule : Type 0 := Prod (List Key) Faults
+
+def baseKeys : List Key := ["name", "args", "replies"]
+
+def start : Json -> Text := fun (j : Json) => textSlice (jsonPrint j) 0 100
+
+-- A key that need not be there, with a list in which each item is good.
+def listFaults : Key -> (Json -> Bool) -> Complaint -> Faults := fun (key : Key) (good : Json -> Bool) (c : Complaint) (name : Text) (s : Scenario) => option quiet (fun (j : Json) => option ["scenario {name}: {key} is not a list"] (fun (xs : List Json) => flat (map (fun (x : Json) => when (boolNot (good x)) "scenario {name}: {c}: {start x}") xs)) (jsonAsArray j)) (jsonField s key)
+
+def diffKeys : List Key := ["what", "where", "original", "port"]
+
+def isDiff : Json -> Bool := fun (j : Json) => option false (fun (m : Map Text Json) => boolAnd (intEq (natToInt (listLen (fields m))) 4) (allTrue (map (fun (k : Key) => option false isText (jsonField j k)) diffKeys))) (jsonAsObject j)
+
+def expectFaults : Faults := listFaults "expect" isDiff "an entry of expect is not an object with exactly the texts what, where, original and port"
+
+def countFaults : Faults := fun (name : Text) (s : Scenario) => option quiet (fun (j : Json) => when (option true (fun (n : Int) => intLt n 0) (jsonAsInt j)) "scenario {name}: wantCalls is not a number of calls") (jsonField s "wantCalls")
+
+def wantFaults : Faults := fun (name : Text) (s : Scenario) => flat [option ["scenario {name}: want is missing, the result that must come out, or \{\"threw\": TEXT} for a run that must stop"] (fun (_ : Json) => quiet) (jsonField s "want"), listFaults "wantLog" isText "a line of wantLog is not a text" name s, countFaults name s]
+
+def pairRule : Rule := pair (listAppend baseKeys ["expect"]) expectFaults
+
+def aloneRule : Rule := pair (listAppend baseKeys ["want", "wantLog", "wantCalls"]) wantFaults
+
+def keyFaults : List Key -> Faults := fun (keys : List Key) (name : Text) (s : Scenario) => option quiet (fun (m : Map Text Json) => flat (map (fun (f : Field) => when (boolNot (anyTrue (map (textEq (first f)) keys))) "scenario {name}: unknown key {first f} (the keys are {textJoin ", " keys})") (fields m))) (jsonAsObject s)
+
+def replyFaults : Faults := fun (name : Text) (s : Scenario) => option ["scenario {name}: replies is not an object with a list for each label"] (fun (m : Map Text Json) => flat (map (fun (f : Field) => when (notList (second f)) "scenario {name}: the replies of {first f} are not a list") (fields m))) (bind (jsonField s "replies") jsonAsObject)
+
+def faultsOf : Rule -> Scenario -> List Complaint := fun (r : Rule) (s : Scenario) => option ["a scenario has no name: {start s}"] (fun (name : Text) => flat [keyFaults (first r) name s, replyFaults name s, second r name s]) (bind (jsonField s "name") jsonAsText)
+
+def noList : Checked := refuse "the scenarios file is not a list with at least one scenario"
+
+def judged : Rule -> List Scenario -> Checked := fun (r : Rule) (xs : List Scenario) => (fun (cs : List Complaint) => boolIf (intEq (natToInt (listLen xs)) 0) noList (boolIf (intEq (natToInt (listLen cs)) 0) (accept xs) (refuse (textJoin "\n" cs)))) (flat (map (faultsOf r) xs))
+
+def checked : Rule -> Text -> Checked := fun (r : Rule) (t : Text) => resultCase JsonErr Json Checked (fun (_ : JsonErr) => refuse "the scenarios file is not JSON") (fun (j : Json) => option noList (judged r) (jsonAsArray j)) (jsonParse t)
+
+-- The second block lets a body declare a name again that is also a parameter, for example args.
+def asFunction : Text -> Body -> JsText := fun (name : Text) (b : Body) => "const {name} = async (agent, workflow, log, phase, args, budget) => \{ \{{b}\n} };"
+
+def asLiteral : List Scenario -> JsText := fun (xs : List Scenario) => "const pairScenarios = [\n{textJoin "" (map (fun (s : Scenario) => "  {jsonPrint s},\n") xs)}];"
+
+def Made : Type 0 := Sum Complaint JsText
+
+def stopped : Complaint -> Made := fun (c : Complaint) => inl c
+
+def made : JsText -> Made := fun (t : JsText) => inr t
+
+def Path1 : Type 0 := Text
+
+-- The paths of the original and of the port.
+def Files : Type 0 := Prod Path1 Path1
+
+def quoted : Path1 -> JsText := fun (p : Path1) => jsonPrint (jsonText p)
+
+def script : Files -> Body -> Body -> List Scenario -> JsText := fun (f : Files) (original port : Body) (xs : List Scenario) => textJoin "\n\n" [top, "const pairFiles = \{ original: {quoted (first f)}, port: {quoted (second f)} };", asFunction "pairOriginal" original, asFunction "pairPort" port, asLiteral xs, values, side, report, compare, rows, "{end}\n"]
+
+def scriptAlone : Path1 -> Body -> List Scenario -> JsText := fun (f : Path1) (b : Body) (xs : List Scenario) => textJoin "\n\n" [topAlone, "const pairFiles = \{ script: {quoted f} };", asFunction "pairScript" b, asLiteral xs, values, side, report, judge, rows, "{endAlone}\n"]
+
+-- Two parts together, or the complaints of both.
+def both : (A : Type 0) -> (B : Type 0) -> Sum Complaint A -> Sum Complaint B -> Sum Complaint (Prod A B) := fun (A B : Type 0) (x : Sum Complaint A) (y : Sum Complaint B) => either (fun (c : Complaint) => either (fun (d : Complaint) => inl "{c}\n{d}") (fun (_ : B) => inl c) y) (fun (a : A) => either (fun (d : Complaint) => inl d) (fun (b : B) => inr (pair a b)) y) x
+
+def bodyOf : Path1 -> Text -> Sum Complaint Body := fun (file : Path1) (t : Text) => either (fun (f : Fault) => inl "{file}: {faultText f}") (fun (p : Prod Meta Body) => inr (second p)) (split t)
+
+def Bodies : Type 0 := Prod Body Body
+
+def compose : Files -> Text -> Text -> Text -> Made := fun (f : Files) (original port scenarios : Text) => either stopped (fun (p : Prod Bodies (List Scenario)) => made (script f (first (first p)) (second (first p)) (second p))) (both Bodies (List Scenario) (both Body Body (bodyOf (first f) original) (bodyOf (second f) port)) (checked pairRule scenarios))
+
+def composeAlone : Path1 -> Text -> Text -> Made := fun (f : Path1) (t scenarios : Text) => either stopped (fun (p : Prod Body (List Scenario)) => made (scriptAlone f (first p) (second p))) (both Body (List Scenario) (bodyOf f t) (checked aloneRule scenarios))
+
+-- Puts a new text in the place of an old one that is there exactly once.
+def swapOnce : Text -> Text -> Text -> Made := fun (old new t : Text) => (fun (n : Int) => boolIf (intEq n 1) (made (textReplace old new t)) (stopped "the text is there {intToText n} times, not once: {old}")) (intSub (natToInt (listLen (textSplit old t))) 1)

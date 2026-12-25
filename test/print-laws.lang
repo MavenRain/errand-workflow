@@ -1,0 +1,52 @@
+-- The exact JavaScript of each value kind (design/20-print.md section 3, 21-print-rest.md section 7). A ' stands for a quotation mark.
+import "../flow.lang"
+import "../read.lang" (quote)
+import "../print.lang" (jsOf)
+
+def js : Text -> JsText := textReplace "'" "\""
+def a : Flow := v "a"
+def b : Flow := v "b"
+def c : Flow := v "c"
+def m : Flow := v "m"
+def n : Flow := v "n"
+def xs : Flow := v "xs"
+def x : Flow := v "x"
+
+def lawData : Path (List JsText) (map jsOf [lit "PASS", num 3, flag true, flag false, noValue, v "a.b.c", v "r.f-g.h", get "id" (look m a), trust tText a, put "n" (num 1), put "f-g" a, spread a]) (map js ["'PASS'", "3", "true", "false", "null", "a.b.c", "r['f-g'].h", "wfLook(m, a).id", "a", "n: 1", "'f-g': a ?? null", "...a"]) := refl
+
+def lawRecords : Path (List JsText) (map jsOf [obj [own "id", spread (v "f"), put "verdict" (v "x.y")], obj nil, listOf [a, b], listOf nil, table [put "PASS" (lit "ok"), put "a b" (lit "no")], look m (v "x.id"), get "f" (choose c a b)]) (map js ["\{ id: id ?? null, ...f, verdict: x.y ?? null }", "\{}", "[a ?? null, b ?? null]", "[]", "\{ PASS: 'ok', 'a b': 'no' }", "wfLook(m, x.id)", "(c ? a : b).f"]) := refl
+
+def long : Text := "aaaaaaaaaabbbbbbbbbbccccccccccddddddddd"
+def lawLong : Path (List JsText) (map jsOf [obj [put "a" (lit long), put "b" (listOf [lit long, lit long])], obj [put "a" (lit long), put "bcd" (lit "aaaaaaaaaabbbbbbbbbbccc")], obj [put "a" (lit long), put "bcd" (lit "aaaaaaaaaabbbbbbbbbbcccc")]]) (map js ["\{\n  a: '{long}',\n  b: [\n    '{long}',\n    '{long}',\n  ],\n}", "\{ a: '{long}', bcd: 'aaaaaaaaaabbbbbbbbbbccc' }", "\{\n  a: '{long}',\n  bcd: 'aaaaaaaaaabbbbbbbbbbcccc',\n}"]) := refl
+
+def lawArgs : Path (List JsText) (map jsOf [v "args", v "args.task", v "run.dead", given "args.run", obj [own "args.args"], say "[[args.task]]"]) (map js ["wfInput", "wfInput.task", "wfRun.dead", "wfInput.run != null", "\{ args: wfInput.args ?? null }", "'' + wfInput.task"]) := refl
+-- The lists of run get a new array at each change, so a path to one is a constant value. The whole record is a copy.
+def lawRunCopy : Path (List JsText) (map jsOf [v "run", val "r" (v "run"), get "dead" (v "run"), v "run.dead", done (v "run"), done (obj [spread (v "run")])]) ["(\{ ...wfRun })", "const r = (\{ ...wfRun });", "(\{ ...wfRun }).dead", "wfRun.dead", "return (\{ ...wfRun });", "return \{ ...(\{ ...wfRun }) };"] := refl
+
+def lawOps : Path (List JsText) (map jsOf [same a b, differ a b, lt a b, le a b, gt a b, ge a b, add a b, sub a b, mul a b, minOf a b, maxOf a b, divUp (countOf xs) 3, modOf a 3]) ["a === b", "a !== b", "a < b", "a <= b", "a > b", "a >= b", "a + b", "a - b", "a * b", "Math.min(a, b)", "Math.max(a, b)", "Math.ceil(xs.length / 3)", "a % 3"] := refl
+
+def lawParen : Path (List JsText) (map jsOf [mul (add a b) c, sub a (sub b c), sub (sub a b) c, mul a (modOf b 3), orElse (choose c a b) (v "d"), isNot (same a b), isNot c, same (lt a b) c, divUp (add a b) 2, countOf (append a b), countOf (orElse a b), get "f" (trust tAny (orElse a b)), choose (choose a b c) (choose a b c) (choose a b c)]) ["(a + b) * c", "a - (b - c)", "a - b - c", "a * (b % 3)", "(c ? a : b) ?? d", "!(a === b)", "!c", "(a < b) === c", "Math.ceil((a + b) / 2)", "[...a, ...b].length", "(a ?? b).length", "(a ?? b).f", "(a ? b : c) ? a ? b : c : a ? b : c"] := refl
+def lawAddRight : Path (List JsText) (map jsOf [add a (sub b c), add a (add b c), add (sub a b) c, sumOf "x" xs (sub x c), sumOf "x" xs (add x c)]) ["a + (b - c)", "a + (b + c)", "a - b + c", "xs.reduce((wfSum, x) => wfSum + (x - c), 0)", "xs.reduce((wfSum, x) => wfSum + (x + c), 0)"] := refl
+
+def lawOrAnd : Path (List JsText) (map jsOf [allTrue [a, b, anyTrue [a, b]], anyTrue [allTrue [a, b], c], orElse (anyTrue [a, b]) c, allTrue nil, anyTrue nil, isNot (allTrue nil), isNot (anyTrue [same a b]), anyTrue [orElse a b, c], orElse a (orElse b c)]) ["a && b && (a || b)", "a && b || c", "(a || b) ?? c", "true", "false", "!true", "!(a === b)", "(a ?? b) || c", "a ?? (b ?? c)"] := refl
+
+def lawNull : Path (List JsText) (map jsOf [isNot (given "a.b"), given "a.b", notNull xs]) ["a.b == null", "a.b != null", "xs.filter((x) => x != null)"] := refl
+
+def lawOver : Path (List JsText) (map jsOf [each "x" xs (v "x.id"), each "x i" xs (v "i"), flatEach "x" xs (v "x.ys"), keepIf "x" xs (v "x.ok"), someOf "x" xs x, every "x" xs x, findIn "x" xs x, sortBy "x" xs (v "x.n"), sortDown "x" xs (v "x.n"), uniqueBy "x" xs (v "x.n"), countBy "x" xs (v "x.n"), sumOf "x" xs (v "x.n"), sumOf "x i" xs (choose c a b)]) ["xs.map((x) => x.id ?? null)", "xs.map((x, i) => i ?? null)", "xs.flatMap((x) => x.ys)", "xs.filter((x) => x.ok)", "xs.some((x) => x)", "xs.every((x) => x)", "(xs.find((x) => x) ?? null)", "xs.toSorted(wfByKey((x) => x.n))", "xs.toSorted(wfByKey((x) => x.n, -1))", "wfUnique(xs, (x) => x.n ?? null)", "wfCountBy(xs, (x) => x.n ?? null)", "xs.reduce((wfSum, x) => wfSum + x.n, 0)", "xs.reduce((wfSum, x, i) => wfSum + (c ? a : b), 0)"] := refl
+
+def lawArrow : Path (List JsText) (map jsOf [each "x" xs (obj [own "x"]), each "x" xs (get "x" (obj [own "x"])), mapOf "x" xs (v "x.id") x, mapOf "x i" xs (v "x.id") (obj [own "i"]), eachDo "x i" xs [val "n" (v "x.n"), done (obj [own "n"])], eachDo "x" xs nil]) ["xs.map((x) => (\{ x: x ?? null }))", "xs.map((x) => (\{ x: x ?? null }.x ?? null))", "Object.fromEntries(xs.map((x) => [x.id, x ?? null]))", "Object.fromEntries(xs.map((x, i) => [x.id, \{ i: i ?? null }]))", "xs.map((x, i) => \{\n  const n = x.n;\n  return \{ n: n ?? null };\n})", "xs.map((x) => \{})"] := refl
+
+def lawLists : Path (List JsText) (map jsOf [countOf xs, take 7 xs, drop 7 xs, slice (num 0) noValue xs, slice a (add a (num 5)) xs, itemAt xs n, lastOf xs, append xs (listOf [a]), hasItem xs a, shards (num 3) xs]) ["xs.length", "xs.slice(0, 7)", "xs.slice(7)", "xs.slice(0)", "xs.slice(a, a + 5)", "(xs.at(n) ?? null)", "(xs.at(-1) ?? null)", "[...xs, ...[a ?? null]]", "xs.includes(a ?? null)", "wfShards(3, xs)"] := refl
+
+def lawWords : Path (List JsText) (map jsOf [joinWith ", " xs, splitOn "\n" a, clip 40 a, clipTail 40 a, clipTail 0 a, clipMark 40 " [cut]" a, lower a, trim a, hasText "BLOCKED" a, hasCount "wrong" a, hasCount "a/b (c)" a, budgetTotal, budgetSpent, budgetLeft]) (map js ["xs.join(', ')", "a.split('\\n')", "wfHead(a, 40)", "wfTail(a, 40)", "wfTail(a, 0)", "wfClip(a, 40, ' [cut]')", "a.toLowerCase()", "a.trim()", "a.includes('BLOCKED')", "/[1-9][0-9]* wrong/.test(a)", "/[1-9][0-9]* a\\/b \\(c\\)/.test(a)", "(budget.total ?? null)", "budget.spent()", "(budget.total == null ? null : budget.remaining())"]) := refl
+
+-- A line break in a word stays an escape, so the regular expression keeps to one line.
+def lawBreak : Path (List JsText) (map jsOf [hasCount "a\nb" a, hasCount "$x" a]) ["/[1-9][0-9]* a\\nb/.test(a)", "/[1-9][0-9]* \\$x/.test(a)"] := refl
+
+def lawText : Path (List JsText) (map jsOf [say "[[n]] of [[m]]", fill "[[s]]" [put "s" (add a b)], say "a", say "", say "a[[n.f-g]][[m]]b", say "a\nb [[n]]\n", say "a\n", fill "[[s]]-[[s]]" [put "s" (choose c a b)], countOf (say "a[[n]]")]) (map js ["'' + n + ' of ' + m", "'' + (a + b)", "'a'", "''", "'a' + n['f-g'] + m + 'b'", "'a\\nb ' + n + '\\n'", "'a\\n'", "'' + (c ? a : b) + '-' + (c ? a : b)", "('a' + n).length"]) := refl
+
+def lawFile : Path (List JsText) (map jsOf [file "review.txt" [put "change" a, put "a-b" (num 1)], file "rules.txt" nil]) (map js ["reviewPrompt(\{ change: a ?? null, 'a-b': 1 })", "rulesPrompt"]) := refl
+
+def lawQuote : Path JsText (jsOf (lit "a\"b\\c\nd\u{2028}")) "\"a\\\"b\\\\c\\nd\\u2028\"" := refl
+
+def lawMissing : Path (List JsText) (map jsOf [json (v "r.note"), jsonWide 1 (get "note" (v "r")), json (choose c a b), json (orElse a b), json (look m a), json (listOf nil), json (trust tAny (obj nil)), json (trust tAny a), jsonWide 2 (num 1)]) ["JSON.stringify(r.note ?? null)", "JSON.stringify(r.note ?? null, null, 1)", "JSON.stringify((c ? a : b) ?? null)", "JSON.stringify((a ?? b) ?? null)", "JSON.stringify(wfLook(m, a) ?? null)", "JSON.stringify([])", "JSON.stringify(\{})", "JSON.stringify(a ?? null)", "JSON.stringify(1, null, 2)"] := refl

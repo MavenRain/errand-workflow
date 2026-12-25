@@ -1,0 +1,55 @@
+-- Laws of runtime.lang: which helpers a program gets, their order, and the texts that other files rely on.
+import "../flow.lang" (Name, JsText)
+import "../read.lang" (member)
+import "../runtime.lang" (helperNames, helpers, mentions, rtName, runtimeJs, runtimeNames, withCap)
+
+-- A program without agents still gets the helpers that test its args.
+def always : List Name := ["wfRun", "wfTake", "wfSettle", "wfKind", "wfNeed", "wfFits", "wfFirst", "wfFault", "wfArgs"]
+def lawAlways : Path (List Name) (runtimeNames nil) always := refl
+def lawUsed : Path (List Name) (runtimeNames ["wfAsk"]) ["wfRun", "wfTake", "wfSettle", "wfStart", "wfAsk", "wfKind", "wfNeed", "wfFits", "wfFirst", "wfFault", "wfArgs"] := refl
+
+-- What each other helper adds to these.
+def adds : Name -> List Name := fun (x : Name) => filter (fun (y : Name) => boolNot (member always y)) (runtimeNames [x])
+def lawAdds : Path (List (List Name)) (map adds ["wfStart", "wfAsk", "wfCapped", "wfChild", "wfByKey", "wfUnique", "wfCountBy", "wfShards", "wfHead", "wfTail", "wfClip", "wfLook"]) [["wfStart"], ["wfStart", "wfAsk"], ["wfCapped"], ["wfChild"], ["wfByKey"], ["wfUnique"], ["wfCountBy"], ["wfShards"], ["wfHead"], ["wfTail"], ["wfHead", "wfClip"], ["wfLook"]] := refl
+
+-- The order is that of the design. A name that comes two times gives one helper, and a wrong name gives none.
+def lawAll : Path (Prod (List Name) (List Name)) (pair helperNames (runtimeNames helperNames)) (pair ["wfRun", "wfTake", "wfSettle", "wfStart", "wfAsk", "wfCapped", "wfKind", "wfNeed", "wfFits", "wfFirst", "wfFault", "wfArgs", "wfChild", "wfByKey", "wfUnique", "wfCountBy", "wfShards", "wfHead", "wfTail", "wfClip", "wfLook"] helperNames) := refl
+def lawTwice : Path (List Name) (runtimeNames ["wfLook", "wfClip", "wfLook", "wfOther"]) (listAppend always ["wfHead", "wfClip", "wfLook"]) := refl
+
+-- Helpers that use a later one. One pass from the last to the first finds all that is needed only when there are none.
+def Seen : Type 0 := Prod (List Name) (List Name)
+def unseen : Seen := pair nil nil
+def early : List JsText -> List Name := fun (ts : List JsText) => second (fold (fun (t : JsText) (r : Seen) => pair (cons (rtName t) (first r)) (listAppend (filter (fun (x : Name) => mentions x t) (first r)) (second r))) unseen ts)
+def lawOrder : Path (Prod (List Name) (List Name)) (pair (early (runtimeJs helperNames)) (early ["const a = b;", "const b = a;"])) (pair nil ["b"]) := refl
+
+-- A list of run is never changed in place, so an older value of it stays as it was. The names are those of the helpers that give run a new list.
+def having : JsText -> List Name := fun (t : JsText) => map rtName (filter (mentions t) helpers)
+def lawFresh : Path (Prod (List Name) (Prod (List Name) (List Name))) (pair (having ".push(") (pair (having "wfRun.dropped = [...wfRun.dropped, ") (having "wfRun.dead = [...wfRun.dead, "))) (pair nil (pair ["wfTake", "wfCapped"] ["wfStart", "wfChild"])) := refl
+-- A field with the name of an inherited function, such as constructor, is missing when the record itself does not have it.
+def lawOwn : Path (Prod (List Name) (List Name)) (pair (having "(Object.hasOwn(x, k) ? x[k] : undefined)") (having "x[k] == null")) (pair ["wfFault"] nil) := refl
+
+-- The number of the cap stands in one place only.
+def lawCap : Path (List JsText) (filter (mentions "7") (withCap 7 (runtimeJs nil))) ["const wfRun = \{ cap: 7, agents: 0, dead: [], dropped: [] };"] := refl
+def lawCapOnce : Path (List JsText) (filter (mentions "CAP") (runtimeJs helperNames)) ["const wfRun = \{ cap: CAP, agents: 0, dead: [], dropped: [] };"] := refl
+
+-- The launch hook reads each agent( call, and the runtime refuses the clock and random numbers.
+def lawWords : Path (List Text) (filter (fun (w : Text) => mentions w (textJoin "\n" (runtimeJs helperNames))) ["agent(", "workflow(", "parallel(", "pipeline(", "Date", "random", "'"]) nil := refl
+
+-- compare/ takes the line "agent L failed: TEXT" out of the logs, so its form is fixed.
+def helperJs : Name -> JsText := fun (x : Name) => textJoin "" (filter (mentions "const {x} = ") (runtimeJs [x]))
+def lawStart : Path JsText (helperJs "wfStart") "const wfStart = async (label, call) => \{\n  if (!wfTake(label, 1)) return \{ reply: null, error: \"over the agent cap\" };\n  const got = await wfSettle(call());\n  if (got.error !== null) log(\"agent \" + label + \" failed: \" + got.error);\n  if (got.reply === null) wfRun.dead = [...wfRun.dead, got.error === null ? label : label + \": \" + got.error];\n  return got;\n};" := refl
+
+-- The args that a program sees have each field of their type: an optional field that is not given is null, and a given value stays. So a spread or a return of the whole args has the key.
+def lawFilled : Path (List JsText) (filter (mentions "return ") (textLines (helperJs "wfArgs"))) ["  return \{ ...Object.fromEntries(Object.keys(schema.properties ?? \{}).map((k) => [k, null])), ...input };"] := refl
+
+-- A program can call any number an integer with `trust`: no item is lost for 2.5 lanes or for a number that is none, and a key that is no number is found again.
+def shardJs : JsText := "const wfShards = (n, xs) => \{\n  const k = Math.max(1, Math.min(Math.floor(n) || 1, xs.length));\n  return xs.length === 0 ? [] : Array.from(\{ length: k }, (_, s) =>\n    Array.from(\{ length: Math.ceil((xs.length - s) / k) }, (_, i) => xs[s + i * k]));\n};"
+def uniqueJs : JsText := "const wfUnique = (xs, key) => \{\n  const seen = new Set();\n  return xs.filter((x, i) => \{\n    const k = key(x, i);\n    if (seen.has(k)) return false;\n    seen.add(k);\n    return true;\n  });\n};"
+def groupedJs : JsText := "const wfCountBy = (xs, key) => \{\n  const counts = new Map();\n  xs.forEach((x, i) => \{\n    const k = key(x, i);\n    counts.set(k, (counts.get(k) ?? 0) + 1);\n  });\n  return Object.fromEntries(counts);\n};"
+def lawNoLoss : Path (List JsText) (map helperJs ["wfShards", "wfUnique", "wfCountBy"]) [shardJs, uniqueJs, groupedJs] := refl
+
+-- A cut between the halves of a surrogate pair drops the half that is left; slice(-0) would keep the whole text.
+def lawHalves : Path (List JsText) (map helperJs ["wfHead", "wfTail", "wfClip"]) ["const wfHead = (t, n) => t.slice(0, n).replace(/[\\uD800-\\uDBFF]$/, \"\");", "const wfTail = (t, n) => (n === 0 ? \"\" : t.slice(-n).replace(/^[\\uDC00-\\uDFFF]/, \"\"));", "const wfClip = (t, n, mark) => (t.length <= n ? t : wfHead(t, n) + mark);"] := refl
+
+-- An error without a message still has a text, and a row without a value gives null.
+def lawNoSilence : Path (List JsText) (map helperJs ["wfSettle", "wfLook"]) ["const wfSettle = (p) => p.then((r) => (\{ reply: r ?? null, error: null }), (e) => (\{ reply: null, error: String(e?.message || e || \"no message\") }));", "const wfLook = (m, k) => (Object.hasOwn(m, k) ? (m[k] ?? null) : null);"] := refl

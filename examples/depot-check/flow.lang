@@ -1,0 +1,65 @@
+-- P3 (design/41-ports.md section 5): review and verify three questions in a pipeline, and a second branch that collects facts.
+-- original.js is the real script.
+import "../../flow.lang"
+import "../../publish.lang" (onInt, publish)
+
+def tFinding : Ty := closed (tObj [need "id" tText, need "file" tText, need "line" tInt, need "severity" (tEnum ["important", "minor"]),
+  need "claim" tText, need "failure" tText])
+def tFindings : Ty := closed (tObj [need "findings" (maxItems 7 (tList tFinding)), need "checked" (maxItems 8 (tList tText))])
+def tVerdict : Ty := closed (tObj [need "id" tText, need "verdict" (tEnum ["CONFIRMED", "PLAUSIBLE", "REFUTED"]),
+  need "evidence" tText, need "fix" tText])
+def tVerdicts : Ty := closed (tObj [need "verdicts" (tList tVerdict)])
+def tFact : Ty := closed (tObj [need "fact" tText, need "source" tText])
+def tFacts : Ty := closed (tObj [need "facts" (maxItems 14 (tList tFact)), need "questions" (maxItems 5 (tList tText))])
+def tRecheck : Ty := closed (tObj [need "wrong" (maxItems 6 (tList tText)), need "missing" (maxItems 6 (tList tText))])
+
+def context : Flow := put "context" (file "context.txt" nil)
+def rules : Flow := put "rules" (file "rules.txt" nil)
+def question : Text -> Text -> Flow := fun (key name : Text) => obj [put "key" (lit key), put "question" (file name nil)]
+
+def review : List Flow := [
+  ask "review" [label (say "review:[[d.key]]"), phase "Review", crew "wf-reviewer" "opus" "xhigh", schema tFindings]
+    (file "review.txt" [context, rules, own "d.question"]),
+  ifNull "review" [done noValue],
+  done (v "review")]
+
+def judge : List Flow := [
+  when (same (countOf (v "found.findings")) (num 0)) [done (obj [own "d.key", own "found.checked", put "judged" (listOf nil)])],
+  ask "second" [label (say "verify:[[d.key]]"), phase "Verify", crew "wf-verifier" "opus" "xhigh", schema tVerdicts]
+    (file "verify.txt" [context, rules, put "findings" (json (v "found.findings"))]),
+  val "verdicts" (choose (given "second") (v "second.verdicts") (listOf nil)),
+  val "judged" (eachDo "f" (v "found.findings") [
+    val "hit" (orElse (findIn "x" (v "verdicts") (same (v "x.id") (v "f.id")))
+      (obj [put "verdict" (lit "UNVERIFIED"), put "evidence" (lit ""), put "fix" (lit "")])),
+    done (obj [spread (v "f"), put "id" (say "[[d.key]]:[[f.id]]"), own "hit.verdict", own "hit.evidence", own "hit.fix"])]),
+  done (obj [own "d.key", own "found.checked", own "judged"])]
+
+def planG : List Flow := [
+  ask "facts" [label (lit "collect:unit-g"), phase "Unit G", crew "wf-mechanical" "opus" "medium", schema tFacts] (file "collect.txt" [rules]),
+  ifNull "facts" [done noValue],
+  ask "second" [label (lit "verify:unit-g"), phase "Unit G", crew "wf-verifier" "opus" "xhigh", schema tRecheck]
+    (file "recheck.txt" [rules, put "facts" (json (v "facts"))]),
+  done (obj [spread (v "facts"), own "second"])]
+
+def rankOf : Flow := add (look (v "order") (v "f.verdict")) (choose (same (v "f.severity") (lit "important")) (num 0) (num 1))
+def refuted : Flow := same (v "f.verdict") (lit "REFUTED")
+def claims : Flow -> Flow := fun (fs : Flow) => each "f" fs (say "[[f.id]] [[f.claim]]")
+
+def flow : Flow := workflow "depot-s11-unit-f-check"
+  "Review the staged inline proof mode of depot-lang and collect facts for unit G (7 findings max, 56 agents max)"
+  [title "Review" "buffer bounds, slot states, contract and tests", title "Verify" "one skeptic for each set of findings",
+    title "Unit G" "facts for the next prompt, then a second reading"]
+  noArgs [
+  val "dimensions" (listOf [question "bounds" "bounds.txt", question "states" "states.txt", question "contract" "contract.txt"]),
+  par [branch "parts" [pipe "checks" "d" 3 (v "dimensions") [stage "found" review, stage "part" judge], done (v "checks")],
+    branch "unitG" planG],
+  val "good" (notNull (orElse (v "parts") (listOf nil))),
+  val "all" (flatEach "p" (v "good") (v "p.judged")),
+  val "order" (table [put "CONFIRMED" (num 0), put "PLAUSIBLE" (num 2), put "UNVERIFIED" (num 4), put "REFUTED" (num 6)]),
+  val "open" (sortBy "f" (keepIf "f" (v "all") (isNot refuted)) rankOf),
+  val "over" (drop 7 (v "open")),
+  when (gt (countOf (v "over")) (num 0)) [log (fill "over the cap of 7: [[ids]]" [put "ids" (joinWith ", " (each "f" (v "over") (v "f.id")))])],
+  done (obj [put "open" (take 7 (v "open")), put "overCap" (claims (v "over")), put "refuted" (claims (keepIf "f" (v "all") refuted)),
+    put "checked" (each "p" (v "good") (obj [own "p.key", own "p.checked"])), own "unitG", own "run.dead"])]
+
+def main : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/examples/depot-check/flow.lang" flow) onInt

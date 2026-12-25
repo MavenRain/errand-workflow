@@ -1,0 +1,197 @@
+-- The JavaScript around the bodies, without the file names, the bodies and the scenarios.
+-- Its own names start with pair, so that a name that a script forgot to declare still fails. It has no agent call.
+
+def JsText : Type 0 := Text
+
+def top : JsText := textJoin "\n" [
+  "export const meta = \{",
+  "  name: 'compare-port',",
+  "  description: 'Runs a Workflow script and its port on the same planned replies and lists the differences. Starts no agent.',",
+  "  phases: [\{ title: 'Compare' }],",
+  "};"
+]
+
+def topAlone : JsText := textJoin "\n" [
+  "export const meta = \{",
+  "  name: 'run-alone',",
+  "  description: 'Runs one Workflow script on planned replies and compares its results with the wanted ones. Starts no agent.',",
+  "  phases: [\{ title: 'Compare' }],",
+  "};"
+]
+
+-- Values as text: JSON with sorted keys. With sets, the lists under required and enum are sorted and have no doubles.
+def values : JsText := textJoin "\n" [
+  "const pairCopy = (x) => \{",
+  "  const text = JSON.stringify(x);",
+  "  return text === undefined ? undefined : JSON.parse(text);",
+  "};",
+  "const pairSorted = (x, sets) =>",
+  "  Array.isArray(x)",
+  "    ? x.map((y) => pairSorted(y, sets))",
+  "    : x !== null && typeof x === 'object'",
+  "    ? Object.fromEntries(",
+  "        Object.keys(x)",
+  "          .sort()",
+  "          .map((k) => [k, sets && ['required', 'enum'].includes(k) && Array.isArray(x[k]) ? pairSet(x[k]) : pairSorted(x[k], sets)]),",
+  "      )",
+  "    : x;",
+  "const pairSet = (xs) => [...new Set(xs.map((x) => JSON.stringify(pairSorted(x, true))))].sort();",
+  "const pairText = (x, sets) => \{",
+  "  const copy = pairCopy(x);",
+  "  return copy === undefined ? 'undefined' : JSON.stringify(pairSorted(copy, sets));",
+  "};",
+  "const pairOneText = (x, key) => x !== null && typeof x === 'object' && Object.keys(x).length === 1 && typeof x[key] === 'string';"
+]
+
+-- One run: the body with stand-ins that write down each call. After 1000 calls the run is stopped, also in a loop.
+-- rejected has the log line that the library writes for each rejected reply that a call took.
+def side : JsText := textJoin "\n" [
+  "const pairRun = async (body, scenario) => \{",
+  "  const seen = \{ calls: [], unplanned: [], rejected: [], lines: [], titles: [] };",
+  "  const replies = pairCopy(scenario.replies);",
+  "  const halt = \{};",
+  "  const halted = new Promise((_, reject) => \{",
+  "    halt.now = () => reject(new Error('pair: more than 1000 calls'));",
+  "  });",
+  "  const answer = (label, prompt, options) => \{",
+  "    if (seen.calls.length >= 1000) \{",
+  "      halt.now();",
+  "      return new Promise(() => \{});",
+  "    }",
+  "    const used = seen.calls.filter((c) => c.label === label).length;",
+  "    const planned = Object.hasOwn(replies, label) ? replies[label] : [];",
+  "    seen.calls.push(\{ label, prompt, options });",
+  "    if (used >= planned.length) \{",
+  "      seen.unplanned.push(label);",
+  "      return null;",
+  "    }",
+  "    const reply = planned[used];",
+  "    if (pairOneText(reply, 'reject')) \{",
+  "      seen.rejected.push(`agent $\{label} failed: $\{reply.reject}`);",
+  "      throw new Error(reply.reject);",
+  "    }",
+  "    return reply;",
+  "  };",
+  "  const callAgent = async (prompt, options) =>",
+  "    answer(",
+  "      options && options.label !== undefined ? String(options.label) : '(no label)',",
+  "      typeof prompt === 'string' ? prompt : `not a text: $\{pairText(prompt, false)}`,",
+  "      pairText(options, true),",
+  "    );",
+  "  const callWorkflow = async (which, given) =>",
+  "    answer(`workflow:$\{typeof which === 'string' ? which : (which && which.scriptPath) || '(no name)'}`, '', pairText(given, false));",
+  "  const callLog = (line) => \{",
+  "    seen.lines.push(String(line));",
+  "  };",
+  "  const callPhase = (title) => \{",
+  "    seen.titles.push(String(title));",
+  "  };",
+  "  const money = \{ total: null, spent: () => 0, remaining: () => Infinity };",
+  "  const ended = body(callAgent, callWorkflow, callLog, callPhase, pairCopy(scenario.args), money).then((r) => pairText(r, false));",
+  "  const result = await Promise.race([ended, halted]).catch((e) => `threw: $\{e && typeof e.message === 'string' ? e.message : String(e)}`);",
+  "  return \{ ...seen, result };",
+  "};"
+]
+
+-- What both commands use: one difference, the log as text, the replies that no run used, the first five differences.
+def report : JsText := textJoin "\n" [
+  "const pairDiff = (what, where, a, b) => \{",
+  "  if (a === b) return [];",
+  "  const short = Math.min(a.length, b.length);",
+  "  let at = 0;",
+  "  while (at < short && a[at] === b[at]) at += 1;",
+  "  const start = Math.max(0, at - 60);",
+  "  const clip = (t) => t.slice(start, start + 200);",
+  "  return [\{ what, where: `$\{where}, character $\{at}`, original: clip(a), port: clip(b) }];",
+  "};",
+  "const pairLines = (lines) => JSON.stringify([...lines].sort());",
+  "const pairUnused = (scenario, runs) =>",
+  "  Object.entries(scenario.replies).flatMap(([label, planned]) => \{",
+  "    const used = Math.max(...runs.map((r) => r.calls.filter((c) => c.label === label).length));",
+  "    return planned.slice(used).map((_, i) => `$\{label}, reply $\{used + i + 1}`);",
+  "  });",
+  "const pairFirst = (all) => (\{ more: Math.max(0, all.length - 5), differences: all.slice(0, 5) });"
+]
+
+-- Two runs. The differences under expect are left out, and those that did not occur are listed.
+def compare : JsText := textJoin "\n" [
+  "const pairCalls = (label, xs, ys) => [",
+  "  ...pairDiff('number of calls', label, `$\{xs.length} calls`, `$\{ys.length} calls`),",
+  "  ...xs.slice(0, ys.length).flatMap((x, i) => [",
+  "    ...pairDiff('prompt', `$\{label}, call $\{i + 1}`, x.prompt, ys[i].prompt),",
+  "    ...pairDiff('options', `$\{label}, call $\{i + 1}`, x.options, ys[i].options),",
+  "  ]),",
+  "];",
+  "const pairWithout = (lines, gone) =>",
+  "  gone.reduce((left, line) => \{",
+  "    const at = left.indexOf(line);",
+  "    return left.filter((_, i) => i !== at);",
+  "  }, lines);",
+  "const pairEqual = (d, e) => ['what', 'where', 'original', 'port'].every((k) => d[k] === e[k]);",
+  "const pairCompare = (scenario, a, b) => \{",
+  "  const labels = [...new Set([...a.calls, ...b.calls].map((c) => c.label))].sort();",
+  "  const all = [",
+  "    ...pairDiff('result', 'result', a.result, b.result),",
+  "    ...labels.flatMap((label) => pairCalls(label, a.calls.filter((c) => c.label === label), b.calls.filter((c) => c.label === label))),",
+  "    ...pairDiff('log', 'sorted lines', pairLines(a.lines), pairLines(pairWithout(b.lines, b.rejected))),",
+  "    ...pairDiff('phases', 'titles in order', JSON.stringify(a.titles), JSON.stringify(b.titles)),",
+  "  ];",
+  "  const expect = scenario.expect ?? [];",
+  "  const left = all.filter((d) => !expect.some((e) => pairEqual(d, e)));",
+  "  const notSeen = expect.filter((e) => !all.some((d) => pairEqual(d, e)));",
+  "  return \{",
+  "    name: scenario.name,",
+  "    same: left.length === 0 && notSeen.length === 0,",
+  "    calls: \{ original: a.calls.length, port: b.calls.length },",
+  "    unplanned: [...new Set([...a.unplanned, ...b.unplanned])].sort(),",
+  "    unused: pairUnused(scenario, [a, b]),",
+  "    notSeen,",
+  "    ...pairFirst(left),",
+  "  };",
+  "};",
+  "const pairRow = async (scenario) => \{",
+  "  const original = await pairRun(pairOriginal, scenario);",
+  "  const port = await pairRun(pairPort, scenario);",
+  "  return pairCompare(scenario, original, port);",
+  "};"
+]
+
+-- One run against the wanted result, and the wanted log and number of calls when they are there.
+def judge : JsText := textJoin "\n" [
+  "const pairWant = (want) => (pairOneText(want, 'threw') ? `threw: $\{want.threw}` : pairText(want, false));",
+  "const pairJudge = (scenario, a) => \{",
+  "  const all = [",
+  "    ...pairDiff('result', 'result', pairWant(scenario.want), a.result === 'undefined' ? 'null' : a.result),",
+  "    ...(scenario.wantCalls === undefined ? [] : pairDiff('number of calls', 'all labels', `$\{scenario.wantCalls} calls`, `$\{a.calls.length} calls`)),",
+  "    ...(scenario.wantLog === undefined ? [] : pairDiff('log', 'sorted lines', pairLines(scenario.wantLog), pairLines(a.lines))),",
+  "  ].map((d) => (\{ what: d.what, where: d.where, want: d.original, got: d.port }));",
+  "  return \{",
+  "    name: scenario.name,",
+  "    good: all.length === 0,",
+  "    calls: a.calls.length,",
+  "    unplanned: [...new Set(a.unplanned)].sort(),",
+  "    unused: pairUnused(scenario, [a]),",
+  "    ...pairFirst(all),",
+  "  };",
+  "};",
+  "const pairRow = async (scenario) => pairJudge(scenario, await pairRun(pairScript, scenario));"
+]
+
+-- The scenarios run one after the other.
+def rows : JsText := textJoin "\n" [
+  "phase('Compare');",
+  "const pairRows = await pairScenarios.reduce(async (before, scenario) => \{",
+  "  const done = await before;",
+  "  return [...done, await pairRow(scenario)];",
+  "}, Promise.resolve([]));"
+]
+
+def end : JsText := textJoin "\n" [
+  "log(`$\{pairRows.filter((r) => r.same).length} of $\{pairRows.length} scenarios are the same`);",
+  "return \{ same: pairRows.every((r) => r.same), ...pairFiles, rows: pairRows };"
+]
+
+def endAlone : JsText := textJoin "\n" [
+  "log(`$\{pairRows.filter((r) => r.good).length} of $\{pairRows.length} scenarios are as wanted`);",
+  "return \{ good: pairRows.every((r) => r.good), ...pairFiles, rows: pairRows };"
+]

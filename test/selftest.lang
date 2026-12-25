@@ -1,0 +1,15 @@
+-- Self-test of the library in the real Workflow runtime, without agents (design/30-publish.md section 3). The cases are in selftest-cases.lang.
+-- langc run /ABS/test/selftest.lang main                               writes selftest.js: the values
+-- langc run /ABS/test/selftest.lang steps /ABS/test/selftest-steps.js  writes the steps; without the path it replaces selftest.js
+-- langc run /ABS/test/selftest-cases.lang count                        prints how many cases each program has
+-- A run is good only when `failed` has exactly the case `wrong on purpose` and `count` is the printed number.
+import "../flow.lang" (Name)
+import "../read.lang" (txt)
+import "../publish.lang" (onInt, publish)
+import "selftest-cases.lang" (stepProgram, valueProgram)
+
+-- publish looks for these names in this file, and for the descriptions:
+-- "Self-test of errand-workflow: values" and "Self-test of errand-workflow: steps".
+def lawNames : Path (Prod Name Name) (pair (txt valueProgram "name") (txt stepProgram "name")) (pair "selftest" "selftest-steps") := refl
+def main : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/test/selftest.lang" valueProgram) onInt
+def steps : Entry := entryOf 8000000 0 (publish "/Users/oobi/Documents/errand-workflow/test/selftest.lang" stepProgram) onInt
