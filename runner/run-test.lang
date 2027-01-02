@@ -1,0 +1,519 @@
+-- Tests of the whole runner with the fake agent of fake.lang, no money.
+-- main: all scenarios, then the wrong copies of run.lang, stop.lang and logic.lang. only NAME: one of them.
+-- wrongCopy SCENARIO CHECK OLD NEW: a wrong copy of your own. OLD becomes NEW in a copy of run.lang, and then CHECK must fail in SCENARIO. An empty CHECK is any check.
+-- With a fifth argument, `stop.lang`, `plan.lang` or `logic.lang`, the edit is for this file.
+-- Exit 0: all passed. 1: a check failed. 2: no scenario has this name. 4: a wait reached its limit, so nobody knows (slow).
+-- The lines of each scenario are also in build/run-test/TIME/NAME.txt, and the end is in result.txt there. NAME/runner.txt has the words of a stopped runner.
+import "logic.lang" (Flags, Job, JobName, Micros, Prompt, Reply, Schema, Tries, effortXhigh, endingWord, errOf, newJob, outOf)
+import "plan.lang" (Finished, HandOff, Limits, Plan, Replies, Stage, StageName, failedOf, newLimits, replyIn, rounds, roundsGate, runJobs, stopRun, usualLimits)
+import "run.lang" (amount, bytesAt, eachOf, hasPid, isNone, isThere, namesIn, onCut, runEntry)
+import "stop.lang" (Argv, Folder, Pid, Program, Row, SignalName, Table, bare, endsWith, groupIn, idle, isAt, isLate, killArgs, langcPath, lasting, leftText, lookFrom, makeDir, nameIn, onPath, onUnit, parentIn, proc, runAt, sameNat, say, selfOf, specAt, textOr, until, withArgs, without)
+
+def Home : Type 0 := Text
+def FilePath : Type 0 := Text
+def FileName : Type 0 := Text
+
+-- The folder of one scenario: run/ is the run, work/ the start folder of the agents, caller/ the start folder of the runner.
+def Box : Type 0 := Text
+def ScenarioName : Type 0 := Text
+def PlanName : Type 0 := Text
+def CheckName : Type 0 := Text
+def Millis : Type 0 := Int
+
+-- None: a wait reached its limit, so nobody knows.
+def Verdict : Type 0 := Option Bool
+def Check : Type 0 := Prod CheckName Verdict
+def Story : Type 0 := Script (List Check)
+
+-- The exit code (none: the time limit), and all output.
+def Ran : Type 0 := Prod (Option Nat) Text
+
+-- For each start of an agent: how many lines the runner had in the starts files of this job at that moment. So start N must see N.
+def Seen : Type 0 := Int
+def Trace : Type 0 := List (Prod JobName (List Seen))
+
+-- One line of plan/NAME.txt for the fake agent.
+def PlanLine : Type 0 := Text
+
+-- The old text must be there exactly one time.
+def Edit : Type 0 := Prod Text Text
+
+-- Each edit with the file that it changes.
+def Edits : Type 0 := List (Prod FileName Edit)
+
+def editsOf : FileName -> List Edit -> Edits := fun (f : FileName) (es : List Edit) => map (fun (e : Edit) => pair f e) es
+
+def editsOfRun : List Edit -> Edits := editsOf "run.lang"
+
+def editsOfStop : List Edit -> Edits := editsOf "stop.lang"
+
+def editsOfLogic : List Edit -> Edits := editsOf "logic.lang"
+
+def editsIn : FileName -> Edits -> List Edit := fun (f : FileName) (es : Edits) => map (fun (p : Prod FileName Edit) => second p) (filter (fun (p : Prod FileName Edit) => textEq f (first p)) es)
+
+-- The files of a copy that can have an edit.
+def editFiles : List FileName := ["stop.lang", "logic.lang", "plan.lang", "run.lang"]
+
+-- A copy does not use an edit for another file, so such an edit is refused.
+def allKnown : Edits -> Bool := fun (es : Edits) => isNone (Prod FileName Edit) (filter (fun (p : Prod FileName Edit) => isNone FileName (filter (textEq (first p)) editFiles)) es)
+
+-- A wrong copy: what changes in one file, the scenario that must fail, and the check that must fail.
+def Wrong : Type 0 := Prod (List Edit) (Prod ScenarioName CheckName)
+
+def home : Home := "/Users/oobi/Documents/errand-workflow/runner"
+
+-- The wrong copies use the same fake agent.
+def fakeDir : Folder := "/Users/oobi/Documents/errand-workflow/runner/build/run-test"
+def fakeProgram : Program := "{fakeDir}/fake-claude"
+def fakeSource : FilePath := "/Users/oobi/Documents/errand-workflow/runner/fake.lang"
+
+def waitLimit : Millis := 120000
+
+-- PURE PART
+
+def noChecks : List Check := nil
+def noJsons : List Json := nil
+
+def passes : CheckName -> Check := fun (n : CheckName) => pair n (some true)
+def slowly : CheckName -> Check := fun (n : CheckName) => pair n none
+
+def flat : Text -> Text := fun (t : Text) => textSlice (textJoin " | " (textSplit "\n" t)) 0 700
+
+def fails : CheckName -> Text -> Check := fun (n : CheckName) (why : Text) => pair "{n}: {flat why}" (some false)
+
+def wants : CheckName -> Text -> Text -> Check := fun (n : CheckName) (got wanted : Text) => boolIf (textEq got wanted) (passes n) (fails n "got {got}, wanted {wanted}")
+
+def holds : CheckName -> Bool -> Check := fun (n : CheckName) (b : Bool) => boolIf b (passes n) (fails n "this is not so")
+
+def allGood : Verdict := some true
+
+-- One wait that reached its limit makes the whole scenario slow. No check at all is a failure.
+def verdictOf : List Check -> Verdict := fun (cs : List Check) => boolIf (isNone Check cs) (some false) (fold (fun (c : Check) (r : Verdict) => bind r (fun (b : Bool) => map (fun (x : Bool) => boolAnd x b) (second c))) allGood cs)
+
+def verdictWord : Verdict -> Text := fun (v : Verdict) => option "slow" (fun (b : Bool) => boolIf b "PASS" "FAIL") v
+
+def verdictCode : Verdict -> Nat := fun (v : Verdict) => option 4 (fun (b : Bool) => boolIf b 0 1) v
+
+def traceText : Trace -> Text := fun (t : Trace) => textJoin " " (map (fun (p : Prod JobName (List Seen)) => "{first p}:{textJoin "," (map (fun (s : Seen) => intToText s) (second p))}") t)
+
+def notesOf : Text -> List Json := fun (t : Text) => bind (textSplit "\n" t) (fun (l : Text) => option noJsons (fun (j : Json) => cons j nil) (jsonDecode l))
+
+def seenOf : Json -> Seen := fun (j : Json) => option (intSub 0 1) (fun (n : Int) => n) (bind (jsonField j "seen") jsonAsInt)
+
+def hasWord : Text -> Text -> Bool := fun (word t : Text) => intLt 1 (amount Text (textSplit word t))
+
+def changed : List Edit -> Text -> Option Text := fun (es : List Edit) (t : Text) => fold (fun (e : Edit) (r : Option Text) => bind r (fun (x : Text) => (fun (ps : List Text) => boolIf (intEq (amount Text ps) 2) (some (textJoin (second e) ps)) none) (textSplit (first e) x))) (some t) es
+
+-- The laws of these four files refuse some of the wrong copies, so a copy has no laws. Each law of these files is one line.
+def withoutLaws : Text -> Text := fun (t : Text) => textJoin "\n" (filter (fun (l : Text) => boolNot (textStartsWith "def law" l)) (textSplit "\n" t))
+
+def lawPure : Path (Prod (List Verdict) (Prod Text (List (Option Text)))) (pair (map verdictOf [nil, [passes "a"], [passes "a", fails "b" "x"], [fails "b" "x", slowly "c"], [slowly "c", passes "a"]]) (pair (traceText [pair "a" [1, 2], pair "b" nil]) (map (fun (es : List Edit) => changed es "one two two") [[pair "one" "1"], [pair "two" "2"], [pair "six" "6"], nil]))) (pair [some false, some true, some false, none, none] (pair "a:1,2 b:" [some "1 two two", none, none, some "one two two"])) := refl
+
+-- An edit for each of two files, no edit, and an edit for a file that cannot have one.
+def lawEdits : Path (Prod (List (List Edit)) (List Bool)) ((fun (es : Edits) => pair (map (fun (f : FileName) => editsIn f es) ["logic.lang", "run.lang", "plan.lang"]) (map allKnown [es, nil, listAppend es (editsOf "job.lang" [pair "c" "d"])])) (listAppend (editsOfLogic [pair "a" "b"]) (editsOfRun [pair "c" "d"]))) (pair [[pair "a" "b"], [pair "c" "d"], nil] [true, true, false]) := refl
+
+-- The text of fake/NAME.end. `late`: the agent reached its own limit of 55 s, so nobody knows.
+def endedAs : Text -> Text -> Verdict := fun (wanted t : Text) => boolIf (hasWord "late" t) none (some (textEq t wanted))
+
+def lawEnds : Path (List Verdict) [endedAs "" "", endedAs "" "late\n", endedAs "" "all\n", endedAs "all\n" "all\n", endedAs "all\n" "late\n", endedAs "all\n" ""] [some true, none, some false, some true, none, some false] := refl
+
+-- What the runner can say only when its handler started the stop of this run. A stop that is slow or that leaves a process also counts here:
+-- if a process lives after it, the watcher sees that. No words, or the words about a folder without a run, do not count.
+def stopWords : List Text := ["no process of the run is left", "still there: ", "the table of the processes could not be read", "another stop or guard of this run still works", "the stop did not end in 4.5 s"]
+
+def startedStop : Text -> Bool := fun (t : Text) => boolNot (isNone Text (filter (fun (w : Text) => hasWord w t) stopWords))
+
+def lawStartedStop : Path (List Bool) (map startedStop (listAppend (map leftText [some nil, some [90, 91], none]) ["another stop or guard of this run still works, or it ended with something left.", "the stop did not end in 4.5 s: it goes on by itself\n", "", "there is no run in this folder: /x/run\n", "the stop gave no result\n"])) [true, true, true, true, true, false, false, false] := refl
+
+-- The exit of a whole run: the scenarios that ran, and the last look for processes. 2: no scenario ran, also if the look is good.
+def wholeCode : List Check -> List Check -> ExitCode := fun (ran look : List Check) => exitCodeClamp (boolIf (isNone Check ran) 2 (verdictCode (verdictOf (listAppend ran look))))
+
+def lawWhole : Path (List ExitCode) [wholeCode nil [passes "q"], wholeCode nil [slowly "q"], wholeCode [passes "a"] [passes "q"], wholeCode [passes "a"] [slowly "q"], wholeCode [passes "a", fails "b" "x"] [passes "q"], wholeCode [fails "a" "x", slowly "b"] [passes "q"]] [exitCodeClamp 2, exitCodeClamp 2, exitCodeClamp 0, exitCodeClamp 4, exitCodeClamp 1, exitCodeClamp 4] := refl
+
+def isPool : Row -> Bool := fun (r : Row) => textEq "xargs" (nameIn r)
+
+def childOf : Table -> Row -> Bool := fun (above : Table) (r : Row) => option false (fun (p : Pid) => hasPid p above) (parentIn r)
+
+-- What one look says about the guard of the run in BOX. Yes: guard0 has a child, the guard. No: the runner and its xargs live, and only the pool is in run/guard.
+-- None: this look does not say it.
+def guardOf : Box -> Table -> Verdict := fun (box : Box) (t : Table) => (fun (near : Table) => (fun (pools : Table) => (fun (others : Table) => boolIf (isNone Row (filter (childOf others) near)) (boolIf (boolAnd (isNone Row others) (boolNot (isNone Row (filter (childOf (filter (isAt (textEq "{box}/caller")) t)) pools)))) (some false) none) (some true)) (filter (fun (r : Row) => boolNot (boolOr (isPool r) (childOf pools r))) near)) (filter isPool near)) (filter (isAt (textEq "{box}/run/guard")) t)
+
+def says : Bool -> Verdict -> Bool := fun (b : Bool) (v : Verdict) => option false (fun (x : Bool) => boolIf b x (boolNot x)) v
+
+-- One look can miss a process. So it is No only if each look says No.
+def agreed : List Verdict -> Verdict := fun (vs : List Verdict) => boolIf (isNone Verdict (filter (says true) vs)) (boolIf (boolOr (isNone Verdict vs) (boolNot (isNone Verdict (filter (fun (v : Verdict) => boolNot (says false v)) vs)))) none (some false)) (some true)
+
+-- The stop sign of the run, and the texts of fake/NAME.end. The runner is dead, so only the guard can make the sign: without it no guard worked.
+-- With the sign, an agent that ended by itself after 55 s gives slow.
+def byGuard : Bool -> List Text -> Verdict := fun (sign : Bool) (ends : List Text) => boolIf sign (verdictOf (map (fun (t : Text) => pair "" (endedAs "" t)) ends)) (some false)
+
+-- What a slow check can mean.
+def explained : Text -> Check -> Check := fun (why : Text) (c : Check) => option (slowly "{first c}: {why}") (fun (_ : Bool) => c) (second c)
+
+-- The runner 10, xargs 11 with a `one` 14 below it, guard0 12 and the guard 13.
+def sampleLook : Table := [proc 10 10 none "langc" "/x/caller", proc 11 11 (some 10) "xargs" "/x/run/guard", proc 14 11 (some 11) "langc" "/x/run/guard", proc 12 12 (some 10) "langc" "/x/run/guard", proc 13 13 (some 12) "langc" "/x/run/guard"]
+
+-- One look without some of the processes, then three looks together, then the stop sign and how the agents ended.
+def lawGuard : Path (Prod (List Verdict) (Prod (List Verdict) (List Verdict))) (pair (map (fun (ps : List Pid) => guardOf "/x" (without ps sampleLook)) [nil, [10], [11], [12], [13], [12, 13], [10, 12, 13], [11, 12, 13]]) (pair (map agreed [[some true, none, none], [some false, some false, some false], [some false, none, some false], [none, none, none], [some false, some true, some false], nil]) (map (fun (c : Prod Bool (List Text)) => byGuard (first c) (second c)) [pair true ["", ""], pair true ["", "late\n"], pair true ["all\n", ""], pair false ["late\n", "late\n"], pair false ["", ""]]))) (pair [some true, some true, some true, none, none, some false, none, none] (pair [some true, some false, none, none, some true, none] [some true, none, some false, some false, some false])) := refl
+
+-- What one look says about the tool of `limit-tool`: the text of its log and the table. Yes: it is alone in BOX/work and leads its own group.
+-- No: its agent lives too, or something ended the tool, because its log has no `end`. None: the look failed, the tool did not start, or it ended by itself. Then the machine was too slow.
+def toolLives : Box -> Prod Text Table -> Verdict := fun (box : Box) (p : Prod Text Table) => (fun (rows : Table) => boolIf (boolOr (isNone Row (second p)) (boolNot (textEq "start\n" (first p)))) none (some (boolAnd (intEq 1 (amount Row rows)) (isNone Row (filter (fun (r : Row) => boolNot (intEq (groupIn r) (first r))) rows))))) (filter (isAt (textEq "{box}/work")) (second p))
+
+def sampleTool : Row := proc 20 20 (some 1) "fake-claude" "/x/work"
+
+def sampleCaller : Row := proc 10 10 none "langc" "/x/caller"
+
+def lawExplained : Path (List Check) (map (explained "why") [passes "a", slowly "b", fails "c" "x"]) [passes "a", slowly "b: why", fails "c" "x"] := refl
+
+-- The tool alone, with its agent, in the group of its agent, gone, no table. Then a tool that did not start and one that ended by itself.
+def lawTool : Path (List Verdict) (map (toolLives "/x") (listAppend (map (fun (t : Table) => pair "start\n" t) [[sampleCaller, sampleTool], [proc 19 19 (some 18) "fake-claude" "/x/work", sampleTool], [proc 20 19 (some 1) "fake-claude" "/x/work"], [sampleCaller], nil]) [pair "" [sampleCaller], pair "start\nend\n" [sampleCaller]])) [some true, some false, some false, some false, none, none, none] := refl
+
+-- THE PLANS
+
+def schemaOf : Text -> Schema := fun (t : Text) => option jsonNull (fun (j : Json) => j) (jsonDecode t)
+
+def answer : Schema := schemaOf "\{\"type\":\"object\",\"properties\":\{\"text\":\{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}"
+
+def wish : Schema := schemaOf "\{\"type\":\"object\",\"properties\":\{\"status\":\{\"type\":\"string\"},\"handoff\":\{\"type\":\"string\"}},\"required\":[\"status\",\"handoff\"],\"additionalProperties\":false}"
+
+def loose : Schema := schemaOf "\{\"type\":\"object\",\"properties\":\{\"findings\":\{\"type\":\"array\"}}}"
+
+def noFlags : Flags := nil
+
+def workOf : Box -> FsPath := fun (box : Box) => option (fsPathOf b"/tmp") (fun (p : FsPath) => p) (fsPath (textToBytes "{box}/work"))
+
+def task : Box -> Schema -> Micros -> Tries -> JobName -> Prompt -> Job := fun (box : Box) (s : Schema) (cap : Micros) (tries : Tries) (n : JobName) (p : Prompt) => newJob n "{p} [job:{n}]" (pair s s) (pair "wf-builder" (pair "opus" effortXhigh)) (pair noFlags (workOf box)) (pair cap tries)
+
+def plain : Box -> JobName -> Job := fun (box : Box) (n : JobName) => task box answer 100000 1 n "do"
+
+def stageOf : StageName -> List Job -> Stage := fun (n : StageName) (js : List Job) => pair n (fun (_ : Replies) => runJobs js)
+
+def lim : Micros -> Limits := fun (m : Micros) => usualLimits m 6 600
+
+def wordIn : Reply -> Text := fun (r : Reply) => option "no word" (fun (t : Text) => t) (bind (jsonField r "text") jsonAsText)
+
+-- The job name of a round comes from `rounds`. The first mark in the prompt is for the fake agent.
+def roundJob : Box -> Option HandOff -> Job := fun (box : Box) (h : Option HandOff) => task box wish 100000 1 "x" "{option "start" (fun (p : HandOff) => "go on with {p}") h} [job:round]"
+
+def plansOf : Box -> List (Prod PlanName Plan) := fun (box : Box) => ([
+  pair "two" (pair (lim 5000000) [stageOf "look" [plain box "look"], pair "fix" (fun (rs : Replies) => option (stopRun ["the job look gave no reply"]) (fun (r : Reply) => runJobs [task box answer 100000 1 "fix" "repair {wordIn r}"]) (replyIn "look" rs))]),
+  pair "six" (pair (lim 5000000) [stageOf "all" (map (plain box) ["a", "b", "c", "d", "e", "f"])]),
+  pair "three" (pair (lim 5000000) [stageOf "all" (map (plain box) ["a", "b", "c"])]),
+  pair "three-new" (pair (lim 5000000) [stageOf "all" [plain box "a", plain box "b", task box answer 100000 1 "c" "do it in another way"]]),
+  pair "tight" (pair (lim 250000) [stageOf "all" (map (plain box) ["ant", "bee", "cow"])]),
+  pair "wide" (pair (lim 1000000) [stageOf "all" (map (fun (n : JobName) => task box answer 50000 1 n "do") ["ant", "bee", "cow"])]),
+  pair "many" (pair (newLimits 5000000 4 2 7 600) [stageOf "all" (map (plain box) ["a", "b", "c"])]),
+  pair "no-max" (pair (lim 5000000) [stageOf "all" [plain box "a", task box loose 100000 1 "b" "do"]]),
+  pair "bad-name" (pair (lim 5000000) [stageOf "all" [plain box "a", plain box "-n"]]),
+  pair "tries" (pair (lim 5000000) [stageOf "first" [task box answer 100000 2 "m" "do", task box answer 100000 2 "r" "do", task box answer 100000 3 "k" "do"], pair "after" (fun (rs : Replies) => runJobs [task box answer 100000 1 "after" (textJoin ", " (map (fun (f : Finished) => "{first f} {endingWord (second f)}") (failedOf "first" rs)))])]),
+  pair "rounds-3" (pair (lim 5000000) (listAppend (rounds 3 "round" (roundJob box)) [roundsGate 3 "round"])),
+  pair "rounds-2" (pair (lim 5000000) (listAppend (rounds 2 "round" (roundJob box)) [roundsGate 2 "round"])),
+  pair "stop" (pair (lim 5000000) [stageOf "first" (map (plain box) ["a", "b"]), stageOf "then" (map (plain box) ["c", "d"])]),
+  pair "stop-tight" (pair (lim 250000) [stageOf "first" (map (plain box) ["a", "b"])]),
+  pair "late" (pair (newLimits 5000000 1 56 7 10) [stageOf "all" [plain box "a"]]),
+  pair "lost" (pair (newLimits 5000000 2 56 7 600) [stageOf "all" (map (plain box) ["a", "b", "c"])]),
+  pair "limit-tool" (pair (newLimits 5000000 1 56 7 10) [stageOf "all" [plain box "a"]]),
+  pair "old-limits" (pair (newLimits 5000000 2 2 7 600) [stageOf "first" (map (plain box) ["a", "b"])]),
+  pair "new-limits" (pair (newLimits 5000000 2 10 4 600) [stageOf "first" (map (plain box) ["a", "b"]), stageOf "then" [plain box "c"]]),
+  pair "three-starts" (pair (newLimits 5000000 1 3 7 600) [stageOf "all" (map (plain box) ["a", "b", "c"])]),
+  pair "four-starts" (pair (newLimits 5000000 1 4 7 600) [stageOf "all" (map (plain box) ["a", "b", "c"])]),
+  pair "one" (pair (lim 5000000) [stageOf "all" [plain box "a"]])])
+
+def noPlan : Plan := pair (lim 5000000) [pair "none" (fun (_ : Replies) => stopRun ["the test has no plan with this name"])]
+
+def planNamed : Box -> PlanName -> Plan := fun (box : Box) (n : PlanName) => fold (fun (p : Prod PlanName Plan) (rest : Plan) => boolIf (textEq n (first p)) (second p) rest) noPlan (plansOf box)
+
+def quoted : List Text -> Text := fun (ts : List Text) => jsonPrint (jsonArray (map jsonText ts))
+
+def costing : Text -> Text -> PlanLine := fun (word cost : Text) => "\{\"reply\":\{\"text\":\"{word}\"},\"cost\":{cost}}"
+
+def good : PlanLine := costing "done" "0.01"
+
+def crash : PlanLine := "\{}"
+
+def misfit : PlanLine := "\{\"reply\":\{\"other\":1},\"cost\":0.01}"
+
+def waits : List FilePath -> PlanLine := fun (ps : List FilePath) => "\{\"reply\":\{\"text\":\"done\"},\"cost\":0.01,\"waits\":{quoted ps}}"
+
+-- The agent starts this tool and waits for its end.
+def withTool : Argv -> PlanLine := fun (av : Argv) => "\{\"reply\":\{\"text\":\"x\"},\"cost\":0.01,\"runs\":{quoted av}}"
+
+def asks : Text -> HandOff -> PlanLine := fun (status : Text) (h : HandOff) => "\{\"reply\":\{\"status\":\"{status}\",\"handoff\":\"{h}\"},\"cost\":0.01}"
+
+-- FILE AND PROCESS WORK
+
+def readText : FilePath -> Script Text := fun (p : FilePath) => scriptMap (Option Bytes) Text (fun (o : Option Bytes) => option "" textOr o) (bytesAt p)
+
+def writeText : FilePath -> Text -> Script Unit := fun (p : FilePath) (t : Text) => onPath (fun (q : FsPath) => fsWrite q (textToBytes t)) p
+
+def allDone : List (Script Unit) -> Script Unit := fun (ss : List (Script Unit)) => fold (fun (s rest : Script Unit) => onUnit Unit s rest) idle ss
+
+def together : List Story -> Story := fun (ss : List Story) => fold (fun (s rest : Story) => scriptBind (List Check) (List Check) s (fun (a : List Check) => scriptMap (List Check) (List Check) (fun (b : List Check) => listAppend a b) rest)) (scriptPure (List Check) noChecks) ss
+
+def doing :Script Unit -> Story := fun (s : Script Unit) => onUnit (List Check) s (scriptPure (List Check) noChecks)
+
+def tells : Script Check -> Story := fun (s : Script Check) => scriptMap Check (List Check) (fun (c : Check) => cons c nil) s
+
+def codeIn : ProcResult -> Option Nat := fun (r : ProcResult) => fold (fun (c : Nat) (_ _ : Bytes) => some c) (fun (_ : Nat) (_ _ : Bytes) => some 99) (fun (_ : FsErr) => some 98) (fun (_ _ : Bytes) => none) (some 97) r
+
+def ranOf : ProcResult -> Ran := fun (r : ProcResult) => pair (codeIn r) "{textOr (outOf r)}{textOr (errOf r)}"
+
+def wantsExit : CheckName -> Nat -> Ran -> Check := fun (n : CheckName) (c : Nat) (r : Ran) => option (slowly n) (fun (k : Nat) => boolIf (sameNat k c) (passes n) (fails n "got exit {intToText (natToInt k)}, wanted {intToText (natToInt c)}: {second r}")) (first r)
+
+-- The guard ends the agents also when the handler of the signal does nothing. So only the words of the runner show that the handler started the stop.
+def wantsStop : CheckName -> Ran -> Check := fun (n : CheckName) (r : Ran) => option (slowly n) (fun (_ : Nat) => boolIf (startedStop (second r)) (passes n) (fails n "the runner said: {second r}")) (first r)
+
+-- The watchers end with 4 if a wait reached its limit.
+def wantsWatch : CheckName -> Ran -> Check := fun (n : CheckName) (r : Ran) => boolIf (option true (sameNat 4) (first r)) (slowly n) (wantsExit n 0 r)
+
+-- Some: the answer. None: the limit of 120 s came first.
+def decided : Script Verdict -> Script Verdict := fun (once : Script Verdict) => scriptBind Instant Verdict monotonicNow (fun (a : Instant) => scriptMap (Option Verdict) Verdict (option none (fun (v : Verdict) => v)) (until Verdict (scriptBind Verdict (Option Verdict) once (fun (v : Verdict) => scriptBind Instant (Option Verdict) monotonicNow (fun (b : Instant) => option (boolIf (isLate waitLimit a b) (scriptPure (Option Verdict) (some none)) (onUnit (Option Verdict) (sleepBounded (lasting 200)) (scriptPure (Option Verdict) none))) (fun (x : Bool) => scriptPure (Option Verdict) (some (some x))) v)))))
+
+-- True: it is so. False: the limit of 120 s came first.
+def within : Script Bool -> Script Bool := fun (once : Script Bool) => scriptMap Verdict Bool (option false (fun (b : Bool) => b)) (decided (scriptMap Bool Verdict (fun (ok : Bool) => boolIf ok (some true) none) once))
+
+def everyone : Script Table := lookFrom "/" nil
+
+-- An empty table is a look that failed, so it does not count.
+def isQuiet : Folder -> Script Bool := fun (dir : Folder) => scriptMap Table Bool (fun (t : Table) => boolAnd (boolNot (isNone Row t)) (isNone Row (filter (isAt (fun (f : Folder) => textStartsWith "{dir}/" "{f}/")) t))) everyone
+
+def quiet : Folder -> CheckName -> Story := fun (dir : Folder) (n : CheckName) => tells (scriptMap Bool Check (fun (b : Bool) => boolIf b (passes n) (slowly n)) (within (isQuiet dir)))
+
+def callerArgv : Box -> Argv := fun (box : Box) => selfOf "{home}/run-test.lang" ["caller", "{box}/run"]
+
+def startsRun : Box -> CheckName -> Nat -> Story := fun (box : Box) (n : CheckName) (c : Nat) => tells (scriptMap ProcResult Check (fun (r : ProcResult) => wantsExit n c (ranOf r)) (runAt "{box}/caller" (lasting waitLimit) 1048576 (callerArgv box)))
+
+def noStart : Prod ProcResult ProcResult := pair (procSpawnFailed fsIo) (procSpawnFailed fsIo)
+
+-- The runner and a watcher at the same time. The watcher ends last. `asked`: the checks of the runner. BOX/runner.txt has what the runner said.
+def besides : Box -> List (Ran -> Check) -> Argv -> CheckName -> Story := fun (box : Box) (asked : List (Ran -> Check)) (watch : Argv) (w : CheckName) => scriptBind (Prod ProcResult ProcResult) (List Check) (option (scriptPure (Prod ProcResult ProcResult) noStart) (fun (c1 : CmdSpec) => option (scriptPure (Prod ProcResult ProcResult) noStart) (fun (c2 : CmdSpec) => procPipe c1 b"" c2) (specAt "/" (lasting 600000) 65536 (selfOf "{home}/run-test.lang" watch))) (specAt "{box}/caller" (lasting 400000) 1048576 (callerArgv box))) (fun (rs : Prod ProcResult ProcResult) => (fun (r : Ran) => onUnit (List Check) (writeText "{box}/runner.txt" (second r)) (scriptPure (List Check) (listAppend (map (fun (f : Ran -> Check) => f r) asked) [wantsWatch w (ranOf (second rs))]))) (ranOf (first rs)))
+
+def usePlan : Box -> PlanName -> Script Unit := fun (box : Box) (n : PlanName) => writeText "{box}/run.plan" "{n}\n{box}\n"
+
+def prepare : Box -> PlanName -> List (Prod JobName (List PlanLine)) -> Story := fun (box : Box) (n : PlanName) (jobs : List (Prod JobName (List PlanLine))) => doing (allDone (listAppend (map (fun (d : Folder) => makeDir "{box}/{d}") ["caller", "second", "work/plan", "work/fake"]) (cons (usePlan box n) (map (fun (p : Prod JobName (List PlanLine)) => writeText "{box}/work/plan/{first p}.txt" (textJoin "" (map (fun (l : PlanLine) => "{l}\n") (second p)))) jobs))))
+
+def notesAt : Box -> JobName -> Script (List Json) := fun (box : Box) (n : JobName) => scriptMap Text (List Json) notesOf (readText "{box}/work/fake/{n}.log")
+
+-- The starts that the fake agent wrote down itself.
+def traces : Box -> CheckName -> Trace -> Story := fun (box : Box) (n : CheckName) (wanted : Trace) => tells (scriptMap Trace Check (fun (got : Trace) => wants n (traceText got) (traceText wanted)) (eachOf (Prod JobName (List Seen)) (Prod JobName (List Seen)) (fun (p : Prod JobName (List Seen)) => scriptMap (List Json) (Prod JobName (List Seen)) (fun (js : List Json) => pair (first p) (map seenOf js)) (notesAt box (first p))) wanted))
+
+-- The prompt of start number `k`, from 0.
+def promptHas : Box -> CheckName -> JobName -> Nat -> Text -> Story := fun (box : Box) (n : CheckName) (job : JobName) (k : Nat) (word : Text) => tells (scriptMap (List Json) Check (fun (js : List Json) => (fun (p : Text) => boolIf (hasWord word p) (passes n) (fails n "the prompt is: {p}")) (option "no start" (fun (t : Text) => t) (bind (bind (listGet js k) (fun (j : Json) => jsonField j "prompt")) jsonAsText))) (notesAt box job))
+
+def filesAre : Box -> CheckName -> Bool -> List FilePath -> Story := fun (box : Box) (n : CheckName) (there : Bool) (ps : List FilePath) => tells (scriptMap (List Bool) Check (fun (bs : List Bool) => holds n (fold (fun (b r : Bool) => boolAnd (boolIf b there (boolNot there)) r) true bs)) (eachOf FilePath Bool (fun (p : FilePath) => isThere "{box}/{p}") ps))
+
+def reportField : Box -> Text -> Script Text := fun (box : Box) (key : Text) => scriptMap Text Text (fun (t : Text) => option "no report" jsonPrint (bind (jsonDecode t) (fun (j : Json) => jsonField j key))) (readText "{box}/run/report.json")
+
+def reports : Box -> CheckName -> Text -> Text -> Story := fun (box : Box) (n : CheckName) (key wanted : Text) => tells (scriptMap Text Check (fun (got : Text) => wants n got wanted) (reportField box key))
+
+def reportHas : Box -> CheckName -> Text -> Text -> Story := fun (box : Box) (n : CheckName) (key word : Text) => tells (scriptMap Text Check (fun (got : Text) => boolIf (hasWord word got) (passes n) (fails n got)) (reportField box key))
+
+def endsOf : Box -> List JobName -> Script (List Text) := fun (box : Box) (jobs : List JobName) => eachOf JobName Text (fun (j : JobName) => readText "{box}/work/fake/{j}.end") jobs
+
+-- How the agents ended: "all\n" by themselves with all files there, "" not by themselves.
+def endsAre : Box -> CheckName -> Text -> List JobName -> Story := fun (box : Box) (n : CheckName) (wanted : Text) (jobs : List JobName) => tells (scriptMap (List Text) Check (fun (ts : List Text) => option (slowly n) (holds n) (verdictOf (map (fun (t : Text) => pair n (endedAs wanted t)) ts))) (endsOf box jobs))
+
+-- Only after SIGKILL for the runner and before the next start of the run.
+def guardEnded : Box -> CheckName -> List JobName -> Story := fun (box : Box) (n : CheckName) (jobs : List JobName) => tells (scriptBind Bool Check (isThere "{box}/run/stop") (fun (sign : Bool) => scriptMap (List Text) Check (fun (ts : List Text) => option (slowly n) (fun (b : Bool) => boolIf b (passes n) (fails n (boolIf sign "an agent ended by itself" "there is no stop sign, so no guard stopped the run"))) (byGuard sign ts)) (endsOf box jobs)))
+
+-- The names in a folder with one space between them. A folder that is not there has no names.
+def listing : FilePath -> Script Text := fun (dir : FilePath) => scriptMap (Sum Text (List Text)) Text (fun (r : Sum Text (List Text)) => either (fun (e : Text) => e) (fun (ns : List Text) => textJoin " " ns) r) (namesIn dir)
+
+def noFilesIn : Box -> CheckName -> List Folder -> Story := fun (box : Box) (n : CheckName) (ds : List Folder) => tells (scriptMap (List Text) Check (fun (ts : List Text) => wants n (textJoin "" ts) "") (eachOf Folder Text (fun (d : Folder) => listing "{box}/{d}") ds))
+
+-- THE SCENARIOS
+
+def startLabel : CheckName := "each agent started one time, and its line in the starts file was there before"
+def onlyTwoLabel : CheckName := "only the damaged and the new job start again"
+def heldLabel : CheckName := "the held job has no start"
+def sumLabel : CheckName := "the sum before the resume"
+def crashLabel : CheckName := "a misfit has 2 starts, a crash has 1"
+def recordLabel : CheckName := "the stopped job has no record"
+def refusedLabel : CheckName := "the plan is refused with exit 3"
+def foreignLabel : CheckName := "a folder with foreign files is refused with exit 2"
+def leftLabel : CheckName := "no process of the scenario is left"
+def stopLabel : CheckName := "the handler of the signal started the stop of the run"
+def lostLabel : CheckName := "the sum has each stopped agent with its cap"
+def guardLabel : CheckName := "the guard made the stop sign after the SIGKILL, and no agent ended by itself"
+
+-- A copy of a run folder can lose its empty folders. The start of a stopped agent counts also without its empty cost folder.
+def bareResume : Text := "the resume without the empty cost folders"
+def stopMoneyLabel : CheckName := "{bareResume} starts no agent"
+
+def two : Box -> Story := fun (box : Box) => together [prepare box "two" [pair "look" [costing "quartz" "0.01"], pair "fix" [good]], startsRun box "the first start ends with exit 0" 0, traces box startLabel [pair "look" [1], pair "fix" [1]], promptHas box "the second prompt has the word of the first reply" "fix" 0 "repair quartz", reports box "the report says finished" "end" "\"finished\"", startsRun box "the second start ends with exit 0" 0, traces box "the second start starts no agent" [pair "look" [1], pair "fix" [1]]]
+
+def six : Box -> Story := fun (box : Box) => scriptMap (List Check) (List Check) (fun (cs : List Check) => map (explained "this can be a slow machine or a pool that starts too few agents at the same time") cs) ((fun (names : List JobName) => together [prepare box "six" (map (fun (n : JobName) => pair n [waits (map (fun (m : JobName) => "{box}/work/fake/{m}.log") names)]) names), startsRun box "the run ends with exit 0" 0, endsAre box "all six were ready before the first one ended" "all\n" names, traces box startLabel (map (fun (n : JobName) => pair n [1]) names)]) ["a", "b", "c", "d", "e", "f"])
+
+def three : Box -> Story := fun (box : Box) => (fun (damaged : FilePath) => together [prepare box "three" [pair "a" [good, good], pair "b" [good, good], pair "c" [good, good]], startsRun box "the first start ends with exit 0" 0, doing (scriptBind Text Unit (readText damaged) (fun (t : Text) => writeText damaged (textSlice t 0 20))), doing (usePlan box "three-new"), startsRun box "the second start ends with exit 0" 0, traces box onlyTwoLabel [pair "a" [1], pair "b" [1, 2], pair "c" [1, 2]], promptHas box "the second start of c has the new prompt" "c" 1 "in another way"]) "{box}/run/results/b.json"
+
+-- ant costs 0.09. bee crashes without a cost, so its start counts with its cap of 0.1. cow does not fit in 0.25.
+-- Then the cap is 0.05: bee costs 0.04 and cow 0.03. The old start of bee must still count with 0.1.
+def money : Box -> Story := fun (box : Box) => together [prepare box "tight" [pair "ant" [costing "done" "0.09", good], pair "bee" [crash, costing "done" "0.04"], pair "cow" [costing "done" "0.03", good]], startsRun box "the first start ends with exit 1" 1, traces box heldLabel [pair "ant" [1], pair "bee" [1], pair "cow" nil], reports box "the report says held" "end" "\"held\"", reportHas box "the name of the held job is in the report" "reasons" "cow", reports box sumLabel "spent_micros" "190000", doing (usePlan box "wide"), startsRun box "the resume ends with exit 0" 0, traces box "the resume starts bee again and cow" [pair "ant" [1], pair "bee" [1, 2], pair "cow" [1]], reports box "the sum after the resume has each start with its own cap" "spent_micros" "260000"]
+
+def refusal : PlanName -> List JobName -> Box -> Story := fun (p : PlanName) (jobs : List JobName) (box : Box) => together [prepare box p (map (fun (n : JobName) => pair n [good]) jobs), startsRun box refusedLabel 3, traces box "no agent started" (map (fun (n : JobName) => pair n nil) jobs), noFilesIn box "no file in jobs and starts" ["run/jobs", "run/starts"], reports box "the report says refused" "end" "\"refused\""]
+
+def tries : Box -> Story := fun (box : Box) => together [prepare box "tries" [pair "m" [misfit, misfit, good], pair "r" [misfit, good, good], pair "k" [crash, good, good], pair "after" [good, good]], startsRun box "the run ends with exit 1" 1, traces box crashLabel [pair "m" [1, 2], pair "r" [1, 2], pair "k" [1], pair "after" [1]], promptHas box "the next stage sees the misfit" "after" 0 "m misfit", promptHas box "the next stage sees the crash" "after" 0 "k crashed", filesAre box "each job has its record in the right folder" true ["run/results/r.json", "run/failed/m.json", "run/failed/k.json"]]
+
+-- The jobs have the names round-1, round-2 and so on, so the fake agent sees no line for its mark: 0.
+def rounds3 : Box -> Story := fun (box : Box) => together [prepare box "rounds-3" [pair "round" [asks "CONTINUE" "/tmp/hand-1", asks "CONTINUE" "/tmp/hand-2", asks "DONE" ""]], startsRun box "the run ends with exit 0" 0, traces box "three rounds, one start for each" [pair "round" [0, 0, 0]], promptHas box "round 1 has no hand-off" "round" 0 "start", promptHas box "round 2 has the hand-off of round 1" "round" 1 "go on with /tmp/hand-1", promptHas box "round 3 has the hand-off of round 2" "round" 2 "go on with /tmp/hand-2"]
+
+def rounds2 : Box -> Story := fun (box : Box) => together [prepare box "rounds-2" [pair "round" [asks "CONTINUE" "/tmp/hand-1", asks "CONTINUE" "/tmp/hand-2", asks "DONE" ""]], startsRun box "a last round that asks for more ends with exit 1" 1, traces box "two rounds and not more" [pair "round" [0, 0]], reports box "the report says stopped" "end" "\"stopped\""]
+
+def recordsOf : List JobName -> List FilePath := fun (ns : List JobName) => bind ns (fun (n : JobName) => (["run/results/{n}.json", "run/failed/{n}.json"]))
+
+-- Nobody makes this file while a guard or a handler can end the agents. Only watchKill makes it, for a pool without a guard.
+def never : Box -> FilePath := fun (box : Box) => "{box}/work/never"
+
+def prepareStop : Box -> List JobName -> Story := fun (box : Box) (live : List JobName) => prepare box "stop" (map (fun (n : JobName) => pair n [boolIf (hasWord ",{n}," ",{textJoin "," live},") (waits [never box]) good, good]) ["a", "b", "c", "d"])
+
+-- The run gets the signal of Ctrl-C while the agents `live` live.
+def signalled : Box -> List JobName -> List Story := fun (box : Box) (live : List JobName) => ([prepareStop box live, besides box [wantsExit "the stopped run ends with exit 130" 130, wantsStop stopLabel] ["watchStop", box, textJoin "," live] "the agents lived, and after the stop no process of the run is left", endsAre box "no stopped agent ended by itself" "" live])
+
+def afterCut : Box -> List JobName -> List JobName -> Trace -> Trace -> List Story := fun (box : Box) (kept live : List JobName) (atStop atEnd : Trace) => ([traces box "the starts before the stop" atStop, filesAre box recordLabel false (recordsOf live), filesAre box "the jobs before the stop have their records" true (map (fun (n : JobName) => "run/results/{n}.json") kept), startsRun box "the resume ends with exit 0" 0, traces box "the resume starts only the jobs without a record" atEnd, reports box lostLabel "spent_micros" "240000"])
+
+-- `kept`: the jobs that ended before the signal. `live`: the jobs that live when it comes.
+-- No file with the name `never` is made, so only the stop ends the live agents before 55 s.
+-- An agent that ends by itself after 55 s gives slow: the stop came too late or did nothing, and nobody knows which.
+-- The sum: four good agents cost 0.01 each. The two stopped agents left no cost, so each of them counts with its cap of 0.1.
+def stopIn : Box -> List JobName -> List JobName -> Trace -> Trace -> Story := fun (box : Box) (kept live : List JobName) (atStop atEnd : Trace) => together (listAppend (signalled box live) (afterCut box kept live atStop atEnd))
+
+def stop1 : Box -> Story := fun (box : Box) => stopIn box nil ["a", "b"] [pair "a" [1], pair "b" [1], pair "c" nil, pair "d" nil] [pair "a" [1, 2], pair "b" [1, 2], pair "c" [1], pair "d" [1]]
+
+def stop2 : Box -> Story := fun (box : Box) => stopIn box ["a", "b"] ["c", "d"] [pair "a" [1], pair "b" [1], pair "c" [1], pair "d" [1]] [pair "a" [1], pair "b" [1], pair "c" [1, 2], pair "d" [1, 2]]
+
+-- SIGKILL for the runner: no handler works, so only the guard is left.
+def kill9 : Box -> Story := fun (box : Box) => (fun (live : List JobName) => together (listAppend [prepareStop box live, besides box [wantsExit "SIGKILL ended the runner, so no handler worked" 99] ["watchKill", box, textJoin "," live] "the agents and the guard lived, and after the SIGKILL no process of the run is left", guardEnded box guardLabel live] (afterCut box nil live [pair "a" [1], pair "b" [1], pair "c" nil, pair "d" nil] [pair "a" [1, 2], pair "b" [1, 2], pair "c" [1], pair "d" [1]]))) ["a", "b"]
+
+def heldStart : Box -> Text -> List Story := fun (box : Box) (which : Text) => ([startsRun box "{which} ends with exit 1" 1, traces box "{which} starts no agent" [pair "a" [1], pair "b" [1]], reports box "{which}: the report says held" "end" "\"held\"", reportHas box "{which}: the report says why" "reasons" "is held: it does not fit in the rest of the money", reports box "{which}: each stopped agent counts with its cap" "spent_micros" "200000"])
+
+-- a and b are stopped, each with a cap of 0.1. The plan stop-tight has 0.25: enough for both only if the stopped agents do not count.
+def stopMoney : Box -> Story := fun (box : Box) => (fun (live : List JobName) => together (listAppend (signalled box live) (listAppend [filesAre box recordLabel false (recordsOf live), noFilesIn box "a stopped agent left no cost line" (map (fun (n : JobName) => "run/spent/{n}") live), doing (usePlan box "stop-tight")] (listAppend (heldStart box "the resume") (listAppend [doing (allDone (map (fun (n : JobName) => onPath fsRemove "{box}/run/spent/{n}") live)), filesAre box "the empty cost folders are gone" false (map (fun (n : JobName) => "run/spent/{n}") live)] (heldStart box bareResume)))))) ["a", "b"]
+
+-- The agent writes the stop sign itself and then crashes, so no signal and no clock is necessary.
+-- The program ends with this code, its text has the word, and it does not say that nothing is left.
+def warns : CheckName -> Nat -> Text -> Argv -> Story := fun (n : CheckName) (c : Nat) (word : Text) (argv : Argv) => tells (scriptMap ProcResult Check (fun (r : ProcResult) => (fun (t : Text) => option (slowly n) (fun (k : Nat) => boolIf (boolAnd (sameNat k c) (boolAnd (hasWord word t) (boolNot (hasWord "no process of the run is left" t)))) (passes n) (fails n t)) (codeIn r)) (second (ranOf r))) (runAt "/" (lasting waitLimit) 1048576 argv))
+
+-- The time limit ends the agent. Its mark stays after a stop by hand and after a resume.
+def late : Box -> Story := fun (box : Box) => (fun (marked : CheckName -> Story) => together [prepare box "late" [pair "a" ["\{\"reply\":\{\"text\":\"x\"},\"waits\":[\"never\"]}", good]], warns "the run ends with exit 1 and names the job" 1 "agent of job a, and a tool of this agent can still be alive" (callerArgv box), marked "the run left the mark", warns "the stop ends with exit 1 and names the mark" 1 "guard/open-a-tool-can-be-alive-of-job-a" (selfOf "{home}/stop.lang" ["stop", "{box}/run", "{home}/stop.lang"]), marked "the stop left the mark", warns "the resume ends with exit 0 and names the job" 0 "agent of job a, and a tool of this agent can still be alive" (callerArgv box), marked "the resume left the mark", traces box "the job started again" [pair "a" [1, 2]]]) (fun (n : CheckName) => filesAre box n true ["run/guard/open-a-tool-can-be-alive-of-job-a"])
+
+-- A folder stands at the place of the record of a, so this record cannot be written. The pool then starts no job more, but b works for 55 s more and keeps its reply.
+def lost : Box -> Story := fun (box : Box) => together [prepare box "lost" [pair "a" [crash, good], pair "b" [crash, "\{\"reply\":\{\"text\":\"x\"},\"waits\":[\"never\"]}"], pair "c" [crash, good]], startsRun box "the first start ends with exit 1" 1, doing (makeDir "{box}/run/results/a.json/x"), startsRun box "the second start ends with exit 1" 1, traces box "no job starts after the lost record" [pair "a" [1, 2], pair "b" [1, 2], pair "c" [1]], filesAre box "the job that worked beside it has its record" true ["run/results/b.json"], reportHas box "the report says why" "reasons" "no more jobs start: "]
+
+def markFile : FilePath := "run/guard/open-a-tool-can-be-alive-of-job-a"
+def markLabel : CheckName := "the mark of the job is in RUN/guard"
+def againLabel : CheckName := "no finished job starts again, and the new job has one start"
+def noMoreLabel : CheckName := "no job starts after the job without a record"
+
+-- The table comes first and then the log. So a tool that ends between them gives no answer, and never a No.
+def toolStays : Box -> CheckName -> Story := fun (box : Box) (n : CheckName) => tells (scriptMap Verdict Check (fun (v : Verdict) => pair n v) (decided (scriptBind Table Verdict everyone (fun (t : Table) => scriptMap Text Verdict (fun (log : Text) => toolLives box (pair log t)) (readText "{box}/work/fake/tool.log")))))
+
+-- The time limit ends the agent while its tool lives in another group. The tool waits for the file `go`, at most 55 s.
+-- If the tool did not start before the limit, or if it ended before a look, the scenario is slow. The resume has the usual limit, so its agent has time.
+def limitTool : Box -> Story := fun (box : Box) => (fun (go : FilePath) => together [prepare box "limit-tool" [pair "a" [withTool [fakeProgram, "--tool", go, "--log", "{box}/work/fake/tool.log"], good]], warns "the run ends with exit 1 and names the job" 1 "agent of job a, and a tool of this agent can still be alive" (callerArgv box), toolStays box "the tool lives after its agent, in its own group", filesAre box "the job is a failure" true ["run/failed/a.json"], filesAre box "the job has no reply" false ["run/results/a.json"], filesAre box markLabel true [markFile], warns "the stop ends with exit 1 and names the job" 1 "guard/open-a-tool-can-be-alive-of-job-a" (selfOf "{home}/stop.lang" ["stop", "{box}/run", "{home}/stop.lang"]), toolStays box "the tool lives after the stop", doing (writeText go "go\n"), quiet box "the tool ended", filesAre box "the mark stays after the end of the tool" true [markFile], doing (onPath fsRemove "{box}/{markFile}"), doing (usePlan box "one"), startsRun box "the resume ends with exit 0" 0, traces box "the job started again" [pair "a" [1, 2]], filesAre box "the resume has the reply" true ["run/results/a.json"], filesAre box "the resume has no mark" false [markFile]]) "{box}/work/go"
+
+-- The first plan permits 2 starts and 7 findings. The second one permits 10 starts and 4 findings, and it has one more stage.
+def higherLimits : Box -> Story := fun (box : Box) => together [prepare box "old-limits" [pair "a" [good, good], pair "b" [good, good], pair "c" [good, good]], startsRun box "the first start ends with exit 0" 0, promptHas box "the first prompt has the old line" "a" 0 "(7 findings max, 2 agents max)", doing (usePlan box "new-limits"), startsRun box "the start with the new limits ends with exit 0" 0, traces box againLabel [pair "a" [1], pair "b" [1], pair "c" [1]], promptHas box "the prompt of the new agent has the new line" "c" 0 "(4 findings max, 10 agents max)", filesAre box "each job has its record" true ["run/results/a.json", "run/results/b.json", "run/results/c.json"], reports box "the report says finished" "end" "\"finished\""]
+
+-- The first plan has no job, so it only makes the run folder. Then a folder stands at the place of the record of a, and the jobs start one at a time.
+-- The lost start of a counts: 3 more starts do not fit in a limit of 3, but they fit in a limit of 4. Its cost counts too: 4 starts cost 0.04.
+def noRecord : Box -> Story := fun (box : Box) => together [prepare box "none" [pair "a" [good, good], pair "b" [good, good], pair "c" [good, good]], startsRun box "the start without a job ends with exit 1" 1, doing (makeDir "{box}/run/results/a.json/x"), doing (usePlan box "three-starts"), startsRun box "the run that cannot write the record ends with exit 1" 1, traces box noMoreLabel [pair "a" [1], pair "b" nil, pair "c" nil], reportHas box "the report says why" "reasons" "the mark of job a could not be written", reports box "the cost of the first job counts" "spent_micros" "10000", startsRun box "the start of the first job counts: a new start is over the limit" 3, traces box "the refused start has no agent" [pair "a" [1], pair "b" nil, pair "c" nil], doing (allDone [onPath fsRemove "{box}/run/results/a.json/x", onPath fsRemove "{box}/run/results/a.json"]), doing (usePlan box "four-starts"), startsRun box "the resume with one more start ends with exit 0" 0, traces box "the resume starts each job without a record" [pair "a" [1, 2], pair "b" [1], pair "c" [1]], reports box "the sum has the lost start" "spent_micros" "40000"]
+
+def stopSign : Box -> Story := fun (box : Box) => together [prepare box "one" [pair "a" ["\{\"writes\":[\"../run/stop\"]}", good]], startsRun box "the run ends with exit 1" 1, filesAre box recordLabel false (recordsOf ["a"]), reports box "the report says cut" "end" "\"cut\"", startsRun box "the resume ends with exit 0" 0, traces box "the job starts again" [pair "a" [1, 2]]]
+
+def foreign : Box -> Story := fun (box : Box) => together [prepare box "one" [pair "a" [good]], doing (allDone [makeDir "{box}/run", writeText "{box}/run/notes.txt" "mine\n"]), startsRun box foreignLabel 2, tells (scriptMap Text Check (fun (t : Text) => wants "only the foreign file is there" t "notes.txt") (listing "{box}/run")), tells (scriptMap Text Check (fun (t : Text) => wants "the foreign file did not change" t "mine\n") (readText "{box}/run/notes.txt")), traces box "no agent started" [pair "a" nil]]
+
+def secondStart : Box -> Story := fun (box : Box) => together [prepare box "one" [pair "a" [waits ["{box}/work/go"], good]], besides box [wantsExit "the first start ends with exit 0" 0] ["watchSecond", box, "a"] "the second start came while the agent lived", endsAre box "the agent waited for the second start" "all\n" ["a"], tells (scriptMap Text Check (fun (t : Text) => boolIf (boolAnd (textStartsWith "exit 2\n" t) (hasWord "a run lives in this folder" t)) (passes "the second start is refused with exit 2") (fails "the second start is refused with exit 2" t)) (readText "{box}/second.txt")), traces box "only the first start has an agent" [pair "a" [1]]]
+
+-- THE WRONG COPIES
+
+def wrongs : List (Prod ScenarioName Wrong) := [
+  pair "wrong-late-line" (pair [pair "scriptBind Reasons ExitCode (growFile (startsPath run (jobName j) (jobCap j)) (logBytes [intToText at])) (fun (bad : Reasons) => boolIf (isNone Reason bad) (runAgent run j c) (refuse 1 bad))" "scriptBind ExitCode ExitCode (runAgent run j c) (fun (_ : ExitCode) => scriptBind Reasons ExitCode (growFile (startsPath run (jobName j) (jobCap j)) (logBytes [intToText at])) (fun (bad : Reasons) => boolIf (isNone Reason bad) (endWith 0) (refuse 1 bad)))"] (pair "two" startLabel)),
+  pair "wrong-no-sign" (pair [pair "scriptBind Bool ExitCode (stopped run) (fun (s : Bool)" "scriptBind Bool ExitCode (scriptPure Bool false) (fun (s : Bool)"] (pair "stop-sign" recordLabel)),
+  pair "wrong-old-key" (pair [pair "either (fun (_ : Text) => none) (fun (r : Record) => some r) (resumeOf j o)" "bind o decodeRecord"] (pair "three" onlyTwoLabel)),
+  pair "wrong-crash-again" (pair [pair "mayRetry j try (recEnding r)" "intLt try (jobTries j)"] (pair "tries" crashLabel)),
+  pair "wrong-held-starts" (pair [pair "(startingIn p js)" "js"] (pair "money" heldLabel)),
+  pair "wrong-cap" (pair [pair "growFile (startsPath run (jobName j) (jobCap j))" "growFile (startsPath run (jobName j) 1)"] (pair "money" sumLabel)),
+  pair "wrong-lost-start" (pair [pair "pastOf n (pair ss cs)" "pastOf n (pair cs cs)"] (pair "stop-1" lostLabel)),
+  pair "wrong-no-stop" (pair [pair "option (onStop usualProgram dir i)" "option (bare i)"] (pair "stop-1" stopLabel)),
+  pair "wrong-foreign" (pair [pair "def notOurs : Claim := " "def notOurs : Claim := oldRun\n\ndef notOursNow : Claim := "] (pair "foreign" foreignLabel)),
+  pair "wrong-stop-money" (pair [pair "(jobPast run) (union ss cs)" "(jobPast run) cs"] (pair "stop-money" stopMoneyLabel)),
+  pair "wrong-second" (pair [pair "fun (h : Holder) => isTaken h (first s) (second s)" "fun (_ : Holder) => false"] (pair "second" "the second start is refused with exit 2")),
+  pair "wrong-no-mark" (pair [pair "boolIf (isCut r) (putFile (latePath run n)" "boolIf false (putFile (latePath run n)"] (pair "limit-tool" markLabel)),
+  pair "wrong-go-on" (pair [pair "refuse 255 (listAppend unmarked [lostLine n])" "refuse 0 (listAppend unmarked [lostLine n])"] (pair "no-record" noMoreLabel)),
+  pair "wrong-name" (pair [pair "boolIf (goodJob n) noReasons" "boolIf true noReasons"] (pair "bad-name" refusedLabel))]
+
+-- The wrong copies of stop.lang. Without a guard only xargs starts.
+def wrongStops : List (Prod ScenarioName Wrong) := [
+  pair "wrong-no-guard" (pair [pair "procPipe c1 input c2" "scriptMap ProcResult (Prod ProcResult ProcResult) (fun (r : ProcResult) => pair r r) (procRun c1 input)"] (pair "kill-9" guardLabel))]
+
+-- The wrong copies of logic.lang. The key has the line with the limits again.
+def wrongLogics : List (Prod ScenarioName Wrong) := [
+  pair "wrong-limit-key" (pair [pair "cons (keyPrompt (first a))" "cons (first a)"] (pair "new-limits" againLabel))]
+
+def copyFile : Folder -> FileName -> (Text -> Text) -> List Edit -> Script Bool := fun (dir : Folder) (f : FileName) (before : Text -> Text) (es : List Edit) => scriptBind Text Bool (readText "{home}/{f}") (fun (t : Text) => option (scriptPure Bool false) (fun (x : Text) => onUnit Bool (writeText "{dir}/{f}" x) (scriptPure Bool true)) (changed es (before t)))
+
+def asIs : Text -> Text := fun (t : Text) => t
+
+def upper : FileName -> Edit := fun (f : FileName) => pair "import \"../{f}\"" "import \"/Users/oobi/Documents/errand-workflow/{f}\""
+
+-- All processes of a copy run the files of the copy, also the guard and the stop.
+def makeCopy : Folder -> Edits -> Script Bool := fun (dir : Folder) (es : Edits) => onUnit Bool (makeDir dir) (scriptMap (List Bool) Bool (fun (bs : List Bool) => fold (fun (a b : Bool) => boolAnd a b) (allKnown es) bs) (eachOf (Script Bool) Bool (fun (s : Script Bool) => s) [copyFile dir "stop.lang" withoutLaws (cons (pair "def usualProgram : Program := \"/Users/oobi/Documents/errand-workflow/runner/stop.lang\"" "def usualProgram : Program := \"{dir}/stop.lang\"") (editsIn "stop.lang" es)), copyFile dir "logic.lang" withoutLaws (editsIn "logic.lang" es), copyFile dir "job.lang" asIs nil, copyFile dir "plan.lang" withoutLaws (listAppend [upper "sets.lang", upper "tier.lang"] (editsIn "plan.lang" es)), copyFile dir "run.lang" withoutLaws (cons (pair "def runProgram : Program := \"/Users/oobi/Documents/errand-workflow/runner/run.lang\"" "def runProgram : Program := \"{dir}/run.lang\"") (editsIn "run.lang" es)), copyFile dir "run-test.lang" asIs [pair "def home : Home := \"/Users/oobi/Documents/errand-workflow/runner\"" "def home : Home := \"{dir}\""]]))
+
+def wrongStory : (List Edit -> Edits) -> ScenarioName -> Wrong -> Box -> Story := fun (into : List Edit -> Edits) (name : ScenarioName) (w : Wrong) (box : Box) => (fun (dir : Folder) (label : CheckName) => (fun (n : CheckName) => scriptBind Bool (List Check) (makeCopy dir (into (first w))) (fun (ok : Bool) => boolIf ok (tells (scriptMap ProcResult Check (fun (r : ProcResult) => (fun (x : Ran) => boolIf (option true (sameNat 4) (first x)) (slowly n) (boolIf (boolAnd (option false (sameNat 1) (first x)) (hasWord "FAIL {label}" (second x))) (passes n) (fails n (second x)))) (ranOf r)) (runAt "/" (lasting 1200000) 1048576 (selfOf "{dir}/run-test.lang" ["only", first (second w)])))) (scriptPure (List Check) [fails n "the edit does not fit in its file"]))) "{name} is found by {first (second w)}: {label}") "{box}/copy" (second (second w))
+
+def asStories : (List Edit -> Edits) -> List (Prod ScenarioName Wrong) -> List (Prod ScenarioName (Box -> Story)) := fun (into : List Edit -> Edits) (ws : List (Prod ScenarioName Wrong)) => map (fun (w : Prod ScenarioName Wrong) => pair (first w) (wrongStory into (first w) (second w))) ws
+
+def scenarios : List (Prod ScenarioName (Box -> Story)) := listAppend [pair "two" two, pair "six" six, pair "three" three, pair "money" money, pair "many" (refusal "many" ["a", "b", "c"]), pair "no-max" (refusal "no-max" ["a", "b"]), pair "bad-name" (refusal "bad-name" ["a", "-n"]), pair "tries" tries, pair "rounds-3" rounds3, pair "rounds-2" rounds2, pair "stop-1" stop1, pair "stop-2" stop2, pair "kill-9" kill9, pair "stop-money" stopMoney, pair "stop-sign" stopSign, pair "late" late, pair "lost" lost, pair "limit-tool" limitTool, pair "new-limits" higherLimits, pair "no-record" noRecord, pair "foreign" foreign, pair "second" secondStart] (listAppend (asStories editsOfRun wrongs) (listAppend (asStories editsOfStop wrongStops) (asStories editsOfLogic wrongLogics)))
+
+-- THE TEST
+
+-- The fake agent is built again if its source changed.
+def buildFake : Script Bool := scriptBind Text Bool (readText fakeSource) (fun (new : Text) => scriptBind Text Bool (readText "{fakeDir}/fake.source") (fun (old : Text) => scriptBind Bool Bool (isThere fakeProgram) (fun (there : Bool) => boolIf (boolAnd there (textEq new old)) (scriptPure Bool true) (onUnit Bool (makeDir fakeDir) (scriptBind ProcResult Bool (runAt fakeDir (lasting 600000) 1048576 [langcPath, "build", fakeSource, "main", "-o", fakeProgram]) (fun (r : ProcResult) => boolIf (option false (sameNat 0) (codeIn r)) (onUnit Bool (writeText "{fakeDir}/fake.source" new) (scriptPure Bool true)) (onUnit Bool (say "the fake agent was not built: {second (ranOf r)}") (scriptPure Bool false))))))))
+
+def lineOf : Check -> Text := fun (c : Check) => "{verdictWord (second c)} {first c}"
+
+-- The lines go out and into a file, so they can be read while main runs.
+def sayInto : FilePath -> List Text -> Script Unit := fun (p : FilePath) (ls : List Text) => allDone (cons (writeText p "{textJoin "\n" ls}\n") (map say ls))
+
+def runOne : Folder -> Prod ScenarioName (Box -> Story) -> Script Check := fun (base : Folder) (s : Prod ScenarioName (Box -> Story)) => (fun (box : Box) => scriptBind (List Check) Check (together [doing (makeDir box), (second s) box, quiet box leftLabel]) (fun (cs : List Check) => onUnit Check (sayInto "{box}.txt" (listAppend (map lineOf cs) ["SCENARIO {first s}: {verdictWord (verdictOf cs)}"])) (scriptPure Check (pair (first s) (verdictOf cs))))) "{base}/{first s}"
+
+def countOf : Text -> List Check -> Text := fun (word : Text) (cs : List Check) => "{intToText (amount Check (filter (fun (c : Check) => textEq word (verdictWord (second c))) cs))} {word}"
+
+def runThese : List (Prod ScenarioName (Box -> Story)) -> Script ExitCode := fun (ss : List (Prod ScenarioName (Box -> Story))) => scriptBind Bool ExitCode buildFake (fun (ok : Bool) => boolIf ok (scriptBind UtcTime ExitCode utcNow (fun (u : UtcTime) => (fun (base : Folder) => scriptBind (List Check) ExitCode (eachOf (Script Check) Check (fun (s : Script Check) => s) (map (runOne base) ss)) (fun (cs : List Check) => scriptBind (List Check) ExitCode (quiet base "no process of the test is left") (fun (q : List Check) => onUnit ExitCode (sayInto "{base}/result.txt" (listAppend (map lineOf q) ["{countOf "PASS" cs}, {countOf "slow" cs}, {countOf "FAIL" cs} of {intToText (amount Check cs)}"])) (scriptPure ExitCode (wholeCode cs q))))) "{home}/build/run-test/{intToText (natToInt (utcTimeMicros u))}")) (endsWith 1))
+
+def main : Entry := entryOf 268435456 0 (runThese scenarios) bare
+
+def scenarioNames : List ScenarioName := map (fun (s : Prod ScenarioName (Box -> Story)) => first s) scenarios
+
+def only : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => onUnit ExitCode (boolIf (isNone ScenarioName (filter (textEq (at 0)) scenarioNames)) (say "no scenario has the name {at 0}. The names: {textJoin " " scenarioNames}") idle) (runThese (filter (fun (s : Prod ScenarioName (Box -> Story)) => textEq (at 0) (first s)) scenarios)))) bare
+
+-- The lines of the wrong copy are in build/run-test/TIME/wrong-copy/copy/build/run-test/TIME/SCENARIO.txt.
+def wrongCopy : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => runThese [pair "wrong-copy" (wrongStory (editsOf (boolIf (textEq (at 4) "") "run.lang" (at 4))) "wrong-copy" (pair [pair (at 2) (at 3)] (pair (at 0) (at 1))))])) bare
+
+-- caller RUN: the program that a scenario starts. RUN.plan has the name of the plan and the box.
+def caller : Entry := entryOf 1073741824 256 (withArgs (fun (at : Nat -> Text) => scriptBind Text ExitCode (readText "{at 0}.plan") (fun (t : Text) => (fun (line : Nat -> Text) => runEntry fakeProgram (planNamed (line 1) (line 0))) (fun (n : Nat) => option "" (fun (x : Text) => x) (listGet (textSplit "\n" t) n))))) onCut
+
+def agentsLive : Box -> List JobName -> Script Bool := fun (box : Box) (ns : List JobName) => scriptMap (List Bool) Bool (fun (bs : List Bool) => fold (fun (a b : Bool) => boolAnd a b) true bs) (eachOf JobName Bool (fun (n : JobName) => isThere "{box}/work/fake/{n}.log") ns)
+
+-- The look must see the agents while they live. If it cannot, "no process is left" says nothing, and the watch ends as slow.
+def seesAgents : Box -> Script Bool := fun (box : Box) => scriptMap Table Bool (fun (t : Table) => boolNot (isNone Row (filter (isAt (textEq "{box}/work")) t))) everyone
+
+-- Only a process with the start folder BOX/caller gets the signal: this is the runner of this scenario.
+def signalRunner : SignalName -> Box -> Script Bool := fun (sig : SignalName) (box : Box) => scriptBind Table Bool everyone (fun (t : Table) => option (scriptPure Bool false) (fun (av : Argv) => scriptMap ProcResult Bool (fun (r : ProcResult) => option false (sameNat 0) (codeIn r)) (runAt "/" (lasting 10000) 65536 av)) (killArgs sig (map (fun (r : Row) => first r) (filter (isAt (textEq "{box}/caller")) t))))
+
+def onlyIf : Script Bool -> Script ExitCode -> Script ExitCode := fun (s : Script Bool) (next : Script ExitCode) => scriptBind Bool ExitCode s (fun (b : Bool) => boolIf b next (endsWith 4))
+
+-- watchStop BOX JOBS: the signal comes when all these agents live. Then wait until no process of the box is left.
+def watchStop : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => onlyIf (within (agentsLive (at 0) (textSplit "," (at 1)))) (onlyIf (within (seesAgents (at 0))) (onlyIf (within (signalRunner "INT" (at 0))) (onlyIf (within (isQuiet (at 0))) (endsWith 0)))))) bare
+
+def guardNow : Box -> Script Verdict := fun (box : Box) => scriptMap (List Verdict) Verdict agreed (eachOf Box Verdict (fun (b : Box) => scriptMap Table Verdict (guardOf b) everyone) [box, box, box])
+
+-- SIGKILL for the runner. `good`: the guard lives and nobody made the stop sign before. Else the agents get the file that they wait for and end by themselves, and the watch ends with 1.
+def killNow : Box -> Bool -> Script ExitCode := fun (box : Box) (good : Bool) => onlyIf (within (signalRunner "KILL" box)) (onUnit ExitCode (boolIf good idle (onUnit Unit (say "the pool has no guard, or the stop sign was there before the SIGKILL") (writeText (never box) "go\n"))) (onlyIf (within (isQuiet box)) (endsWith (boolIf good 0 1))))
+
+-- watchKill BOX JOBS: when these agents live, wait until the guard lives or three looks show that there is none.
+def watchKill : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => onlyIf (within (agentsLive (at 0) (textSplit "," (at 1)))) (onlyIf (within (seesAgents (at 0))) (scriptBind Verdict ExitCode (decided (guardNow (at 0))) (option (endsWith 4) (fun (lives : Bool) => scriptBind Bool ExitCode (isThere "{at 0}/run/stop") (fun (early : Bool) => killNow (at 0) (boolAnd lives (boolNot early))))))))) bare
+
+-- watchSecond BOX JOB: a second start while this agent lives. The file `go` lets the agent end.
+def watchSecond : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => (fun (go : Script Unit) => scriptBind Bool ExitCode (within (agentsLive (at 0) [at 1])) (fun (there : Bool) => boolIf there (scriptBind ProcResult ExitCode (runAt "{at 0}/second" (lasting waitLimit) 1048576 (callerArgv (at 0))) (fun (r : ProcResult) => onUnit ExitCode (writeText "{at 0}/second.txt" "exit {option "none" (fun (n : Nat) => intToText (natToInt n)) (codeIn r)}\n{second (ranOf r)}") (onUnit ExitCode go (endsWith (option 4 (fun (_ : Nat) => 0) (codeIn r)))))) (onUnit ExitCode go (endsWith 4)))) (writeText "{at 0}/work/go" "go\n"))) bare

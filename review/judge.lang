@@ -1,0 +1,220 @@
+-- judge.lang: from findings, verdicts and escalations to a report and its result object. Pure.
+-- Slice 1. Evidence, the check of a reply and the join of findings come in slice 4.
+import "/Users/oobi/Documents/gpt10/ctxcat-parley/host.lang" (assess, cleanReview, hasFindings, incomplete)
+import "types.lang"
+
+-- The words of review.lang: Find, Verify, Escalate, Keep, Drop, Hold.
+def Next : Type 0 := Sum Unit (Sum Unit (Sum Unit (Sum Unit (Sum Unit Unit))))
+def nextFind : Next := inl unit
+def nextVerify : Next := inr (inl unit)
+def nextEscalate : Next := inr (inr (inl unit))
+def nextKeep : Next := inr (inr (inr (inl unit)))
+def nextDrop : Next := inr (inr (inr (inr (inl unit))))
+def nextHold : Next := inr (inr (inr (inr (inr unit))))
+
+-- One value for each step, in the order of the words above.
+def perNext : (A : Type 0) -> A -> A -> A -> A -> A -> A -> Next -> A := fun (A : Type 0) (f v e k d h : A) (n : Next) => either (fun (_ : Unit) => f) (fun (a : Sum Unit (Sum Unit (Sum Unit (Sum Unit Unit)))) => either (fun (_ : Unit) => v) (fun (b : Sum Unit (Sum Unit (Sum Unit Unit))) => either (fun (_ : Unit) => e) (fun (c : Sum Unit (Sum Unit Unit)) => either (fun (_ : Unit) => k) (fun (g : Sum Unit Unit) => either (fun (_ : Unit) => d) (fun (_ : Unit) => h) g) c) b) a) n
+
+def nextWord : Next -> Text := perNext Text "Find" "Verify" "Escalate" "Keep" "Drop" "Hold"
+
+-- Is something missing, or is all there?
+def Coverage : Type 0 := Sum Unit Unit
+def missing : Coverage := inl unit
+def complete : Coverage := inr unit
+
+-- No finding stays, or some do.
+def Survivors : Type 0 := Sum Unit Unit
+def noneLeft : Survivors := inl unit
+def someLeft : Survivors := inr unit
+
+-- What Verify said: nothing, dismissed with its words, upheld with the last severity.
+def Ballot : Type 0 := Sum Unit (Sum CheckedText Severity)
+def unverified : Ballot := inl unit
+def dismissedBy : CheckedText -> Ballot := fun (e : CheckedText) => inr (inl e)
+def upheldWith : Severity -> Ballot := fun (s : Severity) => inr (inr s)
+
+-- What Escalate said: nothing, refuted with its words, it stands.
+def Challenge : Type 0 := Sum Unit (Sum CheckedText Unit)
+def unanswered : Challenge := inl unit
+def refutedBy : CheckedText -> Challenge := fun (e : CheckedText) => inr (inl e)
+def standing : Challenge := inr (inr unit)
+
+def keptAs : Finding -> Severity -> Judged := fun (f : Finding) (s : Severity) => inl (pair f s)
+def droppedFor : Finding -> DropWhy -> Judged := fun (f : Finding) (w : DropWhy) => inr (inl (pair f w))
+def heldFor : Finding -> HoldWhy -> Judged := fun (f : Finding) (w : HoldWhy) => inr (inr (pair f w))
+def byVerify : CheckedText -> DropWhy := fun (e : CheckedText) => inl e
+def byEscalate : CheckedText -> DropWhy := fun (e : CheckedText) => inr e
+def noVerdict : HoldWhy := inl unit
+def noCritic : Severity -> HoldWhy := fun (s : Severity) => inr s
+
+-- Raw, upheld, survivors, escalated, tripwires.
+def Counts : Type 0 := Prod Count (Prod Count (Prod Count (Prod Count Count)))
+
+-- RULES
+-- The five rules of review.lang. pure-test.lang compares them with the Parley compiler.
+def beginReview : Coverage -> Next := fun (c : Coverage) => either (fun (_ : Unit) => nextHold) (fun (_ : Unit) => nextFind) c
+def dispatch : Origin -> Next := fun (o : Origin) => either (fun (_ : HunkHeader) => nextVerify) (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => nextVerify) (fun (_ : Unit) => nextKeep) r) o
+def severe : Severity -> Bool := perSeverity Bool true true false false false
+def decide : Ballot -> Next := fun (b : Ballot) => either (fun (_ : Unit) => nextHold) (fun (r : Sum CheckedText Severity) => either (fun (_ : CheckedText) => nextDrop) (fun (s : Severity) => boolIf (severe s) nextEscalate nextKeep) r) b
+def resolve : Challenge -> Next := fun (c : Challenge) => either (fun (_ : Unit) => nextHold) (fun (r : Sum CheckedText Unit) => either (fun (_ : CheckedText) => nextDrop) (fun (_ : Unit) => nextKeep) r) c
+def conclude : Coverage -> Survivors -> Status := fun (c : Coverage) (s : Survivors) => either (fun (_ : Unit) => incomplete) (fun (_ : Unit) => either (fun (_ : Unit) => cleanReview) (fun (_ : Unit) => hasFindings) s) c
+
+def noneOf : (A : Type 0) -> Option A := fun (A : Type 0) => none
+def sizeOf : (A : Type 0) -> List A -> Int := fun (A : Type 0) (xs : List A) => natToInt (listLen xs)
+
+-- The last row with this id, as the Map of the old program.
+def lastOf : (A : Type 0) -> List (Prod FindingId A) -> FindingId -> Option A := fun (A : Type 0) (rows : List (Prod FindingId A)) (n : FindingId) => fold (fun (r : Prod FindingId A) (later : Option A) => option (boolIf (intEq (first r) n) (some (second r)) (noneOf A)) (fun (a : A) => some a) later) (noneOf A) rows
+
+def Vote : Type 0 := Prod CheckedText (Sum Unit (Option Severity))
+def Reply : Type 0 := Prod CheckedText (Sum Unit Unit)
+def ballotOf : List Verdict -> Finding -> Ballot := fun (vs : List Verdict) (f : Finding) => option unverified (fun (v : Vote) => either (fun (_ : Unit) => dismissedBy (first v)) (fun (c : Option Severity) => upheldWith (option (severityOf f) (fun (s : Severity) => s) c)) (second v)) (lastOf Vote vs (idOf f))
+def challengeOf : List Refutation -> Finding -> Challenge := fun (rs : List Refutation) (f : Finding) => option unanswered (fun (v : Reply) => either (fun (_ : Unit) => refutedBy (first v)) (fun (_ : Unit) => standing) (second v)) (lastOf Reply rs (idOf f))
+def lastSeverity : Finding -> Ballot -> Severity := fun (f : Finding) (b : Ballot) => either (fun (_ : Unit) => severityOf f) (fun (r : Sum CheckedText Severity) => either (fun (_ : CheckedText) => severityOf f) (fun (s : Severity) => s) r) b
+def wordsAgainst : (B : Type 0) -> Sum Unit (Sum CheckedText B) -> Option CheckedText := fun (B : Type 0) (x : Sum Unit (Sum CheckedText B)) => either (fun (_ : Unit) => noChecked) (fun (r : Sum CheckedText B) => either (fun (e : CheckedText) => some e) (fun (_ : B) => noChecked) r) x
+
+-- In the next three, a step that cannot come here is a Hold, never a Keep.
+def afterEscalate : Finding -> Severity -> Challenge -> Judged := fun (f : Finding) (s : Severity) (c : Challenge) => (fun (h : Judged) => perNext Judged h h h (keptAs f s) (option h (fun (e : CheckedText) => droppedFor f (byEscalate e)) (wordsAgainst Unit c)) h (resolve c)) (heldFor f (noCritic s))
+def afterVerify : List Refutation -> Finding -> Ballot -> Judged := fun (rs : List Refutation) (f : Finding) (b : Ballot) => (fun (h : Judged) (s : Severity) => perNext Judged h h (afterEscalate f s (challengeOf rs f)) (keptAs f s) (option h (fun (e : CheckedText) => droppedFor f (byVerify e)) (wordsAgainst Severity b)) h (decide b)) (heldFor f noVerdict) (lastSeverity f b)
+def settle : List Verdict -> List Refutation -> Finding -> Judged := fun (vs : List Verdict) (rs : List Refutation) (f : Finding) => (fun (h : Judged) => perNext Judged h (afterVerify rs f (ballotOf vs f)) h (keptAs f (severityOf f)) h h (dispatch (originOf f))) (heldFor f noVerdict)
+def judge : List Finding -> List Verdict -> List Refutation -> List Judged := fun (fs : List Finding) (vs : List Verdict) (rs : List Refutation) => map (settle vs rs) fs
+
+-- Critical first, and the order of the ids inside one severity.
+def Rated : Type 0 := Prod Finding Severity
+def noRated : List Rated := nil
+def bySeverity : List Rated -> List Rated := fun (rs : List Rated) => fold (fun (s : Severity) (rest : List Rated) => listAppend (filter (fun (r : Rated) => intEq (severityRank s) (severityRank (second r))) rs) rest) noRated severities
+def escalates : List Verdict -> Finding -> Bool := fun (vs : List Verdict) (f : Finding) => perNext Bool false (perNext Bool false false true false false false (decide (ballotOf vs f))) false false false false (dispatch (originOf f))
+
+-- The findings for Escalate in the order of the old program, before the cap.
+def ranked : List Finding -> List Verdict -> List Finding := fun (fs : List Finding) (vs : List Verdict) => map (fun (r : Rated) => first r) (bySeverity (map (fun (f : Finding) => (fun (r : Rated) => r) (pair f (lastSeverity f (ballotOf vs f)))) (filter (escalates vs) fs)))
+
+def judgedIn : Report -> List Judged := fun (r : Report) => first (second r)
+def auditIn : Report -> Audit := fun (r : Report) => first (second (second r))
+def verdictsIn : Report -> List Verdict := fun (r : Report) => first (second (second (second r)))
+def refutationsIn : Report -> List Refutation := fun (r : Report) => second (second (second (second r)))
+def Dropped : Type 0 := Prod Finding DropWhy
+def Held : Type 0 := Prod Finding HoldWhy
+def noDropped : List Dropped := nil
+def noHeld : List Held := nil
+def keptIn : Report -> List Rated := fun (r : Report) => fold (fun (j : Judged) (rest : List Rated) => either (fun (k : Rated) => cons k rest) (fun (_ : Sum Dropped Held) => rest) j) noRated (judgedIn r)
+def droppedIn : Report -> List Dropped := fun (r : Report) => fold (fun (j : Judged) (rest : List Dropped) => either (fun (_ : Rated) => rest) (fun (o : Sum Dropped Held) => either (fun (d : Dropped) => cons d rest) (fun (_ : Held) => rest) o) j) noDropped (judgedIn r)
+def heldIn : Report -> List Held := fun (r : Report) => fold (fun (j : Judged) (rest : List Held) => either (fun (_ : Rated) => rest) (fun (o : Sum Dropped Held) => either (fun (_ : Dropped) => rest) (fun (h : Held) => cons h rest) o) j) noHeld (judgedIn r)
+def findingIn : Judged -> Finding := fun (j : Judged) => either (fun (k : Rated) => first k) (fun (o : Sum Dropped Held) => either (fun (d : Dropped) => first d) (fun (h : Held) => first h) o) j
+
+def noIds : List FindingId := nil
+def noHold : Option HoldIds := none
+def noGaps : List Gap := nil
+def holdIds : List Held -> Option HoldIds := fun (hs : List Held) => fold (fun (h : Held) (rest : Option HoldIds) => some (pair (idOf (first h)) (option noIds (fun (p : HoldIds) => cons (first p) (second p)) rest))) noHold hs
+def toldGap : Told -> Gap := fun (t : Told) => inl t
+def heldGap : HoldIds -> Gap := fun (h : HoldIds) => inr h
+def gapsOf : Report -> List Gap := fun (r : Report) => listAppend (map toldGap (first r)) (option noGaps (fun (h : HoldIds) => cons (heldGap h) noGaps) (holdIds (heldIn r)))
+def asTold : Gap -> Told := fun (g : Gap) => either (fun (t : Told) => t) (fun (h : HoldIds) => pair "Review" (textConcat "Unresolved finding ids: " (textJoin ", " (map intToText (cons (first h) (second h)))))) g
+def gapsJson : Report -> List Json := fun (r : Report) => map (fun (g : Gap) => toldJson (asTold g)) (gapsOf r)
+
+def statusOf : Report -> Status := fun (r : Report) => conclude (boolIf (intEq (sizeOf Gap (gapsOf r)) 0) complete missing) (boolIf (intEq (sizeOf Rated (keptIn r)) 0) noneLeft someLeft)
+
+-- Upheld by Verify, or a tripwire. Escalate does not change it.
+def wasUpheld : Judged -> Bool := fun (j : Judged) => either (fun (_ : Rated) => true) (fun (o : Sum Dropped Held) => either (fun (d : Dropped) => either (fun (_ : CheckedText) => false) (fun (_ : CheckedText) => true) (second d)) (fun (h : Held) => either (fun (_ : Unit) => false) (fun (_ : Severity) => true) (second h)) o) j
+def isTripwire : Finding -> Bool := fun (f : Finding) => either (fun (_ : HunkHeader) => false) (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => false) (fun (_ : Unit) => true) r) (originOf f)
+def countsOf : Report -> Counts := fun (r : Report) => (fun (js : List Judged) => pair (sizeOf Judged js) (pair (sizeOf Judged (filter wasUpheld js)) (pair (sizeOf Rated (keptIn r)) (pair (sizeOf Refutation (refutationsIn r)) (sizeOf Judged (filter (fun (j : Judged) => isTripwire (findingIn j)) js)))))) (judgedIn r)
+
+def callLimit : Count := 32
+def isOne : Reviewer -> Bool := fun (w : Reviewer) => either (fun (_ : Unit) => false) (fun (_ : Unit) => true) w
+def callsIn : Audit -> Count := fun (a : Audit) => first (first (second a))
+def expectedIn : Audit -> Count := fun (a : Audit) => second (first (second a))
+def examinedIn : Audit -> List (Prod Label Witness) := fun (a : Audit) => second (second a)
+def reliability : Report -> Text := fun (r : Report) => (fun (a : Audit) (gaps : Int) => textJoin "" ["Parley ", statusWord (statusOf r), boolIf (isOne (first a)) " (single reviewer)" "", ", ", boolIf (intEq (expectedIn a) 0) "no review ran" "{intToText (sizeOf (Prod Label Witness) (examinedIn a))}/{intToText (expectedIn a)} windows checked", ", ", intToText gaps, boolIf (intEq gaps 1) " gap, " " gaps, ", intToText (sizeOf Held (heldIn r)), " unresolved"]) (auditIn r) (sizeOf Gap (gapsOf r))
+
+def noText : List Text := nil
+def heldSeverity : Held -> Severity := fun (h : Held) => either (fun (_ : Unit) => severityOf (first h)) (fun (s : Severity) => s) (second h)
+def heldLines : List Held -> List Text := fun (hs : List Held) => boolIf (intEq (sizeOf Held hs) 0) noText (cons "## Unresolved findings" (map (fun (h : Held) => "- {placeOf (first h)} {titleOf (first h)} ({severityWord (heldSeverity h)})") hs))
+
+-- The report from the reliability line to the unresolved findings.
+def topLines : Report -> List Text := fun (r : Report) => listAppend [reliability r, "{intToText (callsIn (auditIn r))}/{intToText callLimit}{boolIf (isOne (first (auditIn r))) " review requests." " agent attempts."}"] (listAppend (map (fun (g : Gap) => "- {first (asTold g)} | {second (asTold g)}") (gapsOf r)) (heldLines (heldIn r)))
+
+def countsLine : Report -> Text := fun (r : Report) => (fun (c : Counts) => "{intToText (first c)} raw finding(s) -> {intToText (first (second c))} upheld -> {intToText (first (second (second c)))} surviving after {intToText (first (second (second (second c))))} adversarial refutation(s).") (countsOf r)
+
+def sourceMark : Origin -> Text := fun (o : Origin) => either (fun (_ : HunkHeader) => "") (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => " _(consumer sweep, outside the diff)_") (fun (_ : Unit) => " _(deterministic tripwire)_") r) o
+def keptLines : Finding -> List Text := fun (f : Finding) => listAppend ["- **{placeOf f}** {titleOf f}{sourceMark (originOf f)}", detailOf f] (option noText (fun (s : Suggestion) => boolIf (textEq s "") noText (cons "_fix:_ {s}" noText)) (suggestionOf f))
+def sectionOf : List Rated -> Severity -> List Text := fun (ks : List Rated) (s : Severity) => (fun (mine : List Rated) => boolIf (intEq (sizeOf Rated mine) 0) noText (cons "## {severityWord s} ({intToText (sizeOf Rated mine)})" (bind mine (fun (k : Rated) => keptLines (first k))))) (filter (fun (k : Rated) => intEq (severityRank s) (severityRank (second k))) ks)
+def dropText : DropWhy -> Text := fun (w : DropWhy) => either checkedText (fun (_ : CheckedText) => "refuted on escalation") w
+def droppedLines : List Dropped -> List Text := fun (ds : List Dropped) => boolIf (intEq (sizeOf Dropped ds) 0) noText (cons "## dropped by verification ({intToText (sizeOf Dropped ds)})" (map (fun (d : Dropped) => "- {placeOf (first d)} {titleOf (first d)} -- {dropText (second d)}") ds))
+def emptyLines : Report -> List Text := fun (r : Report) => either (fun (_ : Unit) => cons "No findings survived verification." noText) (fun (_ : Sum Unit Unit) => noText) (statusOf r)
+
+-- The report from the first severity to the end, without the blanks at the start of a line.
+def bodyLines : Report -> List Text := fun (r : Report) => listAppend (bind severities (sectionOf (keptIn r))) (listAppend (emptyLines r) (droppedLines (droppedIn r)))
+
+def parleyJson : Report -> Json := fun (r : Report) => (fun (a : Audit) => object (listAppend [intPair "version" 1, intPair "calls" (callsIn a), intPair "limit" callLimit, intPair "expected" (expectedIn a), pair "examined" (jsonArray (map witnessJson (examinedIn a))), pair "gaps" (jsonArray (gapsJson r))] (boolIf (isOne (first a)) (cons (textPair "mode" "single-reviewer") noPair) noPair))) (auditIn r)
+def countsJson : Counts -> Json := fun (c : Counts) => object [intPair "raw" (first c), intPair "upheld" (first (second c)), intPair "survivors" (first (second (second c))), intPair "escalated" (first (second (second (second c)))), intPair "tripwires" (second (second (second (second c))))]
+
+-- The fields that slice 1 can know. Those of the plan and the whole report text come in slice 4.
+def resultJson : Report -> Json := fun (r : Report) => object [textPair "status" (statusWord (statusOf r)), textPair "reliability" (reliability r), pair "parley" (parleyJson r), pair "unresolved" (jsonArray (map (fun (h : Held) => findingJson (first h)) (heldIn r))), pair "counts" (countsJson (countsOf r)), pair "survivors" (jsonArray (map (fun (k : Rated) => findingJson (first k)) (keptIn r))), pair "findings" (jsonArray (map (fun (j : Judged) => findingJson (findingIn j)) (judgedIn r))), pair "verdicts" (jsonArray (map verdictJson (verdictsIn r))), pair "escalations" (jsonArray (map refutationJson (refutationsIn r)))]
+-- END OF RULES
+
+def Answer : Type 0 := Sum Next Status
+def step : Next -> Answer := fun (n : Next) => inl n
+def outcome : Status -> Answer := fun (s : Status) => inr s
+def wordOf : Answer -> Text := fun (a : Answer) => either nextWord statusWord a
+
+-- The order of `keys` in embed.lang.
+def ruleCases : List Answer := [step (beginReview complete), step (beginReview missing), step (dispatch (finderAt "@@")), step (dispatch tripwire), step (decide unverified), step (decide (dismissedBy sampleText)), step (decide (upheldWith medium)), step (decide (upheldWith critical)), step (resolve unanswered), step (resolve (refutedBy sampleText)), step (resolve standing), outcome (conclude complete noneLeft), outcome (conclude complete someLeft), outcome (conclude missing noneLeft), outcome (conclude missing someLeft)]
+def embedWords : List Text := ["Find", "Hold", "Verify", "Keep", "Hold", "Drop", "Keep", "Escalate", "Hold", "Drop", "Keep", "Clean", "Findings", "Incomplete", "Incomplete"]
+
+def lawRules : Path (List Text) (map wordOf ruleCases) embedWords := refl
+
+-- Only critical and high go to Escalate (ctxcat-review.js:1529). One value for each severity, in the order of `severities`.
+def lawSevere : Path (List Bool) (map severe severities) [true, true, false, false, false] := refl
+
+def sample : FindingId -> Origin -> Severity -> Finding := fun (n : FindingId) (o : Origin) (s : Severity) => pair n (pair o (pair (pair "a.rs" (reported 3 (some 5))) (pair s (pair "T{intToText n}" (pair "D{intToText n}" (pair "+x" none))))))
+def finder : Origin := finderAt "@@"
+def s0 : Finding := sample 0 finder medium
+def s1 : Finding := sample 1 finder low
+def s2 : Finding := sample 2 finder high
+def s3 : Finding := sample 3 finder high
+def s4 : Finding := sample 4 sweep critical
+def s5 : Finding := sample 5 finder low
+def s6 : Finding := sample 6 finder high
+def s7 : Finding := sample 7 tripwire high
+def samples : List Finding := [s0, s1, s2, s3, s4, s5, s6, s7]
+def saying : Text -> CheckedText := fun (t : Text) => pair t (pair "b" (pair "c" ""))
+
+-- Two verdicts for 0, and the last one counts. No verdict for 1. 2 is dismissed. 5 goes up to high, 6 goes down to low. 7 is a tripwire: a verdict and a critic against it count for nothing.
+def verdicts : List Verdict := [pair 0 (pair (saying "old") dismissal), pair 0 (pair sampleText (upheldAs none)), pair 2 (pair (saying "no") dismissal), pair 3 (pair sampleText (upheldAs none)), pair 4 (pair sampleText (upheldAs none)), pair 5 (pair sampleText (upheldAs (some high))), pair 6 (pair sampleText (upheldAs (some low))), pair 7 (pair (saying "no") dismissal)]
+
+-- No critic for 4. 3 is refuted, 5 stands.
+def refutations : List Refutation := [pair 3 (pair (saying "wrong") refutes), pair 5 (pair sampleText stands), pair 7 (pair (saying "wrong") refutes)]
+
+def lawJudge : Path (List Judged) (judge samples verdicts refutations) [keptAs s0 medium, heldFor s1 noVerdict, droppedFor s2 (byVerify (saying "no")), droppedFor s3 (byEscalate (saying "wrong")), heldFor s4 (noCritic critical), keptAs s5 high, keptAs s6 low, keptAs s7 high] := refl
+
+-- Critical before high, else the order of the ids. 6 went down to low, 7 is a tripwire: both stay out.
+def lawRanked : Path (List FindingId) (map idOf (ranked samples verdicts)) [4, 3, 5] := refl
+
+def audit : Count -> Count -> Audit := fun (calls expected : Count) => pair agents (pair (pair calls expected) (boolIf (intEq expected 0) nil sampleWitnesses))
+def reportFrom : List Told -> List Finding -> List Verdict -> List Refutation -> Report := fun (gs : List Told) (fs : List Finding) (vs : List Verdict) (rs : List Refutation) => pair gs (pair (judge fs vs rs) (pair (audit 3 1) (pair vs rs)))
+def oneGap : List Told := [pair "find:x" "No matching evidence for a.rs at offset 10"]
+
+def cleanReport : Report := reportFrom nil nil nil nil
+def droppedReport : Report := reportFrom nil [s2] verdicts nil
+def keptReport : Report := reportFrom nil [s0, s5, s6] verdicts refutations
+def gapReport : Report := reportFrom oneGap nil nil nil
+def gapKeptReport : Report := reportFrom oneGap [s0] verdicts nil
+def heldReport : Report := reportFrom nil [s0, s1] verdicts nil
+def fullReport : Report := reportFrom oneGap samples verdicts refutations
+def stopReport : Report := pair [pair "Index" "No diff"] (pair nil (pair (pair oneReviewer (pair (pair 0 0) nil)) (pair nil nil)))
+def reports : List Report := [gapReport, gapKeptReport, heldReport, keptReport, cleanReport, droppedReport]
+
+def lawStatus : Path (List Status) (map statusOf reports) [incomplete, incomplete, incomplete, hasFindings, cleanReview, cleanReview] := refl
+
+-- HOST reads each result that our writer makes, with the same status.
+def lawHost : Path (List Status) (map (fun (r : Report) => assess (resultJson r)) reports) (map statusOf reports) := refl
+
+def lawCounts : Path (List Counts) (map countsOf [cleanReport, fullReport]) [pair 0 (pair 0 (pair 0 (pair 0 0))), pair 8 (pair 6 (pair 4 (pair 3 1)))] := refl
+
+def lawReliability : Path (List Text) (map reliability [cleanReport, keptReport, fullReport, stopReport]) ["Parley Clean, 1/1 windows checked, 0 gaps, 0 unresolved", "Parley Findings, 1/1 windows checked, 0 gaps, 0 unresolved", "Parley Incomplete, 1/1 windows checked, 2 gaps, 2 unresolved", "Parley Incomplete (single reviewer), no review ran, 1 gap, 0 unresolved"] := refl
+
+-- The gap of the held findings comes last and names their ids.
+def lawGaps : Path (List Json) (gapsJson fullReport) [toldJson (pair "find:x" "No matching evidence for a.rs at offset 10"), toldJson (pair "Review" "Unresolved finding ids: 1, 4")] := refl
+
+def lawTop : Path (List Text) (topLines fullReport) ["Parley Incomplete, 1/1 windows checked, 2 gaps, 2 unresolved", "3/32 agent attempts.", "- find:x | No matching evidence for a.rs at offset 10", "- Review | Unresolved finding ids: 1, 4", "## Unresolved findings", "- a.rs:3-5 T1 (low)", "- a.rs:3-5 T4 (critical)"] := refl
+
+-- Survivors by their last severity, then the dropped ones with the reason.
+def lawBody : Path (List (List Text)) (map bodyLines [cleanReport, gapReport, droppedReport, fullReport]) [["No findings survived verification."], nil, ["No findings survived verification.", "## dropped by verification (1)", "- a.rs:3-5 T2 -- no b c"], ["## high (2)", "- **a.rs:3-5** T5", "D5", "- **a.rs:3-5** T7 _(deterministic tripwire)_", "D7", "## medium (1)", "- **a.rs:3-5** T0", "D0", "## low (1)", "- **a.rs:3-5** T6", "D6", "## dropped by verification (2)", "- a.rs:3-5 T2 -- no b c", "- a.rs:3-5 T3 -- refuted on escalation"]] := refl

@@ -1,0 +1,879 @@
+-- The general rules of a run: jobs and keys, stream and endings, reply check, money, records, resume.
+-- Every definition here is pure. LOGIC-API.md has the public names.
+
+def JobName : Type 0 := Text
+
+def Prompt : Type 0 := Text
+
+def Model : Type 0 := Text
+
+def Flags : Type 0 := List Text
+
+def Schema : Type 0 := Json
+
+def Schemas : Type 0 := Prod Schema Schema
+
+-- The kind of agent.
+def AgentType : Type 0 := Text
+
+-- low, medium, high, xhigh, max: a sum of five cases, because a program cannot declare a new type (rule R1).
+def Effort : Type 0 := Sum Unit (Sum Unit (Sum Unit (Sum Unit Unit)))
+
+-- Who does the work.
+def Worker : Type 0 := Prod AgentType (Prod Model Effort)
+
+-- The folder in which the agent starts.
+def StartFolder : Type 0 := FsPath
+
+-- How the agent starts.
+def Launch : Type 0 := Prod Flags StartFolder
+
+def Ask : Type 0 := Prod Prompt (Prod Schemas (Prod Worker Launch))
+
+def Micros : Type 0 := Int
+
+def Tries : Type 0 := Int
+
+def Allowance : Type 0 := Prod Micros Tries
+
+def Job : Type 0 := Prod JobName (Prod Ask Allowance)
+
+def JobKey : Type 0 := Text
+
+def effortLow : Effort := inl unit
+
+def effortMedium : Effort := inr (inl unit)
+
+def effortHigh : Effort := inr (inr (inl unit))
+
+def effortXhigh : Effort := inr (inr (inr (inl unit)))
+
+def effortMax : Effort := inr (inr (inr (inr unit)))
+
+def efforts : List Effort := [effortLow, effortMedium, effortHigh, effortXhigh, effortMax]
+
+def effortWord : Effort -> Text := fun (e : Effort) => either (fun (_ : Unit) => "low") (fun (a : Sum Unit (Sum Unit (Sum Unit Unit))) => either (fun (_ : Unit) => "medium") (fun (b : Sum Unit (Sum Unit Unit)) => either (fun (_ : Unit) => "high") (fun (c : Sum Unit Unit) => either (fun (_ : Unit) => "xhigh") (fun (_ : Unit) => "max") c) b) a) e
+
+-- None for each other word.
+def effortOf : Text -> Option Effort := fun (t : Text) => listGet (filter (fun (e : Effort) => textEq t (effortWord e)) efforts) 0
+
+def lawEffort : Path (List (Option Effort)) (map effortOf ["low", "medium", "high", "xhigh", "max", "High", ""]) [some effortLow, some effortMedium, some effortHigh, some effortXhigh, some effortMax, none, none] := refl
+
+def CallId : Type 0 := Text
+
+def ToolName : Type 0 := Text
+
+def ToolUse : Type 0 := Prod ToolName Json
+
+def Returned : Type 0 := Prod Bool Text
+
+def Call : Type 0 := Prod ToolUse (Option Returned)
+
+def Damage : Type 0 := List Text
+
+def Final : Type 0 := Json
+
+-- The kind of an API error, one of the words in `apiKinds`. Only `apiKind` makes it, so it never has free text of the stream.
+def ApiKind : Type 0 := Text
+
+-- The sign of an API error at the end of the stream. Left: an error or a reached limit. Right: (such a sign, if there is one too, the kind of a retry that got no answer).
+def EndSign : Type 0 := Sum ApiKind (Prod (Option ApiKind) ApiKind)
+
+-- (the sign if the agent ended by itself, the sign for a time-out)
+def Signs : Type 0 := Prod (Option EndSign) (Option ApiKind)
+
+def Events : Type 0 := Prod Damage (Prod (List Call) (Prod (List Model) (Prod (Option Final) Signs)))
+
+def Reply : Type 0 := Json
+
+def Problem : Type 0 := Text
+
+def Unsupported : Type 0 := List Text
+
+def Fit : Type 0 := Sum Unsupported (List Problem)
+
+def OverBudget : Type 0 := Unit
+
+def Misfit : Type 0 := List Problem
+
+def Crash : Type 0 := Int
+
+def TimedOut : Type 0 := Int
+
+def CutStream : Type 0 := Damage
+
+def OtherError : Type 0 := Text
+
+-- An API error, and the number of damaged lines if the time limit stopped the agent.
+def ApiEnd : Type 0 := Prod ApiKind (Option TimedOut)
+
+def Fault : Type 0 := Sum OverBudget (Sum Misfit (Sum Crash (Sum TimedOut (Sum CutStream (Sum ApiEnd OtherError)))))
+
+def Ending : Type 0 := Sum Fault Reply
+
+def Halt : Type 0 := Sum Crash (Sum Unit OtherError)
+
+def Span : Type 0 := Prod Int Int
+
+def Seen : Type 0 := Prod (List Call) (List Model)
+
+def Record : Type 0 := Prod (Prod JobKey Model) (Prod Ending (Prod Micros (Prod Span Seen)))
+
+def WhyRun : Type 0 := Text
+
+def Resume : Type 0 := Sum WhyRun Record
+
+def Ledger : Type 0 := Prod Micros (Prod Micros Micros)
+
+def Held : Type 0 := List Job
+
+def amount : (A : Type 0) -> List A -> Int := fun (A : Type 0) (xs : List A) => natToInt (listLen xs)
+
+def count : List Text -> Int := amount Text
+
+def isEmpty : (A : Type 0) -> List A -> Bool := fun (A : Type 0) (xs : List A) => intEq (amount A xs) 0
+
+def isThere : (A : Type 0) -> Option A -> Bool := fun (A : Type 0) (o : Option A) => option false (fun (_ : A) => true) o
+
+def isIn : Text -> List Text -> Bool := fun (x : Text) (ys : List Text) => fold (fun (y : Text) (r : Bool) => boolOr (textEq x y) r) false ys
+
+def hasPart : Text -> Text -> Bool := fun (part t : Text) => intLt 1 (count (textSplit part t))
+
+def distinct : List Text -> List Text := fun (xs : List Text) => fold (fun (x : Text) (r : List Text) => cons x (filter (fun (y : Text) => boolNot (textEq x y)) r)) nil xs
+
+def unless : Bool -> Text -> List Text := fun (ok : Bool) (t : Text) => boolIf ok nil [t]
+
+def joined : List (List Text) -> List Text := fun (xs : List (List Text)) => bind xs (fun (x : List Text) => x)
+
+def orEmpty : Option Text -> Text := fun (o : Option Text) => option "" (fun (t : Text) => t) o
+
+def obj : List (Prod Text Json) -> Json := fun (ps : List (Prod Text Json)) => jsonObject (fold (fun (p : Prod Text Json) (m : Map Text Json) => mapInsert m (first p) (second p)) mapEmpty ps)
+
+def textsJson : List Text -> Json := fun (ts : List Text) => jsonArray (map (fun (t : Text) => jsonText t) ts)
+
+def asText : Json -> Option Text := fun (j : Json) => jsonAsText j
+
+def getText : Json -> Text -> Option Text := fun (j : Json) (k : Text) => bind (jsonField j k) asText
+
+def getInt : Json -> Text -> Option Int := fun (j : Json) (k : Text) => bind (jsonField j k) (fun (v : Json) => jsonAsInt v)
+
+def textAt : Json -> Text -> Text := fun (j : Json) (k : Text) => orEmpty (getText j k)
+
+def boolAt : Json -> Text -> Bool := fun (j : Json) (k : Text) => option false (fun (b : Bool) => b) (bind (jsonField j k) jsonAsBool)
+
+def arrayAt : Json -> Text -> List Json := fun (j : Json) (k : Text) => option nil (fun (xs : List Json) => xs) (bind (jsonField j k) jsonAsArray)
+
+def namesAt : Json -> List Text := fun (j : Json) => option nil (fun (m : Map Text Json) => mapFold (fun (k : Text) (_ : Json) (r : List Text) => cons k r) nil m) (jsonAsObject j)
+
+def newJob : JobName -> Prompt -> Schemas -> Worker -> Launch -> Allowance -> Job := fun (n : JobName) (p : Prompt) (s : Schemas) (w : Worker) (l : Launch) (a : Allowance) => pair n (pair (pair p (pair s (pair w l))) a)
+
+def jobName : Job -> JobName := fun (j : Job) => first j
+
+def jobAsk : Job -> Ask := fun (j : Job) => first (second j)
+
+def jobPrompt : Job -> Prompt := fun (j : Job) => first (jobAsk j)
+
+-- A line of the limits with any numbers. plan.lang puts it into each prompt.
+def linePattern : Pattern Text := matched (then (literal "(") (then (oneOrMore digit) (then (literal " findings max, ") (then (oneOrMore digit) (literal " agents max)")))))
+
+-- Each line becomes a line break. The pattern has no line break, so the text around a removed line cannot join into a new line.
+def cutLines : Prompt -> Prompt := fun (p : Prompt) => patReplaceAll linePattern (fun (_ : Text) => "\n") p
+
+-- All lines, and the lines from the first one that is not empty.
+def LinesLeft : Type 0 := Prod (List Text) (List Text)
+
+def noLinesLeft : LinesLeft := pair nil nil
+
+def dropBreaks : Prompt -> Prompt := fun (p : Prompt) => textJoin "\n" (second (fold (fun (l : Text) (r : LinesLeft) => (fun (all : List Text) => pair all (boolIf (textEq l "") (second r) all)) (cons l (first r))) noLinesLeft (textSplit "\n" p)))
+
+-- What the key covers of a prompt: not the line of the limits, so a new limit does not start and pay a finished job again.
+-- A prompt without such a line stays as it is.
+def keyPrompt : Prompt -> Prompt := fun (p : Prompt) => (fun (q : Prompt) => boolIf (textEq p q) p (dropBreaks q)) (cutLines p)
+
+def jobSent : Job -> Schema := fun (j : Job) => first (first (second (jobAsk j)))
+
+def jobChecked : Job -> Schema := fun (j : Job) => second (first (second (jobAsk j)))
+
+def jobWorker : Job -> Worker := fun (j : Job) => first (second (second (jobAsk j)))
+
+def jobLaunch : Job -> Launch := fun (j : Job) => second (second (second (jobAsk j)))
+
+def jobType : Job -> AgentType := fun (j : Job) => first (jobWorker j)
+
+def jobModel : Job -> Model := fun (j : Job) => first (second (jobWorker j))
+
+def jobEffort : Job -> Effort := fun (j : Job) => second (second (jobWorker j))
+
+def jobFlags : Job -> Flags := fun (j : Job) => first (jobLaunch j)
+
+def jobFolder : Job -> StartFolder := fun (j : Job) => second (jobLaunch j)
+
+def jobCap : Job -> Micros := fun (j : Job) => first (second (second j))
+
+def jobTries : Job -> Tries := fun (j : Job) => second (second (second j))
+
+def jobReserve : Job -> Micros := fun (j : Job) => intMul (jobCap j) (jobTries j)
+
+def withAllowance : Allowance -> Job -> Job := fun (a : Allowance) (j : Job) => pair (jobName j) (pair (jobAsk j) a)
+
+def framed : Text -> Text := fun (t : Text) => "{intToText (natToInt (bytesLen (textToBytes t)))}:{t}"
+
+def workerParts : Worker -> List Text := fun (w : Worker) => cons (first w) (cons (first (second w)) (cons (effortWord (second (second w))) nil))
+
+-- The number of flags stands before the flags. The folder is in hex, because a path can have bytes that are not text.
+def launchParts : Launch -> List Text := fun (l : Launch) => cons (hexEncode (fsPathBytes (second l))) (cons (intToText (count (first l))) (first l))
+
+-- What the key covers. Name, cap and tries are not in it.
+def keyParts : Ask -> List Text := fun (a : Ask) => cons (keyPrompt (first a)) (cons (jsonPrint (first (first (second a)))) (cons (jsonPrint (second (first (second a)))) (listAppend (workerParts (first (second (second a)))) (launchParts (second (second (second a)))))))
+
+def keyText : Ask -> Text := fun (a : Ask) => textJoin "" (map framed (keyParts a))
+
+def keyOf : Ask -> JobKey := fun (a : Ask) => hexEncode (sha256ToBytes (sha256 (textToBytes (keyText a))))
+
+def jobKey : Job -> JobKey := fun (j : Job) => keyOf (jobAsk j)
+
+def pow10 : Int -> Int := fun (n : Int) => second (fold (fun (s : Prod Int Int) => pair (intAdd (first s) 1) (boolIf (intLt (first s) n) (intMul (second s) 10) (second s))) (pair 0 1) 60)
+
+def ceilDiv : Int -> Int -> Option Int := fun (d p : Int) => option none (fun (by : NonZero Int) => some (first (intDivMod (intAdd d (intSub p 1)) by))) (nonZero p)
+
+def scaled : Int -> Int -> Option Micros := fun (d shift : Int) => boolIf (boolOr (intLt 60 shift) (intLt shift (-60))) none (boolIf (intLt shift 0) (ceilDiv d (pow10 (intSub 0 shift))) (some (intMul d (pow10 shift))))
+
+def halves : Text -> Text -> Option (Prod Text (Option Text)) := fun (sep t : Text) => (fun (ps : List Text) => boolIf (isThere Text (listGet ps 2)) none (some (pair (orEmpty (listGet ps 0)) (listGet ps 1)))) (textSplit sep t)
+
+def digits : Text -> Option Int := fun (t : Text) => boolIf (hasPart "-" t) none (textToInt t)
+
+-- A plus sign can occur only once, at the start of the exponent.
+def exponent : Option Text -> Option Int := fun (o : Option Text) => option (some 0) (fun (t : Text) => boolIf (textStartsWith "+" t) (digits (textSlice t 1 (textLen t))) (textToInt t)) o
+
+def usdToMicros : Text -> Option Micros := fun (t : Text) => bind (halves "e" (textJoin "e" (textSplit "E" t))) (fun (m : Prod Text (Option Text)) => bind (exponent (second m)) (fun (e : Int) => bind (halves "." (first m)) (fun (p : Prod Text (Option Text)) => bind (digits "{first p}{orEmpty (second p)}") (fun (d : Int) => scaled d (intSub (intAdd e 6) (count (textSplit "" (orEmpty (second p)))))))))
+
+def costOf : Final -> Option Micros := fun (f : Final) => bind (jsonField f "total_cost_usd") (fun (c : Json) => usdToMicros (jsonPrint c))
+
+def costOr : Micros -> Option Micros -> Micros := fun (cap : Micros) (cost : Option Micros) => option cap (fun (m : Micros) => m) cost
+
+def charge : Micros -> Option Final -> Micros := fun (cap : Micros) (f : Option Final) => costOr cap (bind f costOf)
+
+def badLine : Text := "a line is not an event"
+
+def badBytes : Text := "bytes that are not text"
+
+def looseResult : Text := "a tool result without its call"
+
+def longest : Bytes -> Option (Prod Text Int) := fun (b : Bytes) => fold (fun (k : Int) (r : Option (Prod Text Int)) => option r (fun (t : Text) => some (pair t k)) (bind (intToNat (intSub (natToInt (bytesLen b)) k)) (fun (n : Nat) => bytesToText (bytesSlice b 0 n)))) none [0, 1, 2, 3]
+
+def readLine : Text -> Sum Text Json := fun (t : Text) => option (inl badLine) (fun (j : Json) => option (inl badLine) (fun (_ : Text) => inr j) (getText j "type")) (jsonDecode t)
+
+def isType : Text -> Json -> Bool := fun (t : Text) (j : Json) => textEq (textAt j "type") t
+
+def messagesOf : Text -> List Json -> List Json := fun (who : Text) (es : List Json) => bind (filter (isType who) es) (fun (e : Json) => option nil (fun (m : Json) => cons m nil)(jsonField e "message"))
+
+def blocksOf : Text -> Text -> List Json -> List Json := fun (who what : Text) (es : List Json) => filter (isType what) (bind (messagesOf who es) (fun (m : Json) => arrayAt m "content"))
+
+def blockText : Json -> Text := fun (b : Json) => option (jsonPrint b) (fun (t : Text) => t) (getText b "text")
+
+def resultText : Json -> Text := fun (r : Json) => option "" (fun (c : Json) => option (option (jsonPrint c) (fun (bs : List Json) => textJoin "\n" (map blockText bs)) (jsonAsArray c)) (fun (t : Text) => t) (jsonAsText c)) (jsonField r "content")
+
+def usesOf : List Json -> List (Prod CallId ToolUse) := fun (es : List Json) => map (fun (b : Json) => pair (textAt b "id") (pair (textAt b "name") (option jsonNull (fun (i : Json) => i) (jsonField b "input")))) (blocksOf "assistant" "tool_use" es)
+
+def returnsOf : List Json -> List (Prod CallId Returned) := fun (es : List Json) => map (fun (b : Json) => pair (textAt b "tool_use_id") (pair (boolAt b "is_error") (resultText b))) (blocksOf "user" "tool_result" es)
+
+def returnFor : List (Prod CallId Returned) -> CallId -> Option Returned := fun (rs : List (Prod CallId Returned)) (id : CallId) => fold (fun (r : Prod CallId Returned) (rest : Option Returned) => boolIf (textEq (first r) id) (some (second r)) rest) none rs
+
+def callsOf : List Json -> List Call := fun (es : List Json) => (fun (rs : List (Prod CallId Returned)) => map (fun (u : Prod CallId ToolUse) => pair (second u) (returnFor rs (first u))) (usesOf es)) (returnsOf es)
+
+def looseOf : List Json -> Damage := fun (es : List Json) => (fun (ids : List CallId) => bind (returnsOf es) (fun (r : Prod CallId Returned) => unless (isIn (first r) ids) looseResult)) (map (fun (u : Prod CallId ToolUse) => first u) (usesOf es))
+
+def modelsOf : List Json -> List Model := fun (es : List Json) => distinct (map (fun (m : Json) => textAt m "model") (messagesOf "assistant" es))
+
+def lastOne : List Json -> Option Json := fun (es : List Json) => fold (fun (e : Json) (rest : Option Json) => option (some e) (fun (l : Json) => some l) rest) none es
+
+def finalOf : List Json -> Option Final := fun (es : List Json) => lastOne (filter (isType "result") es)
+
+def unknownKind : ApiKind := "unknown"
+
+-- The words that the docs give for the field `error` of an assistant line.
+def apiKinds : List ApiKind := ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", unknownKind]
+
+def apiKind : Text -> ApiKind := fun (w : Text) => boolIf (isIn w apiKinds) w unknownKind
+
+-- The model name of a message that claude made itself, for example the text of an API error.
+def claudeItself : Model := "<synthetic>"
+
+-- Such a message without an error word is no answer and no sign.
+def isFiller : Json -> Bool := fun (e : Json) => boolAnd (isType "assistant" e) (boolAnd (option false (fun (m : Json) => textEq (textAt m "model") claudeItself) (jsonField e "message")) (option true (fun (_ : Text) => false) (getText e "error")))
+
+-- Only the last assistant line counts: after an older error an answer came.
+def saidError : List Json -> Option ApiKind := fun (es : List Json) => bind (lastOne (filter (isType "assistant") es)) (fun (e : Json) => bind (getText e "error") (fun (w : Text) => some (apiKind w)))
+
+-- A limit that was reached counts only if no answer and no better news came after it.
+def limitError : List Json -> Option ApiKind := fun (es : List Json) => bind (lastOne (filter (fun (e : Json) => boolOr (isType "assistant" e) (isType "rate_limit_event" e)) es)) (fun (e : Json) => boolIf (option false (fun (i : Json) => textEq (textAt i "status") "rejected") (jsonField e "rate_limit_info")) (some (apiKind "rate_limit")) none)
+
+def withoutFiller : List Json -> List Json := fun (es : List Json) => filter (fun (e : Json) => boolNot (isFiller e)) es
+
+-- An error or a reached limit at the end of the stream. For a line `api_retry` see `lostRetry`, for a time-out see `waitSign`.
+def apiSign : List Json -> Option ApiKind := fun (es : List Json) => (fun (ls : List Json) => option (limitError ls) (fun (k : ApiKind) => some k) (saidError ls)) (withoutFiller es)
+
+-- claude says that it tries a request again after an API error.
+def isRetry : Json -> Bool := fun (e : Json) => boolAnd (isType "system" e) (textEq (textAt e "subtype") "api_retry")
+
+def isNews : Json -> Bool := isType "rate_limit_event"
+
+-- A line that says how the work stands: an answer or an error, the end, a retry, news on the limit.
+def isWord : Json -> Bool := fun (e : Json) => boolOr (isNews e) (boolOr (isRetry e) (boolOr (isType "assistant" e) (isType "result" e)))
+
+-- Good news on the limit cancels older bad news, and nothing else.
+def withoutGoodNews : List Json -> List Json := fun (es : List Json) => boolIf (isThere ApiKind (limitError (filter isNews es))) es (filter (fun (e : Json) => boolNot (isNews e)) es)
+
+-- The kind of a retry. A retry is always a sign, also without a kind.
+def retryKind : Json -> Option ApiKind := fun (e : Json) => boolIf (isRetry e) (some (option unknownKind apiKind (getText e "error"))) none
+
+-- A retry that got no answer: no assistant line came after the last one. A message that claude made itself without an error word is no answer.
+def lostRetry : List Json -> Option ApiKind := fun (es : List Json) => bind (lastOne (filter (fun (e : Json) => boolOr (isRetry e) (isType "assistant" e)) (withoutFiller es))) retryKind
+
+def saidSign : ApiKind -> EndSign := fun (k : ApiKind) => inl k
+
+def retrySign : Option ApiKind -> ApiKind -> EndSign := fun (older : Option ApiKind) (k : ApiKind) => inr (pair older k)
+
+def endSign : List Json -> Option EndSign := fun (es : List Json) => option (bind (apiSign es) (fun (k : ApiKind) => some (saidSign k))) (fun (k : ApiKind) => some (retrySign (apiSign es) k)) (lostRetry es)
+
+def signSaid : EndSign -> Option ApiKind := fun (x : EndSign) => either (fun (k : ApiKind) => some k) (fun (p : Prod (Option ApiKind) ApiKind) => first p) x
+
+def signRetry : EndSign -> Option ApiKind := fun (x : EndSign) => either (fun (_ : ApiKind) => none) (fun (p : Prod (Option ApiKind) ApiKind) => some (second p)) x
+
+def overBudgetSubtype : Text := "error_max_budget_usd"
+
+def sentMisfitSubtype : Text := "error_max_structured_output_retries"
+
+def maxTurnsSubtype : Text := "error_max_turns"
+
+def runErrorSubtype : Text := "error_during_execution"
+
+-- These two result lines have an ending of their own, also with an error, a reached limit or a status number. Only a retry without an answer is stronger than the second one: see `retryEnds`.
+def ownSubtypes : List Text := [overBudgetSubtype, sentMisfitSubtype]
+
+-- The docs of Claude Code have five subtypes: `success`, the two above with an ending of their own, and these two. With these two claude names its own failure, so this is no unknown shape.
+def reportedSubtypes : List Text := [maxTurnsSubtype, runErrorSubtype]
+
+-- A result line with `is_error` true is an API error only with a second sign: a sign in the stream, or the number of the HTTP status.
+def apiFault : Option ApiKind -> Final -> Option ApiKind := fun (sign : Option ApiKind) (f : Final) => boolIf (boolAt f "is_error") (option (bind (getInt f "api_error_status") (fun (_ : Int) => some unknownKind)) (fun (k : ApiKind) => some k) sign) none
+
+-- Missing means false. A malformed flag cannot establish success.
+def errorFlag : Final -> Option Bool := fun (f : Final) => option (some false) jsonAsBool (jsonField f "is_error")
+
+def isGoodFinal : Final -> Bool := fun (f : Final) => boolAnd (textEq (textAt f "subtype") "success") (option false boolNot (errorFlag f))
+
+-- The exit code was not 0. A time-out has no exit code.
+def isBroken : Option Crash -> Bool := fun (c : Option Crash) => option false (fun (code : Crash) => boolNot (intEq code 0)) c
+
+-- After the end no answer can come. So a retry without an answer counts before a documented error, and with an exit code other than 0 before each result line that is not good. Only over budget stays as it is.
+def retryEnds : Option Crash -> Final -> Bool := fun (c : Option Crash) (f : Final) => boolAnd (boolNot (textEq (textAt f "subtype") overBudgetSubtype)) (boolOr (isIn (textAt f "subtype") (cons sentMisfitSubtype reportedSubtypes)) (boolAnd (isBroken c) (boolNot (isGoodFinal f))))
+
+-- One rule for the result line, for an end by itself and for a time-out.
+def finalFault : Option Crash -> Option EndSign -> Final -> Option ApiKind := fun (c : Option Crash) (sign : Option EndSign) (f : Final) => option (boolIf (isIn (textAt f "subtype") ownSubtypes) none (apiFault (bind sign signSaid) f)) (fun (k : ApiKind) => some k) (boolIf (retryEnds c f) (bind sign signRetry) none)
+
+-- Without a result line an error or a reached limit counts with each exit code, because no document gives the exit code after an API error. A retry counts only with an exit code other than 0.
+def cutFault : Crash -> Option EndSign -> Option ApiKind := fun (code : Crash) (sign : Option EndSign) => option (bind sign signSaid) (fun (k : ApiKind) => some k) (boolIf (isBroken (some code)) (bind sign signRetry) none)
+
+-- What one line says about the API, if it is no result line.
+def troubleOf : Json -> Option ApiKind := fun (e : Json) => boolIf (isRetry e) (retryKind e) (boolIf (isNews e) (limitError [e]) (saidError [e]))
+
+-- For a time-out: the API error or the retry that was the last news, and no answer came after it. Else the result line, if it is an API error by the rule for an end by itself.
+def waitSign : List Json -> Option ApiKind := fun (es : List Json) => option (bind (finalOf es) (finalFault none (endSign es))) (fun (k : ApiKind) => some k) (bind (lastOne (filter isWord (withoutGoodNews (withoutFiller es)))) troubleOf)
+
+-- (a line that cannot be read was met, the lines after it), from the end of the stream.
+def Tail : Type 0 := Prod Bool (List Json)
+
+def noTail : Tail := pair false nil
+
+def badEnd : Text -> Sum Text Json := fun (w : Text) => inl w
+
+-- The lines after the last line that cannot be read. Such a line can be a cut answer, so nothing before it is the last news.
+def readable : List (Sum Text Json) -> List Json := fun (ls : List (Sum Text Json)) => second (fold (fun (l : Sum Text Json) (r : Tail) => boolIf (first r) r (either (fun (_ : Text) => pair true (second r)) (fun (j : Json) => pair false (cons j (second r))) l)) noTail ls)
+
+def eventsOf : Damage -> List (Sum Text Json) -> Events := fun (lost : Damage) (ls : List (Sum Text Json)) => (fun (es : List Json) => pair (joined [lost, bind ls (fun (l : Sum Text Json) => either (fun (w : Text) => cons w nil)(fun (_ : Json) => nil) l), looseOf es]) (pair (callsOf es) (pair (modelsOf es) (pair (finalOf es) (pair (endSign es) (waitSign (readable (listAppend ls (map badEnd lost))))))))) (bind ls (fun (l : Sum Text Json) => either (fun (_ : Text) => nil) (fun (j : Json) => cons j nil) l))
+
+def readStream : Bytes -> Events := fun (b : Bytes) => option (eventsOf [badBytes] nil) (fun (p : Prod Text Int) => eventsOf (unless (intEq (second p) 0) badBytes) (map readLine (filter (fun (t : Text) => boolNot (textEq t "")) (textSplit "\n" (first p))))) (longest b)
+
+def eventsDamage : Events -> Damage := fun (e : Events) => first e
+
+def eventsCalls : Events -> List Call := fun (e : Events) => first (second e)
+
+def eventsModels : Events -> List Model := fun (e : Events) => first (second (second e))
+
+def eventsFinal : Events -> Option Final := fun (e : Events) => first (second (second (second e)))
+
+def eventsApi : Events -> Option EndSign := fun (e : Events) => first (second (second (second (second e))))
+
+-- The API error or the retry that was the last news of the stream, else the API error of the result line. It counts only for a time-out.
+def eventsWait : Events -> Option ApiKind := fun (e : Events) => second (second (second (second (second e))))
+
+def maxDepth : Nat := 12
+
+def keywords : List Text := ["type", "properties", "required", "additionalProperties", "items", "enum", "title", "description"]
+
+def kinds : List Text := ["object", "array", "string", "integer", "boolean"]
+
+def kindOf : Json -> Text := fun (v : Json) => boolIf (isThere (Map Text Json) (jsonAsObject v)) "object" (boolIf (isThere (List Json) (jsonAsArray v)) "array" (boolIf (isThere Text (jsonAsText v)) "string" (boolIf (isThere Int (jsonAsInt v)) "integer" (boolIf (isThere Bool (jsonAsBool v)) "boolean" "other"))))
+
+def isNameList : Json -> Bool := fun (j : Json) => option false (fun (xs : List Json) => isEmpty Json (filter (fun (x : Json) => boolNot (isThere Text (jsonAsText x))) xs)) (jsonAsArray j)
+
+def under : Text -> List Text -> List Text := fun (k : Text) (ps : List Text) => map (fun (p : Text) => "{k}: {p}") ps
+
+def eachField : (Text -> Json -> List Text) -> Json -> List Text := fun (f : Text -> Json -> List Text) (j : Json) => option nil (fun (m : Map Text Json) => mapFold (fun (k : Text) (v : Json) (r : List Text) => listAppend (f k v) r) nil m) (jsonAsObject j)
+
+def shape : Json -> Text -> (Json -> Bool) -> Text -> List Text := fun (s : Json) (k : Text) (ok : Json -> Bool) (what : Text) => option nil (fun (v : Json) => unless (ok v) "{k} is not {what}") (jsonField s k)
+
+def typeProblem : Schema -> List Text := fun (s : Schema) => option (unless (isThere Json (jsonField s "enum")) "no type and no enum") (fun (t : Json) => unless (isIn (orEmpty (jsonAsText t)) kinds) "type {jsonPrint t}") (jsonField s "type")
+
+def schemaStep : (Schema -> List Text) -> Schema -> List Text := fun (deep : Schema -> List Text) (s : Schema) => boolIf (textEq (kindOf s) "object") (joined [bind (namesAt s) (fun (k : Text) => unless (isIn k keywords) "keyword {k}"), typeProblem s, shape s "required" isNameList "a list of names", shape s "additionalProperties" (fun (v : Json) => textEq (kindOf v) "boolean") "a boolean", shape s "enum" (fun (v : Json) => textEq (kindOf v) "array") "a list", shape s "properties" (fun (v : Json) => textEq (kindOf v) "object") "an object", option nil (eachField (fun (k : Text) (v : Json) => under k (deep v))) (jsonField s "properties"), option nil deep (jsonField s "items")]) ["the schema is not an object"]
+
+def schemaProblems : Schema -> Unsupported := fold (fun (deep : Schema -> List Text) => schemaStep deep) (fun (_ : Schema) => cons "the schema is too deep" nil) maxDepth
+
+def enumProblem : Schema -> Json -> List Problem := fun (s : Schema) (v : Json) => option nil (fun (_ : Json) => unless (isIn (jsonPrint v) (map (fun (x : Json) => jsonPrint x) (arrayAt s "enum"))) "not in enum") (jsonField s "enum")
+
+def propertyOf : Schema -> Text -> Option Schema := fun (s : Schema) (k : Text) => bind (jsonField s "properties") (fun (ps : Json) => jsonField ps k)
+
+def isClosed : Schema -> Bool := fun (s : Schema) => option false (fun (b : Bool) => boolNot b) (bind (jsonField s "additionalProperties") jsonAsBool)
+
+def objectProblems : (Schema -> Json -> List Problem) -> Schema -> Json -> List Problem := fun (deep : Schema -> Json -> List Problem) (s : Schema) (v : Json) => joined [bind (arrayAt s "required") (fun (k : Json) => unless (isThere Json (jsonField v (orEmpty (jsonAsText k)))) "{orEmpty (jsonAsText k)} is missing"), bind (namesAt v) (fun (k : Text) => unless (boolOr (boolNot (isClosed s)) (isThere Schema (propertyOf s k))) "{k} is not allowed"), eachField (fun (k : Text) (x : Json) => option nil (fun (p : Schema) => under k (deep p x)) (propertyOf s k)) v]
+
+def arrayProblems : (Schema -> Json -> List Problem) -> Schema -> Json -> List Problem := fun (deep : Schema -> Json -> List Problem) (s : Schema) (v : Json) => option nil (fun (i : Schema) => option nil (fun (xs : List Json) => bind xs (deep i)) (jsonAsArray v)) (jsonField s "items")
+
+def valueStep : (Schema -> Json -> List Problem) -> Schema -> Json -> List Problem := fun (deep : Schema -> Json -> List Problem) (s : Schema) (v : Json) => joined [option nil (fun (t : Json) => unless (textEq (orEmpty (jsonAsText t)) (kindOf v)) "expected {orEmpty (jsonAsText t)}, found {kindOf v}") (jsonField s "type"), enumProblem s v, boolIf (textEq (kindOf v) "object") (objectProblems deep s v) nil, arrayProblems deep s v]
+
+def valueProblems : Schema -> Json -> List Problem := fold (fun (deep : Schema -> Json -> List Problem) => valueStep deep) (fun (_ : Schema) (_ : Json) => cons "the value is too deep" nil) maxDepth
+
+def notCheckable : Unsupported -> Fit := fun (u : Unsupported) => inl u
+
+def compared : List Problem -> Fit := fun (ps : List Problem) => inr ps
+
+def checkReply : Schema -> Json -> Fit := fun (s : Schema) (v : Json) => (fun (u : Unsupported) => boolIf (isEmpty Text u) (compared (valueProblems s v)) (notCheckable u)) (schemaProblems s)
+
+def replyFits : Fit -> Bool := fun (f : Fit) => either (fun (_ : Unsupported) => false) (fun (ps : List Problem) => isEmpty Problem ps) f
+
+def endReplied : Reply -> Ending := fun (r : Reply) => inr r
+
+def endOverBudget : Ending := inl (inl unit)
+
+def endMisfit : Misfit -> Ending := fun (m : Misfit) => inl (inr (inl m))
+
+def endCrashed : Crash -> Ending := fun (c : Crash) => inl (inr (inr (inl c)))
+
+def endTimedOut : TimedOut -> Ending := fun (n : TimedOut) => inl (inr (inr (inr (inl n))))
+
+def endCut : CutStream -> Ending := fun (d : CutStream) => inl (inr (inr (inr (inr (inl d)))))
+
+def endApiWith : Text -> Option TimedOut -> Ending := fun (w : Text) (o : Option TimedOut) => inl (inr (inr (inr (inr (inr (inl (pair (apiKind w) o)))))))
+
+def endApi : Text -> Ending := fun (w : Text) => endApiWith w none
+
+-- The time limit stopped the agent while it had an API error. The number is the number of damaged lines, as in `endTimedOut`.
+def endApiLate : Text -> TimedOut -> Ending := fun (w : Text) (n : TimedOut) => endApiWith w (some n)
+
+def endOther : OtherError -> Ending := fun (t : OtherError) => inl (inr (inr (inr (inr (inr (inr t))))))
+
+def onEnding : (A : Type 0) -> (Reply -> A) -> A -> (Misfit -> A) -> (Crash -> A) -> (TimedOut -> A) -> (CutStream -> A) -> (ApiEnd -> A) -> (OtherError -> A) -> Ending -> A := fun (A : Type 0) (replied : Reply -> A) (over : A) (misfit : Misfit -> A) (crashed : Crash -> A) (late : TimedOut -> A) (cut : CutStream -> A) (api : ApiEnd -> A) (other : OtherError -> A) (e : Ending) => either (fun (f : Fault) => either (fun (_ : OverBudget) => over) (fun (g : Sum Misfit (Sum Crash (Sum TimedOut (Sum CutStream (Sum ApiEnd OtherError))))) => either misfit (fun (h : Sum Crash (Sum TimedOut (Sum CutStream (Sum ApiEnd OtherError)))) => either crashed (fun (i : Sum TimedOut (Sum CutStream (Sum ApiEnd OtherError))) => either late (fun (k : Sum CutStream (Sum ApiEnd OtherError)) => either cut (fun (l : Sum ApiEnd OtherError) => either api other l) k) i) h) g) f) replied e
+
+def apiWord : Text := "api-error"
+
+def endingWord : Ending -> Text := onEnding Text (fun (_ : Reply) => "replied") "over-budget" (fun (_ : Misfit) => "misfit") (fun (_ : Crash) => "crashed") (fun (_ : TimedOut) => "timed-out") (fun (_ : CutStream) => "cut-stream") (fun (_ : ApiEnd) => apiWord) (fun (_ : OtherError) => "other-error")
+
+def replyOf : Ending -> Option Reply := onEnding (Option Reply) (fun (r : Reply) => some r) none (fun (_ : Misfit) => none) (fun (_ : Crash) => none) (fun (_ : TimedOut) => none) (fun (_ : CutStream) => none) (fun (_ : ApiEnd) => none) (fun (_ : OtherError) => none)
+
+def unknownMark : Text := "unknown subtype: "
+
+def unknownShape : Text -> OtherError := fun (sub : Text) => "{unknownMark}{boolIf (textEq sub "") "(none)" sub}"
+
+def isUnknownShape : Ending -> Bool := onEnding Bool (fun (_ : Reply) => false) false (fun (_ : Misfit) => false) (fun (_ : Crash) => false) (fun (_ : TimedOut) => false) (fun (_ : CutStream) => false) (fun (_ : ApiEnd) => false) (fun (t : OtherError) => textStartsWith unknownMark t)
+
+def isEnding : Text -> Ending -> Bool :=fun (w : Text) (e : Ending) => textEq (endingWord e) w
+
+def isApi : Ending -> Bool := isEnding apiWord
+
+def halted : Crash -> Halt := fun (c : Crash) => inl c
+
+def haltedByTime : Halt := inr (inl unit)
+
+def neverRan : OtherError -> Halt := fun (t : OtherError) => inr (inr t)
+
+def haltOf : ProcResult -> Halt := fun (r : ProcResult) => fold (fun (code : Nat) (_ _ : Bytes) => halted (natToInt code)) (fun (sig : Nat) (_ _ : Bytes) => halted (intAdd 128 (natToInt sig))) (fun (_ : FsErr) => neverRan "the program did not start") (fun (_ _ : Bytes) => haltedByTime) (neverRan "the output is over its cap") r
+
+def outOf : ProcResult -> Bytes := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => out) (fun (_ : Nat) (out _ : Bytes) => out) (fun (_ : FsErr) => b"") (fun (out _ : Bytes) => out) b"" r
+
+-- The second output (stderr).
+def errOf : ProcResult -> Bytes := fun (r : ProcResult) => fold (fun (_ : Nat) (_ err : Bytes) => err) (fun (_ : Nat) (_ err : Bytes) => err) (fun (_ : FsErr) => b"") (fun (_ err : Bytes) => err) b"" r
+
+def reportedError : Text -> OtherError := fun (sub : Text) => "claude reported {sub}"
+
+-- For a subtype that has no ending of its own.
+def oddSubtype : Text -> OtherError := fun (sub : Text) => boolIf (isIn sub reportedSubtypes) (reportedError sub) (unknownShape sub)
+
+def noFinalLine : Text := "no result line"
+
+def judged : Schema -> Final -> Ending := fun (s : Schema) (f : Final) => option (endMisfit ["no structured reply"]) (fun (v : Reply) => either (fun (u : Unsupported) => endOther "schema not checkable: {textJoin "; " u}") (fun (ps : List Problem) => boolIf (isEmpty Problem ps) (endReplied v) (endMisfit ps)) (checkReply s v)) (jsonField f "structured_output")
+
+def reportedSuccess : Schema -> Final -> Ending := fun (s : Schema) (f : Final) => option (endOther "success with a non-boolean is_error") (fun (bad : Bool) => boolIf bad (endOther "success with is_error") (judged s f)) (errorFlag f)
+
+def finalEnding : Schema -> Crash -> Option EndSign -> Final -> Ending := fun (s : Schema) (code : Crash) (sign : Option EndSign) (f : Final) => (fun (sub : Text) => option (boolIf (textEq sub overBudgetSubtype) endOverBudget (boolIf (textEq sub sentMisfitSubtype) (endMisfit ["claude gave up on the sent schema"]) (boolIf (boolNot (textEq sub "success")) (endOther (oddSubtype sub)) (boolIf (intEq code 0) (reportedSuccess s f) (endCrashed code))))) endApi (finalFault (some code) sign f)) (textAt f "subtype")
+
+def codeEnding : Schema -> Crash -> Events -> Ending := fun (s : Schema) (code : Crash) (e : Events) => boolIf (isEmpty Text (eventsDamage e)) (option (option (boolIf (intEq code 0) (endCut [noFinalLine]) (endCrashed code)) endApi (cutFault code (eventsApi e))) (finalEnding s code (eventsApi e)) (eventsFinal e)) (endCut (eventsDamage e))
+
+def endingOf : Schema -> Halt -> Events -> Ending := fun (s : Schema) (h : Halt) (e : Events) => either (fun (code : Crash) => codeEnding s code e) (fun (r : Sum Unit OtherError) => either (fun (_ : Unit) => option (endTimedOut (count (eventsDamage e))) (fun (k : ApiKind) => endApiLate k (count (eventsDamage e))) (eventsWait e)) endOther r) h
+
+def recKey : Record -> JobKey := fun (r : Record) => first (first r)
+
+def recModel : Record -> Model := fun (r : Record) => second (first r)
+
+def recEnding : Record -> Ending := fun (r : Record) => first (second r)
+
+def recCost : Record -> Micros := fun (r : Record) => first (second (second r))
+
+def recSpan : Record -> Span := fun (r : Record) => first (second (second (second r)))
+
+def recCalls : Record -> List Call := fun (r : Record) => first (second (second (second (second r))))
+
+def recModels : Record -> List Model := fun (r : Record) => second (second (second (second (second r))))
+
+def newRecord : Prod JobKey Model -> Ending -> Micros -> Span -> Seen -> Record := fun (k : Prod JobKey Model) (e : Ending) (c : Micros) (w : Span) (s : Seen) => pair k (pair e (pair c (pair w s)))
+
+def clipMark : Text := " [clipped]"
+
+def clipLimit : Nat := 4096
+
+def clip : Nat -> Text -> Text := fun (n : Nat) (t : Text) => boolIf (intLe (natToInt (bytesLen (textToBytes t))) (natToInt n)) t (option clipMark (fun (p : Prod Text Int) => "{first p}{clipMark}") (longest (bytesSlice (textToBytes t) 0 n)))
+
+def clipCall : Call -> Call := fun (c : Call) => pair (first c) (option none (fun (r : Returned) => some (pair (first r) (clip clipLimit (second r)))) (second c))
+
+def recordOfRun : Job -> Span -> Halt -> Bytes -> Record := fun (j : Job) (w : Span) (h : Halt) (out : Bytes) => (fun (e : Events) => newRecord (pair (jobKey j) (jobModel j)) (endingOf (jobChecked j) h e) (charge (jobCap j) (eventsFinal e)) w (pair (map clipCall (eventsCalls e)) (eventsModels e))) (readStream out)
+
+def endingJson : Ending -> Json := fun (e : Ending) => (fun (tagged : List (Prod Text Json) -> Json) => onEnding Json (fun (r : Reply) => tagged [pair "reply" r]) (tagged nil) (fun (m : Misfit) => tagged [pair "problems" (textsJson m)]) (fun (c : Crash) => tagged [pair "code" (jsonInt c)]) (fun (n : TimedOut) => tagged [pair "damaged" (jsonInt n)]) (fun (d : CutStream) => tagged [pair "why" (textsJson d)]) (fun (a : ApiEnd) => tagged (cons (pair "kind" (jsonText (first a))) (option nil (fun (n : TimedOut) => ([pair "timed-out" (jsonInt n)])) (second a)))) (fun (t : OtherError) => tagged [pair "error" (jsonText t)]) e) (fun (ps : List (Prod Text Json)) => obj (cons (pair "is" (jsonText (endingWord e))) ps))
+
+def callJson : Call -> Json := fun (c : Call) => obj [pair "name" (jsonText (first (first c))), pair "input" (second (first c)), pair "result" (option jsonNull (fun (r : Returned) => obj [pair "is_error" (jsonBool (first r)), pair "text" (jsonText (second r))]) (second c))]
+
+def recordJson : Record -> Json := fun (r : Record) => obj [pair "key" (jsonText (recKey r)), pair "model" (jsonText (recModel r)), pair "ending" (endingJson (recEnding r)), pair "cost" (jsonInt (recCost r)), pair "start" (jsonInt (first (recSpan r))), pair "end" (jsonInt (second (recSpan r))), pair "calls" (jsonArray (map callJson (recCalls r))), pair "models" (textsJson (recModels r))]
+
+def encodeRecord : Record -> Bytes := fun (r : Record) => textToBytes (jsonPrint (recordJson r))
+
+def everyOf : (A : Type 0) -> (Json -> Option A) -> List Json -> Option (List A) := fun (A : Type 0) (f : Json -> Option A) (js : List Json) => fold (fun (j : Json) (r : Option (List A)) => bind (f j) (fun (a : A) => bind r (fun (rest : List A) => some (cons a rest)))) (some nil) js
+
+def getList : (A : Type 0) -> (Json -> Option A) -> Json -> Text -> Option (List A) := fun (A : Type 0) (f : Json -> Option A) (j : Json) (k : Text) => bind (bind (jsonField j k) (fun (v : Json) => jsonAsArray v)) (everyOf A f)
+
+def decodeApi : Json -> Option Ending := fun (j : Json) => bind (getText j "kind") (fun (k : Text) => option (some (endApi k)) (fun (v : Json) => bind (jsonAsInt v) (fun (n : TimedOut) => some (endApiLate k n))) (jsonField j "timed-out"))
+
+def decodeEnding : Json -> Option Ending :=fun (j : Json) => bind (getText j "is") (fun (w : Text) => boolIf (textEq w "replied") (bind (jsonField j "reply") (fun (r : Json) => some (endReplied r))) (boolIf (textEq w "over-budget") (some endOverBudget) (boolIf (textEq w "misfit") (bind (getList Text asText j "problems") (fun (m : Misfit) => some (endMisfit m))) (boolIf (textEq w "crashed") (bind (getInt j "code") (fun (c : Int) => some (endCrashed c))) (boolIf (textEq w "timed-out") (bind (getInt j "damaged") (fun (n : Int) => some (endTimedOut n))) (boolIf (textEq w "cut-stream") (bind (getList Text asText j "why") (fun (d : CutStream) => some (endCut d))) (boolIf (textEq w "other-error") (bind (getText j "error") (fun (t : Text) => some (endOther t))) (boolIf (textEq w apiWord) (decodeApi j) none))))))))
+
+def decodeReturned : Json -> Option (Option Returned) := fun (j : Json) => boolIf (textEq (jsonPrint j) "null") (some none) (bind (bind (jsonField j "is_error") (fun (v : Json) => jsonAsBool v)) (fun (e : Bool) => bind (getText j "text") (fun (t : Text) => some (some (pair e t)))))
+
+def decodeCall : Json -> Option Call := fun (j : Json) => bind (getText j "name") (fun (n : Text) => bind (jsonField j "input") (fun (i : Json) => bind (bind (jsonField j "result") decodeReturned) (fun (r : Option Returned) => some (pair (pair n i) r))))
+
+def recordFrom : Json -> Option Record := fun (j : Json) => bind (getText j "key") (fun (k : JobKey) => bind (getText j "model") (fun (m : Model) => bind (bind (jsonField j "ending") decodeEnding) (fun (e : Ending) => bind (getInt j "cost") (fun (c : Micros) => bind (getInt j "start") (fun (s : Int) => bind (getInt j "end") (fun (t : Int) => bind (getList Call decodeCall j "calls") (fun (cs : List Call) => bind (getList Text asText j "models") (fun (ms : List Model) => some (newRecord (pair k m) e c (pair s t) (pair cs ms))))))))))
+
+def decodeRecord : Bytes -> Option Record := fun (b : Bytes) => bind (bind (bytesToText b) jsonDecode) recordFrom
+
+def runAgain : WhyRun -> Resume := fun (w : WhyRun) => inl w
+
+def keep : Record -> Resume := fun (r : Record) => inr r
+
+def resumeRecord : Job -> Record -> Resume := fun (j : Job) (r : Record) => boolIf (textEq (recKey r) (jobKey j)) (option (runAgain "the stored ending is not good") (fun (v : Reply) => boolIf (replyFits (checkReply (jobChecked j) v)) (keep r) (runAgain "the stored reply does not fit")) (replyOf (recEnding r))) (runAgain "the stored record has another key")
+
+def resumeOf : Job -> Option Bytes -> Resume := fun (j : Job) (o : Option Bytes) => option (runAgain "no stored record") (fun (b : Bytes) => option (runAgain "the stored record cannot be read") (resumeRecord j) (decodeRecord b)) o
+
+-- At most this many bytes of the second output stay on disk.
+def errLimit : Nat := 4096
+
+-- What the USER may need after a crash: the first bytes of the second output, if there are any. Only for a crash without a result line. An API error, damage and a time-out are other endings.
+def crashNote : Record -> ProcResult -> Option Bytes := fun (r : Record) (p : ProcResult) => (fun (err : Bytes) => boolIf (boolAnd (isEnding "crashed" (recEnding r)) (boolNot (bytesEq err b""))) (option (some err) (fun (_ : Final) => none) (eventsFinal (readStream (outOf p)))) none) (bytesSlice (errOf p) 0 errLimit)
+
+def mayRetry : Job -> Tries -> Ending -> Bool := fun (j : Job) (try : Tries) (e : Ending) => boolAnd (isEnding "misfit" e) (boolAnd (intEq try 1) (intLt 1 (jobTries j)))
+
+def ledger : Micros -> Micros -> Ledger := fun (limit spent : Micros) => pair limit (pair spent 0)
+
+def Admitted : Type 0 := Prod Ledger (Prod (List Job) Held)
+
+def hasRoom : Job -> Ledger -> Bool := fun (j : Job) (l : Ledger) => intLe (intAdd (intAdd (first (second l)) (second (second l))) (jobReserve j)) (first l)
+
+def reserve : Job -> Ledger -> Ledger := fun (j : Job) (l : Ledger) => pair (first l) (pair (first (second l)) (intAdd (second (second l)) (jobReserve j)))
+
+def admitOne : Job -> Admitted -> Admitted := fun (j : Job) (a : Admitted) => boolIf (boolAnd (isEmpty Job (second (second a))) (hasRoom j (first a))) (pair (reserve j (first a)) (pair (listAppend (first (second a)) [j]) nil)) (pair (first a) (pair (first (second a)) (listAppend (second (second a)) [j])))
+
+def admitFrom : List Job -> Admitted -> Admitted := fun (js : List Job) => fold (fun (j : Job) (rest : Admitted -> Admitted) => fun (a : Admitted) => rest (admitOne j a)) (fun (a : Admitted) => a) js
+
+def admitAll : Ledger -> List Job -> Admitted := fun (l : Ledger) (js : List Job) => admitFrom js (pair l (pair nil nil))
+
+def settle : Job -> Micros -> Ledger -> Ledger := fun (j : Job) (cost : Micros) (l : Ledger) => pair (first l) (pair (intAdd (first (second l)) cost) (intSub (second (second l)) (jobReserve j)))
+
+def larger : Int -> Int -> Int := fun (a b : Int) => boolIf (intLt a b) b a
+
+def overlap : List Span -> Int := fun (ws : List Span) => fold (fun (w : Span) (r : Int) => larger r (amount Span (filter (fun (x : Span) => boolAnd (intLe (first x) (first w)) (intLt (first w) (second x))) ws))) 0 ws
+
+def kind : Text -> Schema := fun (t : Text) => obj [pair "type" (jsonText t)]
+
+def worker : Model -> Worker := fun (m : Model) => pair "t" (pair m effortHigh)
+
+def launch : Flags -> Launch := fun (fs : Flags) => pair fs (fsPathOf b"/w")
+
+def askJob : Text -> Text -> Text -> Model -> Flags -> Job := fun (p s c : Text) (m : Model) (fs : Flags) => newJob "j" p (pair (jsonText s) (jsonText c)) (worker m) (launch fs) (pair 50000 2)
+
+def sampleJob : Job := newJob "j" "p1" (pair (kind "string") (kind "string")) (worker "m") (launch nil) (pair 50000 2)
+
+def costing : JobName -> Micros -> Tries -> Job := fun (n : JobName) (cap : Micros) (tries : Tries) => newJob n "p" (pair jsonNull jsonNull) (worker "m") (launch nil) (pair cap tries)
+
+def namesOf : Admitted -> Prod Ledger (Prod (List JobName) (List JobName)) := fun (a : Admitted) => pair (first a) (pair (map jobName (first (second a))) (map jobName (second (second a))))
+
+def finalLine : Text -> Bool -> Text -> Json -> Json := fun (sub : Text) (bad : Bool) (cost : Text) (reply : Json) => obj [pair "type" (jsonText "result"), pair "subtype" (jsonText sub), pair "is_error" (jsonBool bad), pair "total_cost_usd" (option jsonNull (fun (c : Json) => c) (jsonDecode cost)), pair "structured_output" reply]
+
+def streamOf : List Json -> Bytes := fun (es : List Json) => textToBytes (textJoin "" (map (fun (e : Json) => "{jsonPrint e}\n") es))
+
+def rowSchema : Schema := obj [pair "type" (jsonText "object"), pair "properties" (obj [pair "n" (kind "integer")]), pair "required" (textsJson ["n"]), pair "additionalProperties" (jsonBool false)]
+
+def nestedSchema : Schema := obj [pair "type" (jsonText "object"), pair "description" (jsonText "a test"), pair "properties" (obj [pair "word" (obj [pair "type" (jsonText "string"), pair "enum" (textsJson ["a", "b"])]), pair "rows" (obj [pair "type" (jsonText "array"), pair "items" rowSchema])]), pair "required" (textsJson ["word", "rows"]), pair "additionalProperties" (jsonBool false)]
+
+def nestedReply : Json := obj [pair "word" (jsonText "a"), pair "rows" (jsonArray [obj [pair "n" (jsonInt 1)], obj [pair "n" (jsonInt 2)]])]
+
+def bashCall : Text -> Option Returned -> Call := fun (c : Text) (r : Option Returned) => pair (pair "Bash" (obj [pair "command" (jsonText c)])) r
+
+def toolCall : ToolName -> Bool -> Text -> Call := fun (n : ToolName) (bad : Bool) (t : Text) => pair (pair n (obj nil)) (some (pair bad t))
+
+def recordFor : Job -> Ending -> Record := fun (j : Job) (e : Ending) => newRecord (pair (jobKey j) (jobModel j)) e 7 (pair 1 2) (pair nil ["m"])
+
+-- A call that a hook refused.
+def refusedCall : Call := bashCall "ls" (some (pair true "[a-hook] no"))
+
+def recordWith : Ending -> Record := fun (e : Ending) => newRecord (pair (jobKey sampleJob) "m") e 7 (pair 1 2) (pair [refusedCall, toolCall "A" false "x \"q\"\n", pair (pair "B" jsonNull) none] ["m", "m2"])
+
+def goodRecord : Record := recordFor sampleJob (endReplied (jsonText "yes"))
+
+def sampleEndings : List Ending := [endReplied nestedReply, endReplied jsonNull, endOverBudget, endMisfit ["a", "b"], endMisfit nil, endCrashed 137, endTimedOut 2, endCut [badLine, noFinalLine], endOther "x \"q\"\n", endApi "rate_limit", endApi "unknown", endApiLate "overloaded" 2]
+
+def lawKeyText :Path Text (keyText (pair "ab" (pair (pair jsonNull (jsonText "x")) (pair (worker "m") (launch ["-a", "b"]))))) "2:ab4:null3:\"x\"1:t1:m4:high4:2f771:22:-a1:b" := refl
+
+-- Another agent type, effort or folder gives another key, also if only the border between type and model moves.
+def lawKeyPlace : Path Int (count (distinct (map (fun (p : Prod Worker StartFolder) => jobKey (newJob "j" "p" (pair jsonNull jsonNull) (first p) (pair ["-a"] (second p)) (pair 1 1))) [pair (pair "ab" (pair "c" effortHigh)) (fsPathOf b"/w"), pair (pair "ax" (pair "c" effortHigh)) (fsPathOf b"/w"), pair (pair "a" (pair "bc" effortHigh)) (fsPathOf b"/w"), pair (pair "ab" (pair "c" effortLow)) (fsPathOf b"/w"), pair (pair "ab" (pair "c" effortHigh)) (fsPathOf b"/w/x"), pair (pair "ab" (pair "c" effortHigh)) (fsPathOf b"/\xff")]))) 6 := refl
+
+def lawKeyCovers : Path Int (count (distinct (map jobKey [askJob "ab" "c" "d" "m" ["-a", "b"], askJob "a" "bc" "d" "m" ["-a", "b"], askJob "ab" "cd" "" "m" ["-a", "b"], askJob "ab" "c" "e" "m" ["-a", "b"], askJob "ab" "c" "dm" "" ["-a", "b"], askJob "ab" "c" "d" "m2" ["-a", "b"], askJob "ab" "c" "d" "m" ["-ab"], askJob "ab" "c" "d" "m" ["-a", "b", ""], askJob "ab" "c" "d" "m" ["b", "-a"]]))) 9 := refl
+
+-- The line of the limits is not in the key: two limits, and a line that the caller wrote, give one key. Another text gives another key.
+def lawKeyLimit : Path (List Int) (map (fun (ps : List Prompt) => count (distinct (map (fun (p : Prompt) => jobKey (askJob p "c" "d" "m" nil)) ps))) [["(7 findings max, 56 agents max)\nab", "(9 findings max, 3 agents max)\nab", "(9 findings max, 3 agents max)\n\n\nab"], ["(7 findings max, 56 agents max)\nab", "(7 findings max, 56 agents max)\nabc"], ["ab", "\nab"]]) [1, 2, 2] := refl
+
+def lawKeyScope : (n : JobName) -> (a : Ask) -> (w : Allowance) -> Path JobKey (jobKey (pair n (pair a w))) (keyOf a) := fun (n : JobName) (a : Ask) (w : Allowance) => refl
+
+def lawCost : Path (List (Option Micros)) (map usdToMicros ["0.0060726800000000004", "0", "0.05", "0.0000001", "1e-7", "1.5e1", "0.1234560000000000000000000001", "1E+1", "0.10", "-0.1", "null", "\"0.1\"", "1e-500", "", "1e1+2", "1e+-1", "1e++1", "1e-+2", "1e+", "1e+02", "1e-02"]) [some 6073, some 0, some 50000, some 1, some 1, some 15000000, some 123457, some 10000000, some 100000, none, none, none, none, none, none, none, none, none, none, some 100000000, some 10000] := refl
+
+def lawCostOr : Path (List Micros) (map (costOr 50000) [some 20000, some 0, none]) [20000, 0, 50000] := refl
+
+def lawCharge : Path (List Micros)(map (charge 50000) [some (finalLine "success" false "0.02"jsonNull), some (obj [pair "type" (jsonText "result")]), some (obj [pair "total_cost_usd" (jsonText "0.02")]), none]) [20000, 50000, 50000, 50000] := refl
+
+def lawRead : Path Events (readStream b"{\"type\":\"system\",\"subtype\":\"init\"}\n\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku-5-5\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"grep x f\"}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Read\",\"input\":{}}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"tool_use_id\":\"t2\",\"type\":\"tool_result\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}]}}\n{\"type\":\"user\",\"message\":{\"content\":[{\"tool_use_id\":\"t1\",\"type\":\"tool_result\",\"content\":\"no\",\"is_error\":true}]}}\n{\"type\":\"assistant\",\"message\":{\"model\":\"claude-haiku-5-5\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"Late\",\"input\":{}}]}}\n{\"type\":\"result\",\"n\":1}\n{\"type\":\"result\",\"n\":2}\n") (pair nil (pair [pair (pair "Bash" (obj [pair "command" (jsonText "grep x f")])) (some (pair true "no")), pair (pair "Read" (obj nil)) (some (pair false "ok")), pair (pair "Late" (obj nil)) none] (pair ["claude-haiku-5-5"] (pair (some (obj [pair "type" (jsonText "result"), pair "n" (jsonInt 2)])) (pair none none))))) := refl
+
+def lawDamage : Path (List Damage) (map (fun (b : Bytes) => first (readStream b)) [b"{\"type\":\"system\"}", b"", b"{\"type\":\"system\"}\n{\"type\":\"resu", b"oops\n{\"type\":\"system\"}\n", b"[1]\n", b"{\"a\":1}\n", b"{\"type\":\"system\"}\n{\"a\":\"\xc3", b"{\"type\":\"system\"}\n\xff\n{\"type\":\"system\"}\n", b"{\"type\":\"user\",\"message\":{\"content\":[{\"tool_use_id\":\"t9\",\"type\":\"tool_result\",\"content\":\"x\"}]}}\n"]) [nil, nil, [badLine], [badLine], [badLine], [badLine], [badBytes, badLine], [badBytes], [looseResult]] := refl
+
+def lawFit : Path (List Fit) (map (fun (p : Prod Schema Json) => checkReply (first p) (second p)) [pair nestedSchema nestedReply, pair nestedSchema (obj [pair "word" (jsonInt 1), pair "more" (jsonBool true)]), pair nestedSchema (obj [pair "word" (jsonText "b"), pair "rows" (jsonArray [obj [pair "n" (jsonText "1")], obj nil, jsonInt 3])]), pair (kind "integer") (jsonInt 3), pair (kind "integer") (jsonBool true), pair (kind "boolean") (jsonBool false), pair (kind "string") jsonNull, pair (kind "array") (obj nil), pair (kind "object") (jsonArray nil)]) [inr nil, inr ["rows is missing", "more is not allowed", "word: expected string, found integer", "word: not in enum"], inr ["rows: n: expected integer, found string", "rows: n is missing", "rows: expected object, found integer"], inr nil, inr ["expected integer, found boolean"], inr nil, inr ["expected string, found other"], inr ["expected array, found object"], inr ["expected object, found array"]] := refl
+
+def lawNotCheckable : Path (List Fit) (map (fun (s : Schema) => checkReply s (obj nil)) [obj [pair "type" (jsonText "object"), pair "minProperties" (jsonInt 0)], obj [pair "type" (jsonText "object"), pair "properties" (obj [pair "a" (obj [pair "type" (jsonText "string"), pair "pattern" (jsonText "x")])])], obj [pair "type" (jsonText "object"), pair "items" (kind "number")], obj [pair "type" (jsonArray [jsonText "object"])], obj [pair "type" (jsonText "object"), pair "additionalProperties" (kind "string")], obj [pair "type" (jsonText "object"), pair "required" (jsonText "a")], obj [pair "type" (jsonText "object"), pair "properties" jsonNull], obj nil, jsonBool true, fold (fun (s : Schema) => obj [pair "type" (jsonText "array"), pair "items" s]) (kind "string") 12]) [inl ["keyword minProperties"], inl ["a: keyword pattern"], inl ["type \"number\""], inl ["type [\"object\"]"], inl ["additionalProperties is not a boolean"], inl ["required is not a list of names"], inl ["properties is not an object"], inl ["no type and no enum"], inl ["the schema is not an object"], inl ["the schema is too deep"]] := refl
+
+def lawEnding : Path (List Ending) (map (fun (p : Prod Halt Bytes) => endingOf (kind "string") (first p) (readStream (second p))) [pair (halted 0) (streamOf [finalLine "success" false "0.02"(jsonText "yes")]), pair (halted 1) (streamOf [finalLine overBudgetSubtype true "0.02"jsonNull]), pair (halted 0) (streamOf [finalLine "success" false "0.02"(jsonInt 1)]), pair (halted 0) (streamOf [obj [pair "type" (jsonText "result"), pair "subtype" (jsonText "success")]]), pair (halted 1) (streamOf [finalLine sentMisfitSubtype true "0.02"jsonNull]), pair (halted 137) (streamOf nil), pair (halted 3) (streamOf [finalLine "success" false "0.02"(jsonText "yes")]), pair haltedByTime b"{\"type\":\"sys", pair (halted 0) (streamOf nil), pair (halted 0) b"{\"type\":\"sys", pair (halted 1) b"{\"type\":\"sys", pair (halted 1) (streamOf [finalLine "error_max_turns" true "0.02"jsonNull]), pair (halted 0) (streamOf [finalLine "success" true "0.02"(jsonText "yes")]), pair (neverRan "no such program") b""]) [endReplied (jsonText "yes"), endOverBudget, endMisfit ["expected string, found integer"], endMisfit ["no structured reply"], endMisfit ["claude gave up on the sent schema"], endCrashed 137, endCrashed 3, endTimedOut 1, endCut [noFinalLine], endCut [badLine], endCut [badLine], endOther "claude reported error_max_turns", endOther "success with is_error", endOther "no such program"] := refl
+
+def lawEndingNotCheckable : Path Ending (endingOf (kind "number") (halted 0) (readStream (streamOf [finalLine "success" false "0.02"(jsonInt 1)]))) (endOther "schema not checkable: type \"number\"") := refl
+
+def successEnding : Crash -> Bool -> Ending := fun (code : Crash) (bad : Bool) => endingOf (kind "string") (halted code) (readStream (streamOf [finalLine "success" bad "0.02" (jsonText "yes")]))
+
+def lawSuccessEnding : Path (List Ending) [successEnding 0 false, successEnding 1 false, successEnding 0 true, successEnding 1 true, successEnding 137 true] [endReplied (jsonText "yes"), endCrashed 1, endOther "success with is_error", endCrashed 1, endCrashed 137] := refl
+
+-- An absent error flag is optional. A present flag must be a boolean.
+def lawErrorFlag : Path (List (Prod Bool Ending)) (map (fun (flag : Option Json) => (fun (f : Final) => pair (isGoodFinal f) (finalEnding (kind "string") 0 none f)) (obj (listAppend [pair "subtype" (jsonText "success"), pair "structured_output" (jsonText "yes")] (option nil (fun (v : Json) => cons (pair "is_error" v) nil) flag)))) [none, some (jsonText "true"), some jsonNull, some (jsonInt 0)]) [pair true (endReplied (jsonText "yes")), pair false (endOther "success with a non-boolean is_error"), pair false (endOther "success with a non-boolean is_error"), pair false (endOther "success with a non-boolean is_error")] := refl
+
+def lawRecord :Path (List (Option Record)) (map (fun (r : Record) => decodeRecord (encodeRecord r)) (map recordWith sampleEndings)) (map (fun (r : Record) => some r) (map recordWith sampleEndings)) := refl
+
+def lawRecordCut : Path (List (Option Record)) (map decodeRecord [b"", b"{}", b"{\"key\":\"k", b"\xff"]) [none, none, none, none] := refl
+
+def lawClip : Path (List Text) [clip 4 "abcd", clip 4 "abcde", clip 2 "a\u{e9}b", clip 4 ""] ["abcd", "abcd{clipMark}", "a{clipMark}", ""] := refl
+
+def lawResume : Path (List Resume) (map (resumeOf sampleJob) [some (encodeRecord goodRecord), none, some (bytesSlice (encodeRecord goodRecord) 0 60), some (encodeRecord (recordFor (askJob "p2" "s" "c" "m" nil) (endReplied (jsonText "yes")))), some (encodeRecord (recordFor sampleJob (endReplied (jsonInt 1)))), some (encodeRecord (recordFor sampleJob endOverBudget)), some (encodeRecord (recordFor sampleJob (endApi "overloaded"))), some (encodeRecord (recordFor sampleJob (endApiLate "overloaded" 0)))]) [inr goodRecord, inl "no stored record", inl "the stored record cannot be read", inl "the stored record has another key", inl "the stored reply does not fit", inl "the stored ending is not good", inl "the stored ending is not good", inl "the stored ending is not good"] := refl
+
+def lawRetry : Path (List Bool) [mayRetry sampleJob 1 (endMisfit ["x"]), mayRetry sampleJob 2 (endMisfit ["x"]), mayRetry (withAllowance (pair 5 1) sampleJob) 1 (endMisfit ["x"]), mayRetry sampleJob 1 endOverBudget, mayRetry sampleJob 1 (endCrashed 1), mayRetry sampleJob 1 (endTimedOut 0), mayRetry sampleJob 1 (endCut nil), mayRetry sampleJob 1 (endOther "x"), mayRetry sampleJob 1 (endReplied jsonNull)] [true, false, false, false, false, false, false, false, false] := refl
+
+def lawAdmit : Path (List (Prod Ledger (Prod (List JobName) (List JobName)))) (map namesOf [admitAll (ledger 20 0) [costing "a" 5 2, costing "b" 5 2], admitAll (ledger 19 0) [costing "a" 5 2, costing "b" 5 2, costing "c" 1 1], admitAll (ledger 11 10) [costing "a" 1 2], admitAll (ledger 11 10) [costing "a" 1 1], admitAll (ledger 11 10) nil]) [pair (pair 20 (pair 0 20)) (pair ["a", "b"] nil), pair (pair 19 (pair 0 10)) (pair ["a"] ["b", "c"]), pair (pair 11 (pair 10 0)) (pair nil ["a"]), pair (pair 11 (pair 10 1)) (pair ["a"] nil), pair (pair 11 (pair 10 0)) (pair nil nil)] := refl
+
+def lawSettle : Path Ledger (settle (costing "a" 5 2) 7 (pair 20 (pair 1 14))) (pair 20 (pair 8 4)) := refl
+
+def lawOverlap : Path (List Int) (map overlap [nil, [pair 0 10], [pair 0 10, pair 10 20], [pair 0 10, pair 5 20, pair 6 7, pair 8 9], [pair 3 9, pair 0 10, pair 1 4, pair 2 5]]) [0, 1, 1, 3, 4] := refl
+
+def lawStop : Path (List (Prod Halt Bytes)) (map (fun (r : ProcResult) => pair (haltOf r) (outOf r)) [procExited 0 b"o" b"e", procExited 3 b"o" b"e", procSignaled 9 b"o" b"e", procSpawnFailed fsNotFound, procTimedOut b"o" b"e", procOver]) [pair (halted 0) b"o", pair (halted 3) b"o", pair (halted 137) b"o", pair (neverRan "the program did not start") b"", pair haltedByTime b"o", pair (neverRan "the output is over its cap") b""] := refl
+
+def looseJob : Job := newJob "j" "p1" (pair (kind "integer") (kind "string")) (worker "m") (launch nil) (pair 50000 2)
+
+def lawResumeChecked : Path (List Resume) (map (resumeOf looseJob) [some (encodeRecord (recordFor looseJob (endReplied (jsonText "yes")))), some (encodeRecord (recordFor looseJob (endReplied (jsonInt 1))))]) [inr (recordFor looseJob (endReplied (jsonText "yes"))), inl "the stored reply does not fit"] := refl
+
+def longText : Text := fold (fun (t : Text) => "{t}{t}") "x" 12
+
+def hookLine : Json := obj [pair "type" (jsonText "system"), pair "subtype" (jsonText "hook_response"), pair "output" (jsonText "zebra"), pair "stdout" (jsonText "zebra"), pair "env" (obj [pair "HOME" (jsonText "zebra")])]
+
+def useBlock : CallId -> ToolName -> Json := fun (id : CallId) (n : ToolName) => obj [pair "type" (jsonText "tool_use"), pair "id" (jsonText id), pair "name" (jsonText n), pair "input" (obj nil)]
+
+def returnBlock : CallId -> Bool -> Text -> Json := fun (id : CallId) (bad : Bool) (t : Text) => obj [pair "type" (jsonText "tool_result"), pair "tool_use_id" (jsonText id), pair "is_error" (jsonBool bad), pair "content" (jsonText t)]
+
+def useLine : Json := obj [pair "type" (jsonText "assistant"), pair "message" (obj [pair "model" (jsonText "m2"), pair "content" (jsonArray [useBlock "t1" "A", useBlock "t2" "B"])])]
+
+def returnLine : Json := obj [pair "type" (jsonText "user"), pair "message" (obj [pair "content" (jsonArray [returnBlock "t1" false longText, returnBlock "t2" true "{longText}y"])])]
+
+def runEvents : List Json := [useLine, returnLine, finalLine "success" false "0.02" (jsonText "yes")]
+
+def runOf : Halt -> Bytes -> Record := recordOfRun looseJob (pair 3 9)
+
+def runRecord : Ending -> Micros -> List Call -> Record := fun (e : Ending) (c : Micros) (cs : List Call) => newRecord (pair (jobKey looseJob) "m") e c (pair 3 9) (pair cs ["m2"])
+
+def clippedCalls : List Call := [toolCall "A" false longText, toolCall "B" true "{longText}{clipMark}"]
+
+def lawRecordOfRun : Path (List Record) [runOf (halted 0) (streamOf runEvents), runOf haltedByTime (streamOf [useLine])] [runRecord (endReplied (jsonText "yes")) 20000 clippedCalls, runRecord (endTimedOut 0) 50000 [pair (pair "A" (obj nil)) none, pair (pair "B" (obj nil)) none]] := refl
+
+def hookStreams : List Text := [orEmpty (bytesToText (streamOf (cons hookLine runEvents))), "{orEmpty (bytesToText (streamOf runEvents))}zebra"]
+
+def storedText : Record -> Text := fun (r : Record) => orEmpty (bytesToText (encodeRecord r))
+
+def lawHookRecord : Path (List Record) (map (fun (t : Text) => runOf (halted 0) (textToBytes t)) hookStreams) [runRecord (endReplied (jsonText "yes")) 20000 clippedCalls, runRecord (endCut [badLine]) 20000 clippedCalls] := refl
+
+def lawHookText : Path (List (Prod Bool Bool)) (map (fun (t : Text) => pair (hasPart "zebra" t) (hasPart "zebra" (storedText (runOf (halted 0) (textToBytes t))))) hookStreams) [pair true false, pair true false] := refl
+
+def subtypeEnding : Crash -> Text -> Ending := fun (code : Crash) (sub : Text) => endingOf (kind "string") (halted code) (readStream (streamOf [finalLine sub false "0.02" (jsonText "yes")]))
+
+-- The five subtypes of the docs have an ending of their own, with each exit code. Each other text, also a shorter or a longer one, is a shape that nobody has seen.
+def lawUnknownShape : Path (List (Prod Ending Bool)) (map (fun (e : Ending) => pair e (isUnknownShape e)) [subtypeEnding 1 "error_max_budget", subtypeEnding 0 "error_max_budget", subtypeEnding 1 "", subtypeEnding 0 "success", subtypeEnding 1 "success", subtypeEnding 1 overBudgetSubtype, subtypeEnding 1 sentMisfitSubtype, endCut nil, endTimedOut 0, endOther "success with is_error", subtypeEnding 1 "error_max_turns", subtypeEnding 0 "error_max_turns", subtypeEnding 1 "error_during_execution", subtypeEnding 0 "error_during_execution", subtypeEnding 1 "error_max_turns_x"]) [pair (endOther "unknown subtype: error_max_budget") true, pair (endOther "unknown subtype: error_max_budget") true, pair (endOther "unknown subtype: (none)") true, pair (endReplied (jsonText "yes")) false, pair (endCrashed 1) false, pair endOverBudget false, pair (endMisfit ["claude gave up on the sent schema"]) false, pair (endCut nil) false, pair (endTimedOut 0) false, pair (endOther "success with is_error") false, pair (endOther "claude reported error_max_turns") false, pair (endOther "claude reported error_max_turns") false, pair (endOther "claude reported error_during_execution") false, pair (endOther "claude reported error_during_execution") false, pair (endOther "unknown subtype: error_max_turns_x") true] := refl
+
+def Kept : Type 0 := Prod Job (Option Bytes)
+
+def PassPlan : Type 0 := Prod Ledger (Prod (List Job) (Prod (List JobName) (List JobName)))
+
+def endingText : Ending -> Text := onEnding Text (fun (_ : Reply) => "replied") "over-budget" (fun (_ : Misfit) => "misfit") (fun (c : Crash) => "crashed, exit code {intToText c}") (fun (_ : TimedOut) => "timed-out") (fun (_ : CutStream) => "cut-stream") (fun (a : ApiEnd) => "{apiWord}, {first a}{option "" (fun (_ : TimedOut) => ", and the time limit stopped the agent") (second a)}") (fun (t : OtherError) => "other-error, {t}")
+
+def usdText : Micros -> Text := fun (m : Micros) => option "0" (fun (by : NonZero Int) => (fun (p : Prod Int Int) => "{intToText (first p)}.{textSlice (intToText (intAdd 1000000 (second p))) 1 7}") (intDivMod m by)) (nonZero 1000000)
+
+def shapeOf : Final -> Json := fun (f : Final) => obj [pair "subtype" (jsonText (textAt f "subtype")), pair "keys" (obj (map (fun (k : Text) => pair k (jsonText (option "other" kindOf (jsonField f k)))) (namesAt f)))]
+
+def total : List Micros -> Micros := fun (ms : List Micros) => fold (fun (m r : Micros) => intAdd m r) 0 ms
+
+def spentOf : Micros -> Int -> List Text -> Micros := fun (cap : Micros) (starts : Int) (lines : List Text) => intAdd (total (map (fun (t : Text) => costOr cap (digits t)) lines)) (intMul cap (larger 0 (intSub starts (count lines))))
+
+def isKept : Kept -> Bool := fun (k : Kept) => either (fun (_ : WhyRun) => false) (fun (_ : Record) => true) (resumeOf (first k) (second k))
+
+def storedIn : List Kept -> List JobName := fun (ks : List Kept) => map (fun (k : Kept) => jobName (first k)) (filter isKept ks)
+
+def planPass : Ledger -> List Kept -> PassPlan := fun (l : Ledger) (ks : List Kept) => (fun (a : Admitted) => (fun (held : List JobName) => pair (first a) (pair (first (second a)) (pair (filter (fun (n : JobName) => boolNot (isIn n held)) (map (fun (k : Kept) => jobName (first k)) ks)) held))) (map jobName (second (second a)))) (admitAll l (map (fun (k : Kept) => first k) (filter (fun (k : Kept) => boolNot (isKept k)) ks)))
+
+def lawUsdText : Path (Prod (List Text) (List (Option Micros))) (pair (map usdText [50000, 100, 3000000, 1600100, 0]) (map (fun (m : Micros) => usdToMicros (usdText m)) [50000, 100, 3000000, 1600100, 0])) (pair ["0.050000", "0.000100", "3.000000", "1.600100", "0.000000"] [some 50000, some 100, some 3000000, some 1600100, some 0]) := refl
+
+def lawShape : Path Json (shapeOf (obj [pair "subtype" (jsonText "new"), pair "result" (jsonText "zebra"), pair "n" (jsonInt 7), pair "x" jsonNull])) (obj [pair "subtype" (jsonText "new"), pair "keys" (obj [pair "subtype" (jsonText "string"), pair "result" (jsonText "string"), pair "n" (jsonText "integer"), pair "x" (jsonText "other")])]) := refl
+
+def lawSpent : Path (List Micros) (map (fun (p : Prod Int (List Text)) => spentOf 50 (first p) (second p)) [pair 0 nil, pair 2 ["7", "8"], pair 2 ["7"], pair 1 nil, pair 2 ["7", "x"], pair 1 ["7", "8"], pair 1 ["-7"]]) [0, 15, 57, 50, 57, 15, 50] := refl
+
+-- The stop sign of the run was there when the agent ended.
+def Stopped : Type 0 := Unit
+
+-- What one start leaves. A stop is not an ending, so it has no record.
+def Outcome : Type 0 := Sum Stopped Record
+
+def outStopped : Outcome := inl unit
+
+def outEnded : Record -> Outcome := fun (r : Record) => inr r
+
+-- With the stop sign it is a stop, also after a good result line: nobody can know then if the agent ended by itself.
+def outcomeOf : Option Stopped -> Job -> Span -> Halt -> Bytes -> Outcome := fun (s : Option Stopped) (j : Job) (w : Span) (h : Halt) (out : Bytes) => option (outEnded (recordOfRun j w h out)) (fun (_ : Stopped) => outStopped) s
+
+def stopBytes : Option Bytes := none
+
+-- The bytes for the record file. None for a stop: write no file.
+def recordBytes : Outcome -> Option Bytes := fun (o : Outcome) => either (fun (_ : Stopped) => stopBytes) (fun (r : Record) => some (encodeRecord r)) o
+
+def stopLines : List Text := nil
+
+-- The lines for the cost file. No line for a stop, so spentOf counts the whole cap.
+def costLines : Outcome -> List Text := fun (o : Outcome) => either (fun (_ : Stopped) => stopLines) (fun (r : Record) => cons (intToText (recCost r)) nil) o
+
+-- A stopped agent leaves nothing to keep, and its cap is spent. Without the stop sign the ending decides.
+def lawStopped : Path (List (Prod Resume Micros)) (map (fun (p : Prod (Option Stopped) (Prod Halt (List Json))) => (fun (o : Outcome) => pair (resumeOf looseJob (recordBytes o)) (spentOf (jobCap looseJob) 1 (costLines o))) (outcomeOf (first p) looseJob (pair 3 9) (first (second p)) (streamOf (second (second p))))) [pair none (pair (halted 0) runEvents), pair (some unit) (pair (halted 0) runEvents), pair (some unit) (pair (halted 143) [useLine]), pair (some unit) (pair haltedByTime nil), pair none (pair (halted 143) [useLine])]) [pair (inr (runRecord (endReplied (jsonText "yes")) 20000 clippedCalls)) 20000, pair (inl "no stored record") 50000, pair (inl "no stored record") 50000, pair (inl "no stored record") 50000, pair (inl "the stored ending is not good") 50000] := refl
+
+def jobK : Job := newJob "k" "p2" (pair (kind "string") (kind "string")) (worker "m") (launch nil) (pair 50000 2)
+
+def jobL : Job := newJob "l" "p3" (pair (kind "string") (kind "string")) (worker "m") (launch nil) (pair 50000 2)
+
+def lawPlan : Path (List PassPlan) (map (fun (l : Ledger) => planPass l [pair sampleJob (some (encodeRecord goodRecord)), pair jobK none, pair jobL (some b"{")]) [ledger 150000 0, ledger 8 7, ledger 200000 0]) [pair (pair 150000 (pair 0 100000)) (pair [jobK] (pair ["j", "k"] ["l"])), pair (pair 8 (pair 7 0)) (pair nil (pair ["j"] ["k", "l"])), pair (pair 200000 (pair 0 200000)) (pair [jobK, jobL] (pair ["j", "k", "l"] nil))] := refl
+
+def lawStored : Path (List JobName) (storedIn [pair sampleJob (some (encodeRecord goodRecord)), pair jobK none, pair jobL (some b"{")]) ["j"] := refl
+
+-- Lines of a stream with an API error, as the docs give them. "zebra" stands for free text, which can have account data.
+def saidLine : Model -> List (Prod Text Json) -> Json := fun (m : Model) (more : List (Prod Text Json)) => obj (listAppend [pair "type" (jsonText "assistant"), pair "message" (obj [pair "model" (jsonText m), pair "content" (jsonArray [obj [pair "type" (jsonText "text"), pair "text" (jsonText "zebra")]])])] more)
+
+def errorLine : Text -> Json := fun (w : Text) => saidLine "<synthetic>" [pair "error" (jsonText w)]
+
+def answerLine : Json := saidLine "m" nil
+
+def newsLine : Text -> Json := fun (w : Text) => obj [pair "type" (jsonText "rate_limit_event"), pair "rate_limit_info" (obj [pair "status" (jsonText w)])]
+
+def retryLine : Json := obj [pair "type" (jsonText "system"), pair "subtype" (jsonText "api_retry"), pair "attempt" (jsonInt 1), pair "max_retries" (jsonInt 10), pair "error_status" (jsonInt 529), pair "error" (jsonText "overloaded")]
+
+-- A result line with `is_error` true: subtype, `api_error_status`.
+def failedLine : Text -> Json -> Json := fun (sub : Text) (status : Json) => obj [pair "type" (jsonText "result"), pair "subtype" (jsonText sub), pair "is_error" (jsonBool true), pair "api_error_status" status, pair "total_cost_usd" (jsonInt 0), pair "result" (jsonText "zebra"), pair "errors" (textsJson ["zebra"])]
+
+def endsOf : List (Prod Halt (List Json)) -> List Ending := fun (ps : List (Prod Halt (List Json))) => map (fun (p : Prod Halt (List Json)) => endingOf (kind "string") (first p) (readStream (streamOf (second p)))) ps
+
+-- Each shape that can be an API error, with exit code 0 and 1, because no document gives the exit code.
+def lawApiEnding : Path (List Ending) (endsOf [pair (halted 1) [errorLine "rate_limit", failedLine "success" jsonNull], pair (halted 0) [errorLine "server_error", failedLine "success" (jsonInt 529)], pair (halted 1) [failedLine "success" (jsonInt 401)], pair (halted 1) [errorLine "zebra", failedLine "success" jsonNull], pair (halted 1) [newsLine "rejected", failedLine "success" jsonNull], pair (halted 1) [newsLine "rejected", errorLine "billing_error", newsLine "allowed_warning", failedLine "success" jsonNull], pair (halted 1) [errorLine "authentication_failed"], pair (halted 1) [errorLine "overloaded", failedLine "error_during_execution" jsonNull], pair (halted 1) [errorLine "oauth_org_not_allowed", newsLine "rejected", failedLine "success" jsonNull], pair (halted 1) [newsLine "rejected", saidLine "<synthetic>" nil, failedLine "success" jsonNull], pair (halted 0) [failedLine "error_max_turns" (jsonInt 529)]]) [endApi "rate_limit", endApi "server_error", endApi "unknown", endApi "unknown", endApi "rate_limit", endApi "billing_error", endApi "authentication_failed", endApi "overloaded", endApi "oauth_org_not_allowed", endApi "rate_limit", endApi "unknown"] := refl
+
+-- No sign at the end of the run: only a message that claude made itself, no error at all, only `is_error`, an answer after the error, good news, an answer or good news after the bad news. Then a run that ended well after an error, an error that claude reports itself, and a subtype that is in no document. Two items do have a sign: a retry of claude itself that got no answer, alone and before an error that claude reports itself.
+def lawNoApiEnding : Path (List Ending) (endsOf [pair (halted 1) [saidLine "<synthetic>" nil, failedLine "success" jsonNull], pair (halted 1) [answerLine],pair (halted 1) [answerLine, failedLine "success" jsonNull], pair (halted 0) [answerLine, failedLine "success" jsonNull], pair (halted 137) [errorLine "overloaded", answerLine], pair (halted 1) [newsLine "allowed", newsLine "allowed_warning"], pair (halted 1) [newsLine "rejected", answerLine], pair (halted 1) [newsLine "rejected", newsLine "allowed"], pair (halted 1) [retryLine], pair (halted 0) [errorLine "max_output_tokens", finalLine "success" false "0.02" (jsonText "yes")], pair (halted 1) [answerLine, failedLine "error_during_execution" jsonNull], pair (halted 0) [retryLine, failedLine "error_max_turns" jsonNull], pair (halted 1) [answerLine, failedLine "zebra" jsonNull]]) [endCrashed 1, endCrashed 1, endCrashed 1, endOther "success with is_error", endCrashed 137, endCrashed 1, endCrashed 1, endCrashed 1, endApi "overloaded", endReplied (jsonText "yes"), endOther "claude reported error_during_execution", endApi "overloaded", endOther "unknown subtype: zebra"] := refl
+
+-- claude ended by itself after a line `api_retry`. No assistant line came after the last retry, so its kind is the sign: before a failed result line, before a message that claude made itself, after an older error, before good news, before a documented error without `is_error`, without a kind.
+-- An assistant line ends this sign: an answer, an error with its own kind, an answer before a reported error or before the misfit of claude. A good result line and over budget stay as they are. The misfit of claude is a documented error too, so the retry counts before it, also after an older error. With exit code 0 the retry counts only before a documented error, but an older error counts.
+def lawRetryEnding : Path (List Ending) (endsOf [pair (halted 1) [retryLine, failedLine "success" jsonNull], pair (halted 1) [answerLine, retryLine, saidLine "<synthetic>" nil], pair (halted 1) [errorLine "rate_limit", retryLine], pair (halted 137) [retryLine, newsLine "allowed"], pair (halted 0) [retryLine, finalLine "error_max_turns" false "0.02" jsonNull], pair (halted 1) [obj [pair "type" (jsonText "system"), pair "subtype" (jsonText "api_retry")]], pair (halted 1) [retryLine, answerLine], pair (halted 1) [retryLine, errorLine "rate_limit"], pair (halted 1) [retryLine, answerLine, failedLine "error_during_execution" jsonNull], pair (halted 0) [retryLine, finalLine "success" false "0.02" (jsonText "yes")], pair (halted 1) [retryLine, finalLine "success" false "0.02" (jsonText "yes")], pair (halted 1) [retryLine, failedLine overBudgetSubtype jsonNull], pair (halted 1) [retryLine, failedLine sentMisfitSubtype jsonNull], pair (halted 0) [retryLine, failedLine sentMisfitSubtype jsonNull], pair (halted 1) [errorLine "rate_limit", retryLine, failedLine sentMisfitSubtype (jsonInt 429)], pair (halted 1) [retryLine, answerLine, failedLine sentMisfitSubtype jsonNull], pair (halted 0) [retryLine], pair (halted 0) [retryLine, failedLine "success" jsonNull], pair (halted 0) [errorLine "rate_limit", retryLine]]) [endApi "overloaded", endApi "overloaded", endApi "overloaded", endApi "overloaded", endApi "overloaded", endApi "unknown", endCrashed 1, endApi "rate_limit", endOther "claude reported error_during_execution", endReplied (jsonText "yes"), endCrashed 1, endOverBudget, endApi "overloaded", endApi "overloaded", endApi "overloaded", endMisfit ["claude gave up on the sent schema"], endCut [noFinalLine], endOther "success with is_error", endApi "rate_limit"] := refl
+
+-- With an error too, over budget, the misfit of claude and damage stay as they are. For a retry without an answer see `lawRetryEnding`. A time-out takes the sign with it. Without a result line the sign comes first, also with exit code 0.
+def lawApiOrder : Path (List Ending) (listAppend (endsOf [pair (halted 1) [errorLine "rate_limit", failedLine overBudgetSubtype (jsonInt 429)], pair (halted 1) [errorLine "rate_limit", failedLine sentMisfitSubtype (jsonInt 429)], pair haltedByTime [errorLine "rate_limit"], pair (halted 0) [errorLine "rate_limit"]]) [endingOf (kind "string") (halted 1) (readStream (textToBytes "{jsonPrint (errorLine "rate_limit")}\n\{"))]) [endOverBudget, endMisfit ["claude gave up on the sent schema"], endApiLate "rate_limit" 0, endApi "rate_limit", endCut [badLine]] := refl
+
+def lateEnds : List (List Json) -> List Ending := fun (ss : List (List Json)) => endsOf (map (fun (es : List Json) => pair haltedByTime es) ss)
+
+-- The time limit stopped the agent, and the last news was an API error or a retry: one retry, retries after an answer, a rejected limit, good news after a retry, a retry between bad and good news, bad news after a retry, an error after a result line, another line of the system after a retry, free text, a retry without a kind, a message that claude made itself after a retry, an error after a retry.
+def lawApiLate : Path (List Ending) (lateEnds [[retryLine], [answerLine, retryLine, retryLine], [newsLine "rejected"], [retryLine, newsLine "allowed"], [newsLine "rejected", retryLine, newsLine "allowed_warning"], [retryLine, newsLine "allowed", newsLine "rejected"], [finalLine "success" false "0.02" (jsonText "yes"), errorLine "billing_error"], [retryLine, hookLine], [errorLine "zebra"], [obj [pair "type" (jsonText "system"), pair "subtype" (jsonText "api_retry")]], [retryLine, saidLine "<synthetic>" nil], [retryLine, errorLine "server_error"]]) [endApiLate "overloaded" 0, endApiLate "overloaded" 0, endApiLate "rate_limit" 0, endApiLate "overloaded" 0, endApiLate "overloaded" 0, endApiLate "rate_limit" 0, endApiLate "billing_error" 0, endApiLate "overloaded" 0, endApiLate "unknown" 0, endApiLate "unknown" 0, endApiLate "overloaded" 0, endApiLate "server_error" 0] := refl
+
+-- No such news: an empty stream, an answer, an answer after a retry, after an error and after a rejected limit, only good news, good news after bad news, a good result line after a retry, a line of the system that is no retry. The item before the last one does have a sign: its result line is an API error itself.
+def lawNoApiLate : Path (List Ending) (lateEnds [nil, [answerLine], [retryLine, answerLine], [errorLine "overloaded", answerLine], [newsLine "rejected", answerLine], [newsLine "allowed", newsLine "allowed_warning"], [newsLine "rejected", newsLine "allowed"], [retryLine, finalLine "success" false "0.02" (jsonText "yes")], [errorLine "rate_limit", failedLine "success" (jsonInt 429)], [hookLine]]) (listAppend (map (fun (n : TimedOut) => endTimedOut n) [0, 0, 0, 0, 0, 0, 0, 0]) [endApiLate "rate_limit" 0, endTimedOut 0]) := refl
+
+-- The time limit came after a result line. The same rule as for an end by itself decides if this line is an API error: a status number, also with an answer after the line, an error before it, a rejected limit before it, a retry before a documented error, also before the misfit of claude. If more news came after the line, the last news gives the kind.
+-- No API error: over budget and the misfit of claude after an error, only `is_error`, and a retry before `success`, because a time-out has no exit code.
+def lawResultLate : Path (List Ending) (lateEnds [[failedLine "success" (jsonInt 529)], [failedLine "success" (jsonInt 529), answerLine], [failedLine "success" (jsonInt 529), retryLine], [errorLine "billing_error", failedLine "error_during_execution" jsonNull], [newsLine "rejected", failedLine "success" jsonNull], [retryLine, failedLine "error_max_turns" jsonNull], [retryLine, failedLine sentMisfitSubtype jsonNull], [errorLine "rate_limit", failedLine overBudgetSubtype (jsonInt 429)], [errorLine "rate_limit", failedLine sentMisfitSubtype (jsonInt 429)], [answerLine, failedLine "success" jsonNull], [retryLine, failedLine "success" jsonNull]]) (listAppend (map (fun (w : Text) => endApiLate w 0) ["unknown", "unknown", "overloaded", "billing_error", "rate_limit", "overloaded", "overloaded"]) (map (fun (n : TimedOut) => endTimedOut n) [0, 0, 0, 0])) := refl
+
+def noteOf : ProcResult -> Option Bytes := fun (p : ProcResult) => crashNote (recordOfRun sampleJob (pair 1 2) (haltOf p) (outOf p)) p
+
+-- Only a crash without a result line gives the second output: an exit code, a signal. Then no output there, exit code 0, an API error, a retry without an answer, a result line, damage, a time-out, no start, too much output.
+def lawCrashNote : Path (List (Option Bytes)) (map noteOf [procExited 3 b"" b"why", procSignaled 9 (streamOf [answerLine]) b"why", procExited 3 b"" b"", procExited 0 b"" b"why", procExited 1 (streamOf [errorLine "rate_limit"]) b"why", procExited 1 (streamOf [retryLine]) b"why", procExited 1 (streamOf [finalLine "success" false "0.02" (jsonText "yes")]) b"why", procExited 1 b"oops\n" b"why", procTimedOut b"" b"why", procSpawnFailed fsNotFound, procOver]) [some b"why", some b"why", none, none, none, none, none, none, none, none, none] := refl
+
+-- 2 to the power n letters.
+def letters : Nat -> Text := fun (n : Nat) => fold (fun (t : Text) => "{t}{t}") "x" n
+
+def lawCrashLimit : Path (List (Option Bytes)) (map (fun (t : Text) => noteOf (procExited 3 b"" (textToBytes t))) [letters 12, "{letters 12}y"]) [some (textToBytes (letters 12)), some (textToBytes (letters 12))] := refl
+
+-- A line that cannot be read can be a cut answer. After the retry it hides the retry, before the retry it does not. The damaged lines are counted in both.
+def lawLateDamage : Path (List Ending) (map (fun (b : Bytes) => endingOf (kind "string") haltedByTime (readStream b)) [textToBytes "oops\n{jsonPrint retryLine}\n", textToBytes "{jsonPrint retryLine}\n\{\"type\":\"assis", b"{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"overloaded\"}\n\xc3"]) [endApiLate "overloaded" 1, endTimedOut 1, endTimedOut 1] := refl
+
+-- The reason has the word of the stream only if the docs give this word.
+def lawApiKind : Path (List Text) (map (fun (w : Text) => "the ending is {endingText (recEnding (recordFor sampleJob (endApi w)))}") ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown", "zebra", ""]) (map (fun (w : Text) => "the ending is api-error, {w}") ["authentication_failed", "oauth_org_not_allowed", "account_on_hold", "billing_error", "rate_limit", "overloaded", "invalid_request", "model_not_found", "server_error", "max_output_tokens", "cloud_credential_error", "unknown", "unknown", "unknown"]) := refl
+
+def recordFromLines : List Json -> Record := fun (es : List Json) => recordOfRun sampleJob (pair 1 2) (halted 1) (streamOf es)
+
+-- (the free text is in the stream, it is in the record or in the reason)
+def lawApiFreeText : Path (List (Prod Bool Bool)) (map (fun (es : List Json) => pair (hasPart "zebra" (orEmpty (bytesToText (streamOf es)))) (hasPart "zebra" "{storedText (recordFromLines es)}{endingText (recEnding (recordFromLines es))}")) [[errorLine "zebra", failedLine "success" (jsonInt 401)], [errorLine "zebra"], [errorLine "rate_limit", failedLine "error_during_execution" jsonNull]]) [pair true false, pair true false, pair true false] := refl
+
+def lawRetryApi : (j : Job) -> (t : Tries) -> (w : Text) -> Path Bool (mayRetry j t (endApi w)) false := fun (j : Job) (t : Tries) (w : Text) => refl
+
+def lawRetryLate : (j : Job) -> (t : Tries) -> (w : Text) -> (n : TimedOut) -> Path Bool (mayRetry j t (endApiLate w n)) false := fun (j : Job) (t : Tries) (w : Text) (n : TimedOut) => refl
+
+-- A stored record as text, with this ending.
+def storedWith : Text -> Bytes := fun (e : Text) => textToBytes "\{\"calls\":[],\"cost\":7,\"end\":2,\"ending\":{e},\"key\":\"k\",\"model\":\"m\",\"models\":[\"m\"],\"start\":1}"
+
+-- Two old records, then the new word: a known kind, free text, no kind.
+def lawStoredApi : Path (List (Option Ending)) (map (fun (t : Text) => bind (decodeRecord (storedWith t)) (fun (r : Record) => some (recEnding r))) ["\{\"code\":1,\"is\":\"crashed\"}", "\{\"error\":\"x\",\"is\":\"other-error\"}", "\{\"is\":\"api-error\",\"kind\":\"overloaded\"}", "\{\"is\":\"api-error\",\"kind\":\"zebra\"}", "\{\"is\":\"api-error\"}", "\{\"is\":\"api-error\",\"kind\":\"overloaded\",\"timed-out\":1}", "\{\"is\":\"api-error\",\"kind\":\"overloaded\",\"timed-out\":\"1\"}"]) [some (endCrashed 1), some (endOther "x"), some (endApi "overloaded"), some (endApi "unknown"), none, some (endApiLate "overloaded" 1), none] := refl
+
+def lateRun : List Json -> Record := fun (es : List Json) => recordOfRun sampleJob (pair 1 2) haltedByTime (streamOf es)
+
+def lateText : Text := "the ending is api-error, overloaded, and the time limit stopped the agent"
+
+-- The cost stays the cap of 50000, as for each time-out without a result line. The reason has no free text of the stream.
+def lawLateRecord : Path (List (Prod Record Text)) (map (fun (r : Record) => pair r "the ending is {endingText (recEnding r)}") [lateRun [retryLine], lateRun [errorLine "zebra"], lateRun [answerLine]]) [pair (newRecord (pair (jobKey sampleJob) "m") (endApiLate "overloaded" 0) 50000 (pair 1 2) (pair nil nil)) lateText, pair (newRecord (pair (jobKey sampleJob) "m") (endApiLate "unknown" 0) 50000 (pair 1 2) (pair nil ["<synthetic>"])) "the ending is api-error, unknown, and the time limit stopped the agent", pair (newRecord (pair (jobKey sampleJob) "m") (endTimedOut 0) 50000 (pair 1 2) (pair nil ["m"])) "the ending is timed-out"] := refl

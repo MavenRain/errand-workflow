@@ -1,0 +1,446 @@
+-- The runner: it starts the agents of a plan, keeps their records and writes a report. README.md is the guide.
+import "logic.lang" (Job, JobName, Kept, Micros, Outcome, PassPlan, Record, Schema, Stopped, Tries, costLines, crashNote, decodeRecord, effortXhigh, encodeRecord, endCrashed, endMisfit, endReplied, endingText, endingWord, errOf, haltOf, jobCap, jobFolder, jobKey, jobName, jobTries, mayRetry, newJob, newRecord, outOf, outcomeOf, recCost, recEnding, recKey, recordBytes, replyOf, resumeOf, usdText)
+import "plan.lang" (Finished, Limits, Past, Plan, Reason, Reasons, Replies, Seconds, StageName, heldReasons, limitAtOnce, limitSeconds, nextStage, noReplies, onNext, startStage, usualLimits, withResults, worstText)
+import "job.lang" (ClaudePath, FilePath, JobRow, LogFile, PastRead, Report, RunDir, RunEnd, Setup, allPast, badPast, billOf, claudeArgv, commandReasons, exitOf, failedPath, goodPast, goodPath, jobBytes, jobDirs, jobOfBytes, jobPath, jobRow, logBytes, newReport, newSetup, pastOf, poolTime, reportBytes, reportLines, reportPath, runCut, runDirs, runFinished, runHeld, runRefused, runStopped, setupBytes, setupClaude, setupOfBytes, setupPath, setupSeconds, spentDir, spentPath, startsDir, startsPath, stderrPath)
+import "stop.lang" (Folder, MarkName, Pid, PoolPlan, ProcName, Program, Row, Table, Verdict, codeOf, goodJob, idle, lasting, lookFrom, makeDir, marksOn, nameIn, onStop, onUnit, openRun, parentIn, pidOf, placeIn, pool, poolPlan,realRun, report, runAt, sameNat, say, selfOf, startJob, stopped, textOr, until, usualProgram, verdictOf)
+
+def runProgram : Program := "/Users/oobi/Documents/errand-workflow/runner/run.lang"
+
+-- The real program. A test gives the path of its fake agent in its place.
+def realClaude : ClaudePath := "/Users/oobi/.local/bin/claude"
+
+-- PURE PART
+
+-- The number and the name of the process that owns a run folder. It is only for a look, never for a signal.
+def Holder : Type 0 := Prod Pid ProcName
+
+-- The number of a start of the run folder, from 1. The file owner/N names the holder of start N.
+def Turn : Type 0 := Int
+
+-- What is in a folder: the bytes of the marker file, and the number of files (none: it cannot be read).
+def Inside : Type 0 := Prod (Option Bytes) (Option Int)
+
+def AtRun : Type 0 := Result FsErr (Prod FsKind Inside)
+
+-- What a start does with the run folder: refuse it, make it new, or use it again.
+def Claim : Type 0 := Sum Reason (Sum Unit Unit)
+
+-- What is at a path. Left: it is there and cannot be read. None: it is not there.
+def AtPath : Type 0 := Sum Reason (Option Bytes)
+
+-- What a pool leaves: a reason why it did not start, or the result of xargs. Then: was the stop sign there.
+def PoolEnd : Type 0 := Prod (Sum Reason ProcResult) (Option Stopped)
+
+-- A job of a stage with the record that this run can use. None: held, stopped or not started.
+def Note : Type 0 := Prod StageName (Prod Job (Option Record))
+
+-- The replies for the next stage, and all jobs so far.
+def State : Type 0 := Prod Replies (List Note)
+
+def Ended : Type 0 := Prod RunEnd (List Note)
+
+def noReasons : Reasons := nil
+
+def amount : (A : Type 0) -> List A -> Int := fun (A : Type 0) (xs : List A) => natToInt (listLen xs)
+
+def isNone : (A : Type 0) -> List A -> Bool := fun (A : Type 0) (xs : List A) => intEq (amount A xs) 0
+
+def hasText : Text -> List Text -> Bool := fun (x : Text) (ys : List Text) => fold (fun (y : Text) (r : Bool) => boolOr (textEq x y) r) false ys
+
+def union : List Text -> List Text -> List Text := fun (a b : List Text) => fold (fun (x : Text) (r : List Text) => boolIf (hasText x b) r (cons x r)) b a
+
+def isAt : Folder -> Row -> Bool := fun (dir : Folder) (r : Row) => option false (fun (f : Folder) => textEq f dir) (placeIn r)
+
+def hasPid : Pid -> Table -> Bool := fun (p : Pid) (t : Table) => fold (fun (r : Row) (b : Bool) => boolOr (intEq (first r) p) b) false t
+
+-- This process is the parent of the lsof that started in DIR. lsof can have a child of its own there.
+def selfIn : Folder -> Table -> Option Holder := fun (dir : Folder) (t : Table) => (fun (mine : Table) => bind (listGet (filter (fun (r : Row) => option false (fun (p : Pid) => boolNot (hasPid p mine)) (parentIn r)) mine) 0) (fun (r : Row) => bind (parentIn r) (fun (p : Pid) => bind (listGet (filter (fun (q : Row) => intEq (first q) p) t) 0) (fun (q : Row) => some (pair p (nameIn q)))))) (filter (isAt dir) t)
+
+def holderBytes : Holder -> Bytes := fun (h : Holder) => textToBytes "{intToText (first h)} {second h}\n"
+
+-- The list, and the list without its first text.
+def Shorter : Type 0 := Prod (List Text) (List Text)
+
+def noTexts : Shorter := pair nil nil
+
+def restOf : List Text -> List Text := fun (xs : List Text) => second (fold (fun (x : Text) (acc : Shorter) => pair (cons x (first acc)) (first acc)) noTexts xs)
+
+def holderOf : Bytes -> Option Holder := fun (b : Bytes) => bind (bytesToText b) (fun (t : Text) => boolIf (textEndsWith "\n" t) ((fun (ws : List Text) => bind (bind (listGet ws 0) pidOf) (fun (p : Pid) => (fun (c : ProcName) => boolIf (textEq c "") none (some (pair p c))) (textJoin " " (restOf ws)))) (textSplit " " (textTrim t))) none)
+
+-- The old holder lives. A number that this process got is not the old holder.
+def isTaken : Holder -> Holder -> Table -> Bool := fun (old me : Holder) (t : Table) => boolAnd (boolNot (intEq (first old) (first me))) (fold (fun (r : Row) (b : Bool) => boolOr (boolAnd (intEq (first r) (first old)) (textEq (nameIn r) (second old))) b) false t)
+
+def lastTurn : List Text -> Turn := fun (names : List Text) => fold (fun (t : Text) (m : Turn) => option m (fun (n : Int) => boolIf (intLt m n) n m) (textToInt t)) 0 names
+
+def markerText : Text := "The program runner/run.lang made this folder. It uses only an empty folder or a folder that has this file.\n"
+
+def markerBytes : Bytes := textToBytes markerText
+
+def markerPath : Folder -> FilePath := fun (run : Folder) => "{run}/made-by-runner.txt"
+
+-- It is there only while a start looks if the folder is free. The handler of such a start must not stop another run.
+def askingPath : Folder -> FilePath := fun (run : Folder) => "{run}/owner/asking"
+
+def turnPath : RunDir -> Turn -> FilePath := fun (run : RunDir) (n : Turn) => "{run}/owner/{intToText n}"
+
+def newRun : Claim := inr (inl unit)
+
+def oldRun : Claim := inr (inr unit)
+
+def noLook : Claim := inl "the program cannot look at the run folder"
+
+def noFolder : Claim := inl "the path of the run folder is not a folder"
+
+def notOurs : Claim := inl "the run folder has other files and not the marker of this program: give a new path"
+
+def isAbsent : FsErr -> Bool := fun (e : FsErr) => fold true false false false false false false false false false false (fun (_ : Nat) => false) e
+
+def isFolder : FsKind -> Bool := fun (k : FsKind) => fold false true false false k
+
+def claimOf : AtRun -> Claim := fun (a : AtRun) => resultCase FsErr (Prod FsKind Inside) Claim (fun (e : FsErr) => boolIf (isAbsent e) newRun noLook) (fun (f : Prod FsKind Inside) => boolIf (isFolder (first f)) (boolIf (option false (fun (b : Bytes) => bytesEq markerBytes b) (first (second f))) oldRun (boolIf (option false (fun (n : Int) => intEq n 0) (second (second f))) newRun notOurs)) noFolder) a
+
+-- The record in failed/ counts only for the job with the same key.
+def failedFor : Job -> Option Bytes -> Option Record := fun (j : Job) (o : Option Bytes) => bind (bind o decodeRecord) (fun (r : Record) => boolIf (textEq (recKey r) (jobKey j)) (some r) none)
+
+def triesAgain : Job -> Tries -> Option Bytes -> Bool := fun (j : Job) (try : Tries) (o : Option Bytes) => option false (fun (r : Record) => mayRetry j try (recEnding r)) (failedFor j o)
+
+def goodFor : Job -> Option Bytes -> Option Record := fun (j : Job) (o : Option Bytes) => either (fun (_ : Text) => none) (fun (r : Record) => some r) (resumeOf j o)
+
+-- The names that are held, the job, the bytes of results/ and of failed/.
+def recordFor : List JobName -> Job -> Option Bytes -> Option Bytes -> Option Record := fun (held : List JobName) (j : Job) (good failed : Option Bytes) => boolIf (hasText (jobName j) held) none (option (failedFor j failed) (fun (r : Record) => some r) (goodFor j good))
+
+-- A limit of time or of output ended the program. Errand then kills only its own group, so a tool of claude in another group can still live.
+-- No stop can see such a tool: its parent is launchd.
+def isCut : ProcResult -> Bool := fun (r : ProcResult) => fold (fun (_ : Nat) (_ _ : Bytes) => false) (fun (_ : Nat) (_ _ : Bytes) => false) (fun (_ : FsErr) => false) (fun (_ _ : Bytes) => true) true r
+
+-- Such an agent leaves a mark in RUN/guard. A stop names each file there that starts with `open-`, and then it never says that nothing is left.
+-- It removes only its own mark.
+def lateStart : Text := "open-a-tool-can-be-alive-of-job-"
+
+def lateMark : JobName -> MarkName := fun (n : JobName) => "{lateStart}{n}"
+
+def lateJob : MarkName -> Option JobName := fun (m : MarkName) => boolIf (textStartsWith lateStart m) (some (textSlice m (textLen lateStart) (textLen m))) none
+
+def latePath : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/guard/{lateMark n}"
+
+def lateLine : RunDir -> JobName -> Text := fun (run : RunDir) (n : JobName) => "a limit ended the agent of job {n}, and a tool of this agent can still be alive. Look for it. When none is alive, delete {latePath run n}"
+
+def lateLines : RunDir -> List MarkName -> List Text := fun (run : RunDir) (ms : List MarkName) => bind ms (fun (m : MarkName) => option nil (fun (n : JobName) => cons (lateLine run n) nil) (lateJob m))
+
+-- The stop before a new start is good if its exit is 0, or if it saw no process and only marks of such agents.
+def stopReasons : RunDir -> List MarkName -> ProcResult -> Reasons := fun (run : RunDir) (ms : List MarkName) (r : ProcResult) => (fun (onlyMarks : Verdict) => boolIf (boolOr (sameNat (codeOf r) 0) (boolAnd (isNone MarkName (filter (fun (m : MarkName) => option true (fun (_ : JobName) => false) (lateJob m)) ms)) (boolAnd (sameNat (codeOf r) (second onlyMarks)) (textEq (textOr (outOf r)) "{first onlyMarks}\n")))) noReasons ["the stop of the run before did not end well: {textTrim (textOr (outOf r))}"]) (verdictOf run (some nil) ms)
+
+-- The exit codes of the entry `agent`. 0: claude ended and all is on disk, also a misfit or a crash, or the run was stopped. 1: claude did not start.
+-- 2: no good setup or job file. 4: claude ran, and its record, its cost or its mark could not be written.
+-- 125: Errand itself ended the entry, for example because the stream has too many lines. Claude can have run, and its record is not there.
+def lostCode : Nat := 4
+
+def brokenCode : Nat := 125
+
+-- `unmarked`: the mark of this agent could not be written.
+def isLost : ProcResult -> Reasons -> Bool := fun (r : ProcResult) (unmarked : Reasons) => boolOr (boolNot (isNone Reason unmarked)) (boolOr (sameNat (codeOf r) lostCode) (sameNat (codeOf r) brokenCode))
+
+def lostStart : Text := "no more jobs start: "
+
+def lostLine : JobName -> Text := fun (n : JobName) => "{lostStart}the record, the cost or the mark of job {n} could not be written, so its reply can be lost"
+
+def lostIn : Bytes -> Reasons := fun (err : Bytes) => filter (textStartsWith lostStart) (textSplit "\n" (textOr err))
+
+-- An exit code of xargs is not a reason: the job without a record stops the run in nextStage. The line of a lost record is a reason.
+def poolReasons : PoolEnd -> Reasons := fun (e : PoolEnd) => either (fun (w : Reason) => ([w])) (fun (r : ProcResult) => fold (fun (_ : Nat) (_ err : Bytes) => listAppend (lostIn err) (option noReasons (fun (_ : Stopped) => (["the run was stopped"])) (second e))) (fun (_ : Nat) (_ _ : Bytes) => (["the pool was cut by a signal"])) (fun (_ : FsErr) => (["the pool did not start"])) (fun (_ _ : Bytes) => (["the pool reached its time limit"])) ["the pool wrote too much"] r) (first e)
+
+def startNames : PassPlan -> List JobName := fun (p : PassPlan) => first (second (second p))
+
+def heldNames : PassPlan -> List JobName := fun (p : PassPlan) => second (second (second p))
+
+-- 16 MiB of stream and 1 MiB of stderr for one agent, as in the trial. None: the command is longer than Errand permits (65536 bytes).
+def agentSpec : Setup -> RunDir -> Seconds -> Job -> Option CmdSpec := fun (u : Setup) (run : RunDir) (s : Seconds) (j : Job) => bind (cmdSpec (map textToBytes (claudeArgv (setupClaude u) run j)) (lasting (intMul s 1000)) 16777216 1048576) (fun (c : CmdSpec) => cmdWithCwd (jobFolder j) c)
+
+-- The rule of the pool for a name. safeName of plan.lang also permits a name that starts with `-`.
+def nameReasons : JobName -> Reasons := fun (n : JobName) => boolIf (goodJob n) noReasons ["job \"{n}\": the name can have only letters, digits, - _ . and no - at the start"]
+
+def startReasons : Setup -> RunDir -> Job -> Reasons := fun (u : Setup) (run : RunDir) (j : Job) => listAppend (nameReasons (jobName j)) (listAppend (commandReasons j) (option ["{jobName j}: the command cannot be made, the prompt and the schema are too long for one command"] (fun (_ : CmdSpec) => noReasons) (agentSpec u run (setupSeconds u) j)))
+
+-- All reasons of plan.lang, of the flags and of the command together. Only without a reason something can start.
+def StartCheck : Type 0 := Sum Reasons PassPlan
+
+def refused : Reasons -> StartCheck := fun (why : Reasons) => inl why
+
+def permitted : PassPlan -> StartCheck := fun (p : PassPlan) => inr p
+
+def checkStart : Setup -> RunDir -> Limits -> Replies -> List Kept -> PastRead -> StartCheck := fun (u : Setup) (run : RunDir) (lim : Limits) (rs : Replies) (ks : List Kept) (past : PastRead) => (fun (more : Reasons) => either (fun (why : Reasons) => refused (listAppend why more)) (fun (ps : List Past) => either (fun (why : Reasons) => refused (listAppend why more)) (fun (p : PassPlan) => boolIf (isNone Reason more) (permitted p) (refused more)) (startStage lim rs ps ks)) past) (bind ks (fun (k : Kept) => startReasons u run (first k)))
+
+def finishedIn : List Note -> List Finished := fun (ns : List Note) => bind ns (fun (n : Note) => option nil (fun (r : Record) => cons (pair (jobName (first (second n))) (recEnding r)) nil) (second (second n)))
+
+def noteLine : Note -> Text := fun (n : Note) => "  {jobName (first (second n))}: {option "no result" (fun (r : Record) => "{endingText (recEnding r)}, {usdText (recCost r)} dollars for the last try") (second (second n))}"
+
+-- LAWS
+
+def rowAt : Pid -> Pid -> ProcName -> Folder -> Row := fun (p parent : Pid) (c : ProcName) (f : Folder) => pair p (pair (pair p (some parent)) (pair c (some f)))
+
+-- In order: a plain look; lsof with a child of its own; the look of another start; a look that does not show this process.
+def lawSelf : Path (List (Option Holder)) (map (selfIn "/r/owner/look-1") [[rowAt 50 40 "langc" "/w", rowAt 60 50 "lsof" "/r/owner/look-1"], [rowAt 61 60 "lsof" "/r/owner/look-1", rowAt 60 50 "lsof" "/r/owner/look-1", rowAt 50 40 "langc" "/w"], [rowAt 50 40 "langc" "/w", rowAt 60 50 "lsof" "/r/owner/look-2"], [rowAt 60 50 "lsof" "/r/owner/look-1"]]) [some (pair 50 "langc"), some (pair 50 "langc"), none, none] := refl
+
+def lawHolder : Path (List (Option Holder)) (map holderOf [holderBytes (pair 50 "langc"), holderBytes (pair 7 "my run"), b"50 langc", b"x langc\n", b"1 langc\n", b""]) [some (pair 50 "langc"), some (pair 7 "my run"), none, none, none, none] := refl
+
+-- (old holder, this process) against one table: it lives; its number has another name now; it is gone; this process got its number.
+def lawTaken : Path (List Bool) (map (fun (c : Prod Holder Holder) => isTaken (first c) (second c) [rowAt 50 40 "langc" "/w", rowAt 70 40 "langc" "/w"]) [pair (pair 50 "langc") (pair 70 "langc"), pair (pair 50 "zsh") (pair 70 "langc"), pair (pair 51 "langc") (pair 70 "langc"), pair (pair 70 "langc") (pair 70 "langc")]) [true, false, false, false] := refl
+
+def lawTurn : Path (List Turn) (map lastTurn [nil, ["look-5", "new-9", "asking"], ["2", "10", "9", "look-77"]]) [0, 0, 10] := refl
+
+def lookedAt : FsKind -> Option Bytes -> Option Int -> AtRun := fun (k : FsKind) (m : Option Bytes) (n : Option Int) => resOk FsErr (Prod FsKind Inside) (pair k (pair m n))
+
+-- Only a missing folder, an empty one, or one with the exact marker is used.
+def lawClaim : Path (List Claim) (map claimOf [resErr FsErr (Prod FsKind Inside) fsNotFound, resErr FsErr (Prod FsKind Inside) fsPermission, lookedAt fsKindFile none none, lookedAt fsKindDir none (some 0), lookedAt fsKindDir none (some 3), lookedAt fsKindDir none none, lookedAt fsKindDir (some b"") (some 1), lookedAt fsKindDir (some markerBytes) (some 9)]) [newRun, noLook, noFolder, newRun, notOurs, notOurs, notOurs, oldRun] := refl
+
+def textSchema : Schema := option jsonNull (fun (j : Json) => j) (jsonDecode "\{\"type\":\"string\"}")
+
+def sampleJob : JobName -> List Text -> Text -> Job := fun (n : JobName) (flags : List Text) (prompt : Text) => newJob n prompt (pair textSchema textSchema) (pair "wf-builder" (pair "opus" effortXhigh)) (pair flags (fsPathOf b"/tmp")) (pair 50 2)
+
+def plainJob : Job := sampleJob "a" nil "p"
+
+def otherJob : Job := sampleJob "a" nil "another prompt"
+
+def misfitOf : Job -> Bytes := fun (j : Job) => encodeRecord (newRecord (pair (jobKey j) "opus") (endMisfit ["bad"]) 10 (pair 1 2) (pair nil nil))
+
+def crashOf : Job -> Bytes := fun (j : Job) => encodeRecord (newRecord (pair (jobKey j) "opus") (endCrashed 1) 10 (pair 1 2) (pair nil nil))
+
+def replyFor : Job -> Bytes := fun (j : Job) => encodeRecord (newRecord (pair (jobKey j) "opus") (endReplied (jsonText "x")) 10 (pair 1 2) (pair nil nil))
+
+-- (number of the try, record in failed/): only a misfit of this job starts again, and only while a try is left.
+def lawAgain : Path (List Bool) (map (fun (c : Prod Tries (Option Bytes)) => triesAgain plainJob (first c) (second c)) [pair 1 (some (misfitOf plainJob)), pair 2 (some (misfitOf plainJob)), pair 1 (some (crashOf plainJob)), pair 1 (some (misfitOf otherJob)), pair 1 (some b"{"), pair 1 none]) [true, false, false, false, false, false] := refl
+
+-- (names held, (results/, failed/)). A held job has no record, also if an old one is there.
+def lawRecord : Path (List (Option Text)) (map (fun (c : Prod (List JobName) (Prod (Option Bytes) (Option Bytes))) => map (fun (r : Record) => endingWord (recEnding r)) (recordFor (first c) plainJob (first (second c)) (second (second c)))) [pair nil (pair (some (replyFor plainJob)) none), pair nil (pair (some (replyFor otherJob)) (some (crashOf plainJob))), pair nil (pair none (some (crashOf otherJob))), pair ["a"] (pair none (some (crashOf plainJob))), pair nil (pair none none)]) [some "replied", some "crashed", none, none, none] := refl
+
+def lawPoolReasons : Path (List Reasons) (map poolReasons [pair (inr (procExited 0 b"" b"")) none, pair (inr (procExited 1 b"" b"")) none, pair (inr (procExited 0 b"" b"")) (some unit), pair (inr (procTimedOut b"" b"")) (some unit), pair (inl "there is no job") none, pair (inr (procExited 1 b"" b"cannot write: /r/x\nno more jobs start: y\nxargs: 255\n")) none]) [nil, nil, ["the run was stopped"], ["the pool reached its time limit"], ["there is no job"], ["no more jobs start: y"]] := refl
+
+-- Only a limit leaves a mark. The mark of a job with the name 7 is not the mark of stop number 7.
+def lawLate : Path (Prod (List Bool) (Prod (List (Option JobName)) (List Text))) (pair (map isCut [procExited 1 b"" b"", procSignaled 9 b"" b"", procSpawnFailed fsIo, procTimedOut b"" b"", procOver]) (pair (map lateJob [lateMark "7", "open-7", "open-"]) (lateLines "/r" ["open-7", lateMark "a"]))) (pair [false, false, false, true, true] (pair [some "7", none, none] ["a limit ended the agent of job a, and a tool of this agent can still be alive. Look for it. When none is alive, delete /r/guard/open-a-tool-can-be-alive-of-job-a"])) := refl
+
+def stopSaid : List MarkName -> Prod (List MarkName) ProcResult := fun (ms : List MarkName) => pair ms (procExited 1 (textToBytes "{first (verdictOf "/r" (some nil) ms)}\n") b"")
+
+-- (marks in RUN/guard, what the stop before a new start said): all is gone; only such marks; also the mark of another stop; a process is left; no answer.
+def lawStopBefore : Path (List Bool) (map (fun (c : Prod (List MarkName) ProcResult) => isNone Reason (stopReasons "/r" (first c) (second c))) [pair nil (procExited 0 b"" b""), stopSaid [lateMark "a"], stopSaid [lateMark "a", "open-7"], pair [lateMark "a"] (procExited 1 b"still there: 90\n" b""), pair [lateMark "a"] (procTimedOut b"" b"")]) [true, true, false, false, false] := refl
+
+-- (what the entry agent ended with, was its mark refused): only a file that is not written ends the pool. 126: Errand did not start the entry.
+def lawLost : Path (List Bool) (map (fun (c : Prod ProcResult Reasons) => isLost (first c) (second c)) [pair (procExited 0 b"" b"") nil, pair (procExited 1 b"" b"") nil, pair (procExited 2 b"" b"") nil, pair (procExited 126 b"" b"") nil, pair (procSignaled 9 b"" b"") nil, pair (procTimedOut b"" b"") nil, pair (procExited 4 b"" b"") nil, pair (procExited 125 b"" b"") nil, pair (procTimedOut b"" b"") ["cannot write"]]) [false, false, false, false, false, false, true, true, true] := refl
+
+def lawUnion : Path (List (List Text)) (map (fun (c : Prod (List Text) (List Text)) => union (first c) (second c)) [pair ["a", "b"] ["b", "c"], pair nil ["c"], pair ["a"] nil]) [["a", "b", "c"], ["c"], ["a"]] := refl
+
+def setupFor : Setup := newSetup "/c" 60
+
+-- The names that a pool gets: a good job; a flag that is forbidden; a prompt that is too long for a command; money that is not known; no money.
+def lawStart : Path (List (List JobName)) (map (fun (c : Prod Job (Prod Micros PastRead)) => either (fun (_ : Reasons) => (["refused"])) startNames (checkStart setupFor "/r" (usualLimits (first (second c)) 2 60) noReplies [pair (first c) none] (second (second c)))) [pair plainJob (pair 1000 (goodPast nil)), pair (sampleJob "a" ["--dangerously-skip-permissions"] "p") (pair 1000 (goodPast nil)), pair (sampleJob "a" nil (fold (fun (t : Text) => "{t}{t}") "0123456789abcdef" 13)) (pair 1000 (goodPast nil)), pair plainJob (pair 1000 (badPast ["cut"])), pair plainJob (pair 10 (goodPast nil))]) [["a"], ["refused"], ["refused"], ["refused"], nil] := refl
+
+-- What the pool says to a job name, and what the start check says before the first start.
+def NameCheck : Type 0 := Prod Bool (Sum Reasons (List JobName))
+
+def poolTakes : JobName -> Bool := fun (n : JobName) => either (fun (_ : Reason) => false) (fun (_ : PoolPlan) => true) (poolPlan "/r" ["x"] [n] 1)
+
+def startsOrWhy : StartCheck -> Sum Reasons (List JobName) := fun (c : StartCheck) => either (fun (why : Reasons) => inl why) (fun (p : PassPlan) => inr (startNames p)) c
+
+def nameCheck : JobName -> NameCheck := fun (n : JobName) => pair (poolTakes n) (startsOrWhy (checkStart setupFor "/r" (usualLimits 1000 2 60) noReplies [pair (sampleJob n nil "p") none] (goodPast nil)))
+
+-- A name that the pool refuses is refused before the start. So a bad name never ends a run as cut.
+def lawJobNames : Path (List NameCheck) (map nameCheck ["a-b", "_", "-n", "--help"]) [pair true (inr ["a-b"]), pair true (inr ["_"]), pair false (inl ["job \"-n\": the name can have only letters, digits, - _ . and no - at the start"]), pair false (inl ["job \"--help\": the name can have only letters, digits, - _ . and no - at the start"])] := refl
+
+-- FILE AND PROCESS WORK
+
+-- A step with files. The reasons are empty if it was done.
+def Act : Type 0 := Script Reasons
+
+def done : Act := scriptPure Reasons noReasons
+
+def onFile : Text -> (FsPath -> Script (Result FsErr Unit)) -> FilePath -> Act := fun (what : Text) (f : FsPath -> Script (Result FsErr Unit)) (path : FilePath) => (fun (bad : Reasons) => option (scriptPure Reasons bad) (fun (p : FsPath) => scriptMap (Result FsErr Unit) Reasons (fun (r : Result FsErr Unit) => resultCase FsErr Unit Reasons (fun (_ : FsErr) => bad) (fun (_ : Unit) => noReasons) r) (f p)) (fsPath (textToBytes path))) ["cannot {what}: {path}"]
+
+-- fsReplace writes beside the file and then renames it, so the file is complete or not there.
+def putFile : FilePath -> Bytes -> Act := fun (path : FilePath) (b : Bytes) => onFile "write" (fun (p : FsPath) => fsReplace p b) path
+
+def growFile : FilePath -> Bytes -> Act := fun (path : FilePath) (b : Bytes) => onFile "add to" (fun (p : FsPath) => fsAppend p b) path
+
+def newFolder : Folder -> Act := onFile "make the folder" (fun (p : FsPath) => fsMkdir p true)
+
+def dropFile : FilePath -> Act := onFile "remove" (fun (p : FsPath) => scriptMap (Result FsErr Unit) (Result FsErr Unit) (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Result FsErr Unit) (fun (e : FsErr) => boolIf (isAbsent e) (resOk FsErr Unit unit) (resErr FsErr Unit e)) (fun (_ : Unit) => resOk FsErr Unit unit) r) (fsRemove p))
+
+-- It stops at the first step with a reason.
+def inOrder : List Act -> Act := fun (as : List Act) => fold (fun (a rest : Act) => scriptBind Reasons Reasons a (fun (bad : Reasons) => boolIf (isNone Reason bad) rest (scriptPure Reasons bad))) done as
+
+def eachOf : (A : Type 0) -> (B : Type 0) -> (A -> Script B) -> List A -> Script (List B) := fun (A : Type 0) (B : Type 0) (f : A -> Script B) (xs : List A) => fold (fun (x : A) (rest : Script (List B)) => scriptBind B (List B) (f x) (fun (b : B) => scriptMap (List B) (List B) (fun (bs : List B) => cons b bs) rest)) (scriptPure (List B) nil) xs
+
+def sayAll : List Text -> Script Unit := fun (ts : List Text) => fold (fun (t : Text) (rest : Script Unit) => onUnit Unit (say t) rest) idle ts
+
+-- One line for each job whose agent was ended by a limit.
+def tellLate : RunDir -> List MarkName -> Script Unit := fun (run : RunDir) (ms : List MarkName) => report (textToBytes (textJoin "" (map (fun (l : Text) => "{l}\n") (lateLines run ms))))
+
+def showLate : RunDir -> Script Unit := fun (run : RunDir) => scriptBind (List MarkName) Unit (marksOn run) (tellLate run)
+
+def markLate : RunDir -> JobName -> ProcResult -> Act := fun (run : RunDir) (n : JobName) (r : ProcResult) => boolIf (isCut r) (putFile (latePath run n) (textToBytes "{lateLine run n}\n")) done
+
+def endWith : Nat -> Script ExitCode := fun (code : Nat) => scriptPure ExitCode (exitCodeClamp code)
+
+def refuse : Nat -> Reasons -> Script ExitCode := fun (code : Nat) (why : Reasons) => onUnit ExitCode (report (textToBytes "{textJoin "\n" why}\n")) (endWith code)
+
+def nowMicros : Script Micros := scriptMap UtcTime Micros (fun (t : UtcTime) => natToInt (utcTimeMicros t)) utcNow
+
+def ByteCount : Type 0 := Nat
+def fileLimit : ByteCount := 8388608
+-- Leave room for the job and encoding around a 16 MiB agent stream.
+def recordLimit : ByteCount := 33554432
+def readableSize : ByteCount -> Bool := fun (n : ByteCount) => intLe (natToInt n) (natToInt recordLimit)
+
+def lawRecordSize : Path (List Bool) (map readableSize [8388608, 8388609, 16777216, 33554431, 33554432, 33554433]) [true, true, true, true, true, false] := refl
+
+def readUpTo : ByteCount -> FilePath -> Script AtPath := fun (limit : ByteCount) (path : FilePath) => option (scriptPure AtPath (inl "this is not a path: {path}")) (fun (p : FsPath) => scriptMap (Capped FsErr Bytes) AtPath (fun (r : Capped FsErr Bytes) => fold (fun (b : Bytes) => inr (some b)) (inl "this file is too large: {path}") (fun (e : FsErr) => boolIf (isAbsent e) (inr none) (inl "this file cannot be read: {path}")) r) (fsRead p limit)) (fsPath (textToBytes path))
+
+def readFile : FilePath -> Script AtPath := readUpTo fileLimit
+
+-- A record that cannot be read counts as no record, so its job starts again.
+def bytesUpTo : ByteCount -> FilePath -> Script (Option Bytes) := fun (limit : ByteCount) (path : FilePath) => scriptMap AtPath (Option Bytes) (fun (f : AtPath) => either (fun (_ : Reason) => none) (fun (o : Option Bytes) => o) f) (readUpTo limit path)
+def bytesAt : FilePath -> Script (Option Bytes) := bytesUpTo fileLimit
+def recordAt : FilePath -> Script (Option Bytes) := bytesUpTo recordLimit
+
+-- A folder that is not there has no files.
+def namesIn : Folder -> Script (Sum Reason (List Text)) := fun (dir : Folder) => option (scriptPure (Sum Reason (List Text)) (inl "this is not a path: {dir}")) (fun (p : FsPath) => scriptMap (Capped FsErr (List Bytes)) (Sum Reason (List Text)) (fun (r : Capped FsErr (List Bytes)) => fold (fun (bs : List Bytes) => inr (map textOr bs)) (inl "this folder has too many files: {dir}") (fun (e : FsErr) => boolIf (isAbsent e) (inr nil) (inl "this folder cannot be read: {dir}")) r) (fsList p 100000)) (fsPath (textToBytes dir))
+
+-- THE MONEY ON DISK
+
+def logAt : Folder -> Text -> Script (Sum Reason LogFile) := fun (dir : Folder) (n : Text) => scriptMap AtPath (Sum Reason LogFile) (fun (f : AtPath) => either (fun (e : Reason) => inl e) (fun (o : Option Bytes) => option (inl "this file is gone: {dir}/{n}") (fun (b : Bytes) => inr (pair n b)) o) f) (readFile "{dir}/{n}")
+
+def allLogs : List (Sum Reason LogFile) -> Sum Reason (List LogFile) := fun (xs : List (Sum Reason LogFile)) => fold (fun (x : Sum Reason LogFile) (r : Sum Reason (List LogFile)) => either (fun (e : Reason) => inl e) (fun (l : LogFile) => either (fun (e : Reason) => inl e) (fun (ls : List LogFile) => inr (cons l ls)) r) x) (inr nil) xs
+
+def logsIn : Folder -> Script (Sum Reason (List LogFile)) := fun (dir : Folder) => scriptBind (Sum Reason (List Text)) (Sum Reason (List LogFile)) (namesIn dir) (fun (r : Sum Reason (List Text)) => either (fun (e : Reason) => scriptPure (Sum Reason (List LogFile)) (inl e)) (fun (ns : List Text) => scriptMap (List (Sum Reason LogFile)) (Sum Reason (List LogFile)) allLogs (eachOf Text (Sum Reason LogFile) (logAt dir) ns)) r)
+
+def jobPast : RunDir -> JobName -> Script PastRead := fun (run : RunDir) (n : JobName) => scriptBind (Sum Reason (List LogFile)) PastRead (logsIn (startsDir run n)) (fun (a : Sum Reason (List LogFile)) => scriptMap (Sum Reason (List LogFile)) PastRead (fun (b : Sum Reason (List LogFile)) => either (fun (e : Reason) => badPast [e]) (fun (ss : List LogFile) => either (fun (e : Reason) => badPast [e]) (fun (cs : List LogFile) => pastOf n (pair ss cs)) b) a) (logsIn (spentDir run n)))
+
+-- All jobs that ever started in this folder, also those that are not in the plan now.
+def runPast : RunDir -> Script PastRead := fun (run : RunDir) => scriptBind (Sum Reason (List Text)) PastRead (namesIn "{run}/starts") (fun (a : Sum Reason (List Text)) => scriptBind (Sum Reason (List Text)) PastRead (namesIn "{run}/spent") (fun (b : Sum Reason (List Text)) => either (fun (e : Reason) => scriptPure PastRead (badPast [e])) (fun (ss : List Text) => either (fun (e : Reason) => scriptPure PastRead (badPast [e])) (fun (cs : List Text) => scriptMap (List PastRead) PastRead allPast (eachOf JobName PastRead (jobPast run) (union ss cs))) b) a))
+
+-- ONE AGENT
+
+def isGood : Record -> Bool := fun (r : Record) => option false (fun (_ : Json) => true) (replyOf (recEnding r))
+
+def putRecord : FilePath -> Bytes -> Act := fun (path : FilePath) (b : Bytes) => boolIf (readableSize (bytesLen b)) (putFile path b) (scriptPure Reasons ["record is too large to read back: {path}"])
+
+def keepRecord : RunDir -> Job -> ProcResult -> Record -> Bytes -> Act := fun (run : RunDir) (j : Job) (r : ProcResult) (kept : Record) (b : Bytes) => (fun (n : JobName) (good : Bool) => inOrder [putRecord (boolIf good (goodPath run n) (failedPath run n)) b, dropFile (boolIf good (failedPath run n) (goodPath run n)), option (dropFile (stderrPath run n)) (putFile (stderrPath run n)) (crashNote kept r)]) (jobName j) (isGood kept)
+
+-- A stopped agent leaves nothing: no cost line and no record.
+def keep : RunDir -> Job -> ProcResult -> Outcome -> Act := fun (run : RunDir) (j : Job) (r : ProcResult) (o : Outcome) => inOrder [(fun (ls : List Text) => boolIf (isNone Text ls) done (growFile (spentPath run (jobName j) (jobCap j)) (logBytes ls))) (costLines o), either (fun (_ : Stopped) => done) (fun (kept : Record) => option done (keepRecord run j r kept) (recordBytes o)) o]
+
+def runAgent : RunDir -> Job -> CmdSpec -> Script ExitCode := fun (run : RunDir) (j : Job) (c : CmdSpec) => scriptBind Micros ExitCode nowMicros (fun (from : Micros) => scriptBind ProcResult ExitCode (procRun c b"") (fun (r : ProcResult) => scriptBind Reasons ExitCode (markLate run (jobName j) r) (fun (unmarked : Reasons) => scriptBind Micros ExitCode nowMicros (fun (to : Micros) => scriptBind Bool ExitCode (stopped run) (fun (s : Bool) => (fun (o : Outcome) => scriptBind Reasons ExitCode (keep run j r o) (fun (bad : Reasons) => (fun (all : Reasons) => boolIf (isNone Reason all) (endWith 0) (refuse lostCode all)) (listAppend unmarked bad))) (outcomeOf (boolIf s (some unit) none) j (pair from to) (haltOf r) (outOf r)))))))
+
+-- The line in the starts file is on disk before the start. If it cannot be written, nothing starts.
+def agentRun : Setup -> Job -> RunDir -> Seconds -> Script ExitCode := fun (u : Setup) (j : Job) (run : RunDir) (s : Seconds) => option (refuse 1 ["the command of {jobName j} cannot be made"]) (fun (c : CmdSpec) => scriptBind Micros ExitCode nowMicros (fun (at : Micros) => scriptBind Reasons ExitCode (growFile (startsPath run (jobName j) (jobCap j)) (logBytes [intToText at])) (fun (bad : Reasons) => boolIf (isNone Reason bad) (runAgent run j c) (refuse 1 bad)))) (agentSpec u run s j)
+
+def Again : Type 0 := Tries -> Script ExitCode
+
+-- failed/NAME.json is removed before each try, so a record there comes from this try.
+-- xargs starts no more jobs after exit 255: each next job would cost money for a record that can be lost too.
+def oneTry : Setup -> Job -> RunDir -> Again -> Again := fun (u : Setup) (j : Job) (run : RunDir) (next : Again) (try : Tries) => (fun (n : JobName) => scriptBind (Option Bytes) ExitCode (recordAt (goodPath run n)) (fun (g : Option Bytes) => option (scriptBind Reasons ExitCode (dropFile (failedPath run n)) (fun (bad : Reasons) => boolIf (isNone Reason bad) (scriptBind (Option ProcResult) ExitCode (startJob run n (setupSeconds u) (selfOf runProgram ["agent", run, n])) (fun (o : Option ProcResult) => option (endWith 0) (fun (r : ProcResult) => onUnit ExitCode (report (errOf r)) (scriptBind Reasons ExitCode (markLate run n r) (fun (unmarked : Reasons) => boolIf (isLost r unmarked) (refuse 255 (listAppend unmarked [lostLine n])) (scriptBind (Option Bytes) ExitCode (recordAt (failedPath run n)) (fun (f : Option Bytes) => boolIf (triesAgain j try f) (next (intAdd try 1)) (endWith 0)))))) o)) (refuse 1 bad))) (fun (_ : Record) => endWith 0) (goodFor j g))) (jobName j)
+
+-- At most jobTries starts, also if triesAgain were wrong.
+def allTries : Setup -> Job -> RunDir -> Script ExitCode := fun (u : Setup) (j : Job) (run : RunDir) => (fun (go : Again) => go 1) (fold (fun (next : Again) => oneTry u j run next) (fun (_ : Tries) => endWith 0) (option 0 (fun (n : Nat) => n) (intToNat (jobTries j))))
+
+def withJob : RunDir -> JobName -> (Setup -> Job -> Script ExitCode) -> Script ExitCode := fun (run : RunDir) (n : JobName) (f : Setup -> Job -> Script ExitCode) => scriptBind (Option Bytes) ExitCode (bytesAt (setupPath run)) (fun (a : Option Bytes) => scriptBind (Option Bytes) ExitCode (bytesAt (jobPath run n)) (fun (b : Option Bytes) => option (refuse 2 ["there is no good setup in {run}"]) (fun (u : Setup) => option (refuse 2 ["there is no good job file for {n}"]) (fun (j : Job) => f u j) (bind b jobOfBytes)) (bind a setupOfBytes)))
+
+-- THE STAGES
+
+def Go : Type 0 := State -> Script Ended
+
+def keptOf : RunDir -> Job -> Script Kept := fun (run : RunDir) (j : Job) => scriptMap (Option Bytes) Kept (fun (b : Option Bytes) => pair j b) (recordAt (goodPath run (jobName j)))
+
+def noteOf : RunDir -> StageName -> List JobName -> Job -> Script Note := fun (run : RunDir) (stage : StageName) (held : List JobName) (j : Job) => scriptBind (Option Bytes) Note (recordAt (goodPath run (jobName j))) (fun (g : Option Bytes) => scriptMap (Option Bytes) Note (fun (f : Option Bytes) => pair stage (pair j (recordFor held j g f))) (recordAt (failedPath run (jobName j))))
+
+-- startNames includes cached replies. Only reserved jobs may start a worker.
+def startingIn : PassPlan -> List Job -> List Job := fun (p : PassPlan) (js : List Job) => (fun (reserved : List JobName) => filter (fun (j : Job) => hasText (jobName j) reserved) js) (map jobName (first (second p)))
+
+-- The cached answer for a is still reported. Only b and c can need a worker.
+def lawReserved : Path (List (Prod (List JobName) (List JobName))) ((fun (b c : Job) => map (fun (money : Micros) => either (fun (_ : Reasons) => pair ["refused"] ["refused"]) (fun (p : PassPlan) => pair (map jobName (startingIn p [plainJob, b, c])) (heldNames p)) (checkStart setupFor "/r" (usualLimits money 2 60) noReplies [pair plainJob (some (replyFor plainJob)), pair b none, pair c none] (goodPast nil))) [10, 100, 200]) (sampleJob "b" nil "p") (sampleJob "c" nil "p")) [pair nil ["b", "c"], pair ["b"] ["c"], pair ["b", "c"] nil] := refl
+
+def prepareJob : RunDir -> Job -> Act := fun (run : RunDir) (j : Job) => inOrder (listAppend (map newFolder (jobDirs run (jobName j))) [putFile (jobPath run (jobName j)) (jobBytes j), dropFile (failedPath run (jobName j))])
+
+def runPool : RunDir -> Limits -> List Job -> Act := fun (run : RunDir) (lim : Limits) (js : List Job) => boolIf (isNone Job js) done (scriptBind (Sum Reason ProcResult) Reasons (pool usualProgram run (selfOf runProgram ["one", run]) (map jobName js) (limitAtOnce lim) (poolTime (limitAtOnce lim) (limitSeconds lim) js)) (fun (r : Sum Reason ProcResult) => onUnit Reasons (report (either (fun (_ : Reason) => b"") errOf r)) (scriptMap Bool Reasons (fun (s : Bool) => poolReasons (pair r (boolIf s (some unit) none))) (stopped run))))
+
+-- After the pool all is read from disk. A cut wins over held jobs.
+def afterPool : RunDir -> Go -> State -> StageName -> List Job -> PassPlan -> Reasons -> Script Ended := fun (run : RunDir) (next : Go) (st : State) (stage : StageName) (js : List Job) (p : PassPlan) (cut : Reasons) => scriptBind (List Note) Ended (eachOf Job Note (noteOf run stage (heldNames p)) js) (fun (ns : List Note) => (fun (all : List Note) => onUnit Ended (sayAll (map noteLine ns)) (boolIf (isNone Reason cut) (boolIf (isNone JobName (heldNames p)) (next (pair (withResults stage (finishedIn ns) (first st)) all)) (scriptPure Ended (pair (runHeld (heldReasons p)) all))) (scriptPure Ended (pair (runCut cut) all)))) (listAppend (second st) ns))
+
+def withoutRecord : State -> StageName -> List Job -> List Note := fun (st : State) (stage : StageName) (js : List Job) => listAppend (second st) (map (fun (j : Job) => pair stage (pair j none)) js)
+
+-- The worst case is on the screen before the first start of the stage.
+def launch : RunDir -> Plan -> Go -> State -> StageName -> List Job -> PassPlan -> Script Ended := fun (run : RunDir) (plan : Plan) (next : Go) (st : State) (stage : StageName) (js : List Job) (p : PassPlan) => (fun (starting : List Job) => scriptBind Reasons Ended (inOrder (map (prepareJob run) starting)) (fun (bad : Reasons) => boolIf (isNone Reason bad) (onUnit Ended (sayAll (listAppend (boolIf (isNone Job starting) nil [worstText plan stage p]) (heldReasons p))) (scriptBind Reasons Ended (runPool run (first plan) starting) (afterPool run next st stage js p))) (scriptPure Ended (pair (runStopped bad) (withoutRecord st stage js))))) (startingIn p js)
+
+def runStep : Setup -> RunDir -> Plan -> Go -> State -> StageName -> List Job -> Script Ended := fun (u : Setup) (run : RunDir) (plan : Plan) (next : Go) (st : State) (stage : StageName) (js : List Job) => scriptBind PastRead Ended (runPast run) (fun (past : PastRead) => scriptBind (List Kept) Ended (eachOf Job Kept (keptOf run) js) (fun (ks : List Kept) => either (fun (why : Reasons) => scriptPure Ended (pair (runRefused why) (withoutRecord st stage js))) (fun (p : PassPlan) => launch run plan next st stage js p) (checkStart u run (first plan) (first st) ks past)))
+
+def stepOf : Setup -> RunDir -> Plan -> Go -> Go := fun (u : Setup) (run : RunDir) (plan : Plan) (next : Go) (st : State) => onNext (Script Ended) (runStep u run plan next st) (fun (why : Reasons) => scriptPure Ended (pair (runStopped why) (second st))) (scriptPure Ended (pair runFinished (second st))) (nextStage plan (first st))
+
+def finish : RunDir -> Plan -> Ended -> Script ExitCode := fun (run : RunDir) (plan : Plan) (e : Ended) => scriptBind PastRead ExitCode (runPast run) (fun (past : PastRead) => (fun (ps : List Past) => (fun (r : Report) => scriptBind Reasons ExitCode (putFile (reportPath run) (reportBytes r)) (fun (bad : Reasons) => onUnit ExitCode (onUnit Unit (sayAll (reportLines r)) (showLate run)) (boolIf (isNone Reason bad) (scriptPure ExitCode (exitOf r)) (refuse 1 bad)))) (newReport (first e) (map (fun (n : Note) => jobRow ps (first n) (jobName (first (second n))) (second (second n))) (second e)) (billOf (first plan) past))) (either (fun (_ : Reasons) => nil) (fun (xs : List Past) => xs) past))
+
+-- One step for each stage, and one more that sees the end. The old report goes away first, so a cut run has none.
+def runPlan : ClaudePath -> Plan -> RunDir -> Script ExitCode := fun (claude : ClaudePath) (plan : Plan) (run : RunDir) => (fun (u : Setup) => scriptBind Reasons ExitCode (inOrder (listAppend (map newFolder (runDirs run)) [dropFile (reportPath run), putFile (setupPath run) (setupBytes u)])) (fun (bad : Reasons) => boolIf (isNone Reason bad) (scriptBind Ended ExitCode ((fun (go : Go) => stepOf u run plan go (pair noReplies nil)) (fold (fun (next : Go) => stepOf u run plan next) (fun (st : State) => scriptPure Ended (pair (runStopped ["the plan has more steps than stages"]) (second st))) (listLen (second plan)))) (finish run plan)) (refuse 1 bad))) (newSetup claude (limitSeconds (first plan)))
+
+-- THE RUN FOLDER
+
+def lookAt : Folder -> Script AtRun := fun (run : Folder) => (fun (gone : FsErr -> AtRun) => option (scriptPure AtRun (gone fsIo)) (fun (p : FsPath) => scriptBind (Result FsErr FsStat) AtRun (fsStat p true) (fun (r : Result FsErr FsStat) => resultCase FsErr FsStat (Script AtRun) (fun (e : FsErr) => scriptPure AtRun (gone e)) (fun (s : FsStat) => scriptBind (Option Bytes) AtRun (bytesAt (markerPath run)) (fun (m : Option Bytes) => scriptMap (Sum Reason (List Text)) AtRun (fun (ns : Sum Reason (List Text)) => resOk FsErr (Prod FsKind Inside) (pair (fsStatKind s) (pair m (either (fun (_ : Reason) => none) (fun (xs : List Text) => some (amount Text xs)) ns)))) (namesIn run))) r)) (fsPath (textToBytes run))) (fun (e : FsErr) => resErr FsErr (Prod FsKind Inside) e)
+
+def Seen : Type 0 := Prod Holder Table
+
+-- A look that shows this process. Each other look can be cut.
+def goodLook : Folder -> Script (Option Seen) := fun (dir : Folder) => until Seen (scriptBind Table (Option Seen) (lookFrom dir nil) (fun (t : Table) => option (onUnit (Option Seen) (sleepBounded (lasting 300)) (scriptPure (Option Seen) none)) (fun (h : Holder) => scriptPure (Option Seen) (some (pair h t))) (selfIn dir t)))
+
+-- Left: the folder is not free, or nobody knows. Right: this process.
+def Seat : Type 0 := Sum Reason Holder
+
+def AskAgain : Type 0 := Option Holder -> Script Seat
+
+-- One look can miss a process, so the old holder must be missing in three looks.
+def looksFor : Option Holder -> Nat := fun (old : Option Holder) => option 1 (fun (_ : Holder) => 3) old
+
+def seatOf : Folder -> Option Holder -> Script Seat := fun (dir : Folder) (old : Option Holder) => (fun (go : AskAgain) => go none) (fold (fun (next : AskAgain) (_ : Option Holder) => scriptBind (Option Seen) Seat (goodLook dir) (fun (o : Option Seen) => option (scriptPure Seat (inl "the table of the processes cannot be read, so nobody knows if the run folder is free")) (fun (s : Seen) => boolIf (option false (fun (h : Holder) => isTaken h (first s) (second s)) old) (scriptPure Seat (inl "a run lives in this folder: {option "" (fun (h : Holder) => "process {intToText (first h)}, {second h}") old}")) (next (some (first s)))) o)) (fun (h : Option Holder) => scriptPure Seat (option (inl "no look at the processes") (fun (x : Holder) => inr x) h)) (looksFor old))
+
+-- /bin/mkdir and /bin/ln fail if the name is there. So of two starts at the same moment only one gets the number.
+def exclusive : RunDir -> List Text -> Reason -> Act := fun (run : RunDir) (av : List Text) (why : Reason) => scriptMap ProcResult Reasons (fun (r : ProcResult) => boolIf (sameNat (codeOf r) 0) noReasons [why]) (runAt run (lasting 10000) 65536 av)
+
+def takeTurn : RunDir -> Turn -> Holder -> Act := fun (run : RunDir) (n : Turn) (h : Holder) => (fun (new : FilePath) => inOrder [putFile new (holderBytes h), exclusive run ["/bin/ln", new, turnPath run n] "another start took the run folder at this moment", dropFile new]) "{run}/owner/new-{intToText (first h)}"
+
+-- Agents of the run before can live, for example after kill -9 of main. Nothing starts before they are gone.
+def stopBefore : RunDir -> Act := fun (run : RunDir) => onUnit Reasons (makeDir "{run}/guard") (scriptBind ProcResult Reasons (runAt "/" (lasting 330000) 65536 (selfOf usualProgram ["stop", run, usualProgram])) (fun (r : ProcResult) => scriptBind (List MarkName) Reasons (marksOn run) (fun (ms : List MarkName) => onUnit Reasons (tellLate run ms) (scriptPure Reasons (stopReasons run ms r)))))
+
+def askTurn : RunDir -> Folder -> Turn -> Act := fun (run : RunDir) (dir : Folder) (n : Turn) => scriptBind AtPath Reasons (boolIf (intEq n 0) (scriptPure AtPath (inr none)) (readFile (turnPath run n))) (fun (f : AtPath) => (fun (old : Option Holder) => boolIf (boolAnd (intLt 0 n) (option true (fun (_ : Holder) => false) old)) (scriptPure Reasons ["the file of the last start cannot be read: {turnPath run n}"]) (scriptBind Seat Reasons (seatOf dir old) (fun (s : Seat) => either (fun (e : Reason) => scriptPure Reasons [e]) (takeTurn run (intAdd n 1)) s))) (either (fun (_ : Reason) => none) (fun (o : Option Bytes) => bind o holderOf) f))
+
+-- The folder is ours alone after this, no process of an older start is left, and the stop sign is gone.
+def takeRun : RunDir -> Act := fun (run : RunDir) => inOrder [newFolder "{run}/owner", putFile (askingPath run) b"asking\n", scriptBind Micros Reasons nowMicros (fun (at : Micros) => (fun (dir : Folder) => scriptBind (Sum Reason (List Text)) Reasons (namesIn "{run}/owner") (fun (ns : Sum Reason (List Text)) => either (fun (e : Reason) => scriptPure Reasons [e]) (fun (names : List Text) => (fun (n : Turn) => scriptBind Reasons Reasons (inOrder [exclusive run ["/bin/mkdir", dir] "another start looks at the run folder at this moment", askTurn run dir n]) (fun (bad : Reasons) => scriptBind Reasons Reasons (dropFile dir) (fun (_ : Reasons) => scriptBind Reasons Reasons (dropFile (askingPath run)) (fun (_ : Reasons) => boolIf (isNone Reason bad) (inOrder [boolIf (intEq n 0) done (stopBefore run), onUnit Reasons (openRun run) done]) (scriptPure Reasons bad))))) (lastTurn names)) ns)) "{run}/owner/look-{intToText at}")]
+
+def newRunFolder : Folder -> Act := fun (dir : Folder) => inOrder [newFolder dir, putFile (markerPath dir) markerBytes]
+
+def claimed : Folder -> (RunDir -> Script ExitCode) -> Script ExitCode := fun (dir : Folder) (f : RunDir -> Script ExitCode) => scriptBind (Sum Reason RunDir) ExitCode (realRun dir) (fun (r : Sum Reason RunDir) => either (fun (e : Reason) => refuse 2 [e]) (fun (run : RunDir) => scriptBind Reasons ExitCode (takeRun run) (fun (bad : Reasons) => boolIf (isNone Reason bad) (f run) (refuse 2 bad))) r)
+
+-- A folder that is refused gets no file.
+def inRun : Folder -> (RunDir -> Script ExitCode) -> Script ExitCode := fun (dir : Folder) (f : RunDir -> Script ExitCode) => scriptBind AtRun ExitCode (lookAt dir) (fun (a : AtRun) => either (fun (e : Reason) => refuse 2 ["{e}: {dir}"]) (either (fun (_ : Unit) => scriptBind Reasons ExitCode (newRunFolder dir) (fun (bad : Reasons) => boolIf (isNone Reason bad) (claimed dir f) (refuse 2 bad))) (fun (_ : Unit) => claimed dir f)) (claimOf a))
+
+def isPlainPath : Text -> Bool := fun (t : Text) => boolAnd (textStartsWith "/" t) (sameNat (listLen (textSplit "\n" t)) 1)
+
+def isThere : FilePath -> Script Bool := fun (path : FilePath) => option (scriptPure Bool false) (fun (p : FsPath) => scriptMap (Result FsErr FsStat) Bool (fun (r : Result FsErr FsStat) => resultCase FsErr FsStat Bool (fun (_ : FsErr) => false) (fun (_ : FsStat) => true) r) (fsStat p true)) (fsPath (textToBytes path))
+
+def startRun : ClaudePath -> Plan -> List Text -> Script ExitCode := fun (claude : ClaudePath) (plan : Plan) (args : List Text) => (fun (dir : Folder) => boolIf (boolAnd (sameNat (listLen args) 1) (isPlainPath dir)) (scriptBind Bool ExitCode (isThere claude) (fun (there : Bool) => boolIf (boolAnd there (isPlainPath claude)) (inRun dir (runPlan claude plan)) (refuse 2 ["there is no claude program at this absolute path: {claude}"]))) (refuse 2 ["give one argument: the absolute path of the run folder"])) (option "" (fun (t : Text) => t) (listGet args 0))
+
+-- ENTRIES
+
+def withArgs : (List Text -> Script ExitCode) -> Script ExitCode := fun (f : List Text -> Script ExitCode) => scriptBind (List Bytes) ExitCode argv (fun (bs : List Bytes) => f (map textOr bs))
+
+def argAt : List Text -> Nat -> Text := fun (ts : List Text) (n : Nat) => option "" (fun (t : Text) => t) (listGet ts n)
+
+def bare : Interrupt -> Script ExitCode := fun (i : Interrupt) => exit ExitCode (exitCodeClamp (fold 130 143 i))
+
+-- Only a folder with the marker gets a stop, and not while this start only asks if the folder is free. Then the guard of the other run is enough.
+def onCut : Interrupt -> Script ExitCode := fun (i : Interrupt) => withArgs (fun (args : List Text) => (fun (dir : Folder) => scriptBind (Option Bytes) ExitCode (bytesAt (markerPath dir)) (fun (m : Option Bytes) => boolIf (option false (fun (b : Bytes) => bytesEq markerBytes b) m) (scriptBind (Option Bytes) ExitCode (bytesAt (askingPath dir)) (fun (a : Option Bytes) => onUnit ExitCode (showLate dir) (option (onStop usualProgram dir i) (fun (_ : Bytes) => scriptBind Reasons ExitCode (dropFile (askingPath dir)) (fun (_ : Reasons) => bare i)) a))) (bare i))) (argAt args 0))
+
+-- What a caller needs. Errand permits an entry only in the form `entryOf BUDGET FUEL BODY HANDLER` (SPEC.md, section 6.2), so no function
+-- can give the whole entry. A caller writes: def main : Entry := entryOf 1073741824 256 (runEntry realClaude PLAN) onCut
+-- The one argument of that entry is the run folder.
+def runEntry : ClaudePath -> Plan -> Script ExitCode := fun (claude : ClaudePath) (plan : Plan) => withArgs (startRun claude plan)
+
+-- one RUN JOB: the pool starts it. It prints nothing on stdout.
+def one : Entry := entryOf 67108864 0 (withArgs (fun (args : List Text) => withJob (argAt args 0) (argAt args 1) (fun (u : Setup) (j : Job) => allTries u j (argAt args 0)))) bare
+
+-- agent RUN JOB SECONDS: `one` starts it in RUN/live/JOB. SECONDS is the time limit of claude.
+def agent : Entry := entryOf 268435456 0 (withArgs (fun (args : List Text) => option (refuse 2 ["the third argument is a number of seconds"]) (fun (s : Seconds) => withJob (argAt args 0) (argAt args 1) (fun (u : Setup) (j : Job) => agentRun u j (argAt args 0) s)) (textToInt (argAt args 2)))) bare

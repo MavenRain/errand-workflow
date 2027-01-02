@@ -1,0 +1,61 @@
+-- pure-test.lang: tests without an agent. Exit 0 = all passed, 1 = one failed, 2 = it could not run.
+-- main: the 15 words of review.lang from the Parley compiler, and the samples of judge.lang.
+-- mutants: wrong copies of judge.lang and replay.lang. The checker must refuse each one because of a law.
+import "/Users/oobi/Documents/gpt10/ctxcat-parley/embed.lang" (keys)
+import "/Users/oobi/Documents/gpt10/ctxcat-parley/host.lang" (assess)
+import "types.lang" (FileName, Finding, Report, idOf, statusWord)
+import "judge.lang" (countsLine, fullReport, ranked, reliability, reports, resultJson, ruleCases, samples, statusOf, verdicts, wordOf)
+
+def Word : Type 0 := Text
+def TestName : Type 0 := Text
+
+-- A name, what came, what must come.
+def Test : Type 0 := Prod TestName (Prod Text Text)
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def say : Text -> Script ExitCode -> Script ExitCode := fun (t : Text) (next : Script ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => next)
+def end : Int -> Script ExitCode := fun (n : Int) => scriptPure ExitCode (boolIf (intEq n 0) (exitCodeOf 0) (boolIf (intEq n 1) (exitCodeOf 1) (exitCodeOf 2)))
+
+def noWord : Word := "no-answer"
+def noWords : List Word := nil
+def wordIn : ProcResult -> Word := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => option noWord (fun (w : Text) => w) (bind (bytesToText out) (fun (t : Text) => bind (jsonDecode t) jsonAsText))) (fun (_ : Nat) (_ _ : Bytes) => noWord) (fun (_ : FsErr) => noWord) (fun (_ _ : Bytes) => noWord) noWord r
+def askParley : Text -> Script Word := fun (k : Text) => option (scriptPure Word noWord) (fun (c : CmdSpec) => scriptBind ProcResult Word (procRun c b"") (fun (r : ProcResult) => scriptPure Word (wordIn r))) (cmdSpec [b"/Users/oobi/Documents/parley-lang/build/langc", b"eval", b"/Users/oobi/Documents/gpt10/ctxcat-parley/review.lang", textToBytes k] (durationOf 10000000000) 4096 4096)
+def parleyWords : Script (List Word) := fold (fun (k : Text) (rest : Script (List Word)) => scriptBind Word (List Word) (askParley k) (fun (w : Word) => scriptBind (List Word) (List Word) rest (fun (ws : List Word) => scriptPure (List Word) (cons w ws)))) (scriptPure (List Word) noWords) keys
+
+def joined : List Word -> Text := textJoin " "
+def sampleTests : List Test := [pair "status" (pair (joined (map (fun (r : Report) => statusWord (statusOf r)) reports)) "Incomplete Incomplete Incomplete Findings Clean Clean"), pair "status by host.lang" (pair (joined (map (fun (r : Report) => statusWord (assess (resultJson r))) reports)) "Incomplete Incomplete Incomplete Findings Clean Clean"), pair "order for Escalate" (pair (joined (map (fun (f : Finding) => intToText (idOf f)) (ranked samples verdicts))) "4 3 5"), pair "reliability line" (pair (reliability fullReport) "Parley Incomplete, 1/1 windows checked, 2 gaps, 2 unresolved"), pair "line of the counts" (pair (countsLine fullReport) "8 raw finding(s) -> 6 upheld -> 4 surviving after 3 adversarial refutation(s).")]
+def passed : Test -> Bool := fun (t : Test) => textEq (first (second t)) (second (second t))
+def testText : Test -> Text := fun (t : Test) => boolIf (passed t) "ok {first t}" "FAILED {first t}: {first (second t)}, but it must be {second (second t)}"
+def failures : List Test -> Int := fun (ts : List Test) => natToInt (listLen (filter (fun (t : Test) => boolNot (passed t)) ts))
+def report : List Test -> Script ExitCode := fun (ts : List Test) => fold (fun (t : Test) (rest : Script ExitCode) => say (testText t) rest) (say "{intToText (natToInt (listLen ts))} tests, {intToText (failures ts)} failed" (end (boolIf (intEq (failures ts) 0) 0 1))) ts
+def main : Entry := entryOf 67108864 0 (scriptBind (List Word) ExitCode parleyWords (fun (ws : List Word) => report (cons (pair "15 words of the Parley compiler" (pair (joined ws) (joined (map wordOf ruleCases)))) sampleTests))) onInt
+
+-- A name, the file, the text that must be there one time, and the wrong text.
+def Mutant : Type 0 := Prod TestName (Prod FileName (Prod Text Text))
+def inJudge : TestName -> Text -> Text -> Mutant := fun (n from to : Text) => pair n (pair "judge.lang" (pair from to))
+def inReplay : TestName -> Text -> Text -> Mutant := fun (n from to : Text) => pair n (pair "replay.lang" (pair from to))
+def wrongCopies : List Mutant := [inJudge "a review without its input starts" "(fun (_ : Unit) => nextHold) (fun (_ : Unit) => nextFind) c" "(fun (_ : Unit) => nextFind) (fun (_ : Unit) => nextFind) c", inJudge "the sweep skips Verify" "(fun (_ : Unit) => nextVerify) (fun (_ : Unit) => nextKeep) r) o" "(fun (_ : Unit) => nextKeep) (fun (_ : Unit) => nextKeep) r) o", inJudge "a tripwire goes to Verify" "(fun (_ : Unit) => nextVerify) (fun (_ : Unit) => nextKeep) r) o" "(fun (_ : Unit) => nextVerify) (fun (_ : Unit) => nextVerify) r) o", inJudge "high is not severe" "perSeverity Bool true true false false false" "perSeverity Bool true false false false false", inJudge "medium is severe" "perSeverity Bool true true false false false" "perSeverity Bool true true true false false", inJudge "no verdict drops" "def decide : Ballot -> Next := fun (b : Ballot) => either (fun (_ : Unit) => nextHold)" "def decide : Ballot -> Next := fun (b : Ballot) => either (fun (_ : Unit) => nextDrop)", inJudge "no critic keeps" "def resolve : Challenge -> Next := fun (c : Challenge) => either (fun (_ : Unit) => nextHold)" "def resolve : Challenge -> Next := fun (c : Challenge) => either (fun (_ : Unit) => nextKeep)", inJudge "a dismissed finding stays" "either (fun (_ : CheckedText) => nextDrop) (fun (s : Severity) => boolIf" "either (fun (_ : CheckedText) => nextKeep) (fun (s : Severity) => boolIf", inJudge "a gap is not Incomplete" "either (fun (_ : Unit) => incomplete) (fun (_ : Unit) => either" "either (fun (_ : Unit) => hasFindings) (fun (_ : Unit) => either", inJudge "gaps do not count" "(sizeOf Gap (gapsOf r)) 0) complete missing)" "(sizeOf Gap (gapsOf r)) 0) complete complete)", inJudge "the first of two verdicts counts" "option (boolIf (intEq (first r) n) (some (second r)) (noneOf A)) (fun (a : A) => some a) later)" "boolIf (intEq (first r) n) (some (second r)) later)", inJudge "a corrected severity is lost" "(fun (c : Option Severity) => upheldWith (option (severityOf f) (fun (s : Severity) => s) c))" "(fun (_ : Option Severity) => upheldWith (severityOf f))", inJudge "nit before critical" "filter (fun (r : Rated) => intEq (severityRank s) (severityRank (second r))) rs" "filter (fun (r : Rated) => intEq (intSub 4 (severityRank s)) (severityRank (second r))) rs", inJudge "held findings make no gap" "(option noGaps (fun (h : HoldIds) => cons (heldGap h) noGaps) (holdIds (heldIn r)))" "noGaps", inJudge "refuted is not upheld" "(fun (_ : CheckedText) => false) (fun (_ : CheckedText) => true) (second d)" "(fun (_ : CheckedText) => false) (fun (_ : CheckedText) => false) (second d)", inJudge "the limit is 33" "def callLimit : Count := 32" "def callLimit : Count := 33", inJudge "the dropped ones come first" "(listAppend (emptyLines r) (droppedLines (droppedIn r)))" "(listAppend (droppedLines (droppedIn r)) (emptyLines r))", inReplay "nine findings fit into Escalate" "before 8 (placeIn rs g)" "before 9 (placeIn rs g)", inReplay "the order of the batches is free" "intEq (batchNumber p) (batchNumber q)" "true", inReplay "the status is not compared" "pair \"status\" (sameText (textAt \"status\" j) (statusWord (statusOf r)))" "pair \"status\" true", inReplay "the gap of the held findings comes twice" "(filter fromBefore gs)" "gs", inReplay "the end of the report is not compared" "(bodyFits (flat (bodyLines r)) (part ps 1))" "true"]
+
+def home : Text := "/Users/oobi/Documents/errand-workflow/review"
+def placed : Text -> Text := fun (t : Text) => textReplace "\"judge.lang\"" "\"../judge.lang\"" (textReplace "\"types.lang\"" "\"../types.lang\"" t)
+
+-- What the checker said: accepted, refused by a law, another refusal.
+def Verdict3 : Type 0 := Sum Unit (Sum Unit Text)
+def accepted : Verdict3 := inl unit
+def byLaw : Verdict3 := inr (inl unit)
+def otherwise : Text -> Verdict3 := fun (t : Text) => inr (inr t)
+def has : Text -> Text -> Bool := fun (what t : Text) => intLt 1 (natToInt (listLen (textSplit what t)))
+def verdictOf : ProcResult -> Verdict3 := fun (r : ProcResult) => fold (fun (code : Nat) (_ err : Bytes) => boolIf (intEq (natToInt code) 0) accepted (option (otherwise "no text") (fun (t : Text) => boolIf (has "PATH_END" t) byLaw (otherwise (textSlice t 0 200))) (bytesToText err))) (fun (_ : Nat) (_ _ : Bytes) => otherwise "signal") (fun (_ : FsErr) => otherwise "no start") (fun (_ _ : Bytes) => otherwise "time") (otherwise "too long") r
+def checkCopy : Text -> Script Verdict3 := fun (t : Text) => option (scriptPure Verdict3 (otherwise "bad path")) (fun (p : FsPath) => option (scriptPure Verdict3 (otherwise "bad command")) (fun (c : CmdSpec) => scriptBind (Result FsErr Unit) Verdict3 (fsReplace p (textToBytes (placed t))) (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Script Verdict3) (fun (_ : FsErr) => scriptPure Verdict3 (otherwise "not saved")) (fun (_ : Unit) => scriptBind ProcResult Verdict3 (procRun c b"") (fun (o : ProcResult) => scriptPure Verdict3 (verdictOf o))) r)) (cmdSpec [b"/Users/oobi/.local/bin/langc", b"check", fsPathBytes p] (durationOf 120000000000) 65536 65536)) (fsPath (textToBytes "{home}/build/mutant.lang"))
+
+def Sources : Type 0 := Prod Text Text
+def sourceFor : Sources -> FileName -> Text := fun (s : Sources) (f : FileName) => boolIf (textEq f "judge.lang") (first s) (second s)
+def copyOf : Sources -> Mutant -> Option Text := fun (s : Sources) (m : Mutant) => (fun (t from to : Text) => boolIf (intEq (natToInt (listLen (textSplit from t))) 2) (some (textReplace from to t)) none) (sourceFor s (first (second m))) (first (second (second m))) (second (second (second m)))
+
+-- Good = a wrong copy that a law refused.
+def resultText : Verdict3 -> Text := fun (v : Verdict3) => either (fun (_ : Unit) => "accepted") (fun (r : Sum Unit Text) => either (fun (_ : Unit) => "refused by a law") (fun (t : Text) => "refused, but not by a law: {t}") r) v
+def tried : Sources -> Mutant -> Script Test := fun (s : Sources) (m : Mutant) => option (scriptPure Test (pair (first m) (pair "its text is not there one time" "refused by a law"))) (fun (t : Text) => scriptBind Verdict3 Test (checkCopy t) (fun (v : Verdict3) => scriptPure Test (pair (first m) (pair (resultText v) "refused by a law")))) (copyOf s m)
+def plain : TestName -> Text -> Script Test := fun (n t : Text) => scriptBind Verdict3 Test (checkCopy t) (fun (v : Verdict3) => scriptPure Test (pair n (pair (resultText v) "accepted")))
+def noTests : List Test := nil
+def allOf : List (Script Test) -> Script (List Test) := fun (ss : List (Script Test)) => fold (fun (s : Script Test) (rest : Script (List Test)) => scriptBind Test (List Test) s (fun (t : Test) => scriptBind (List Test) (List Test) rest (fun (ts : List Test) => scriptPure (List Test) (cons t ts)))) (scriptPure (List Test) noTests) ss
+def load : FileName -> (Text -> Script ExitCode) -> Script ExitCode := fun (f : FileName) (next : Text -> Script ExitCode) => option (end 2) (fun (p : FsPath) => scriptBind (Capped FsErr Bytes) ExitCode (fsRead p 1048576) (fun (r : Capped FsErr Bytes) => fold (fun (b : Bytes) => option (end 2) next (bytesToText b)) (end 2) (fun (_ : FsErr) => end 2) r)) (fsPath (textToBytes "{home}/{f}"))
+def mutants : Entry := entryOf 67108864 0 (load "judge.lang" (fun (j : Text) => load "replay.lang" (fun (p : Text) => scriptBind (List Test) ExitCode (allOf (cons (plain "judge.lang without a change" j) (cons (plain "replay.lang without a change" p) (map (tried (pair j p)) wrongCopies)))) report))) onInt

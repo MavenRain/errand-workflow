@@ -1,0 +1,312 @@
+-- Tests of stop.lang with real processes. The agents are fake, cost nothing and end after 50 s at the latest.
+import "stop.lang" (Argv, JobName, MarkName, Pass, Phase, Pid, Plan, Row, RunDir, Seen, Stand, Table, bare, codeOf, endOf, endsWith, heir, idle, inGuard, isAgent, isAt, isIn, isLate, judged, killArgs, known, langcPath, lasting, lean, look, lookFrom, lookOn, makeDir, marksOn, myLook, nameIn, noDebt, noSeen, noSignals, onPath, onStop, onUnit, openRun, opening, outputOf, parentIn, planOf, poolWithin, proc, readOf, realRun, runAt, say, seenOf, selfOf, setOf, specAt, startJob, startOf, stopped, tableOf, textOr, tookOver, twoLeft, unread, until, withArgs, withTool, without)
+
+-- The folder that has stop.lang and stop-test.lang. A wrong copy has its own.
+def Home : Type 0 := Text
+def Kind : Type 0 := Text
+def Check : Type 0 := Prod Text Bool
+
+def home : Home := "/Users/oobi/Documents/errand-workflow/runner"
+
+def mine : Home -> Argv -> Argv := fun (dir : Home) (more : Argv) => selfOf "{dir}/stop-test.lang" more
+
+def number : Text -> Int := fun (t : Text) => option 0 (fun (n : Int) => n) (textToInt t)
+
+def many : Table -> Int := fun (t : Table) => natToInt (listLen t)
+
+def allDone : List (Script Unit) -> Script Unit := fun (ss : List (Script Unit)) => fold (fun (s rest : Script Unit) => onUnit Unit s rest) idle ss
+
+def note : RunDir -> Text -> Script Unit := fun (run t : Text) => onPath (fun (q : FsPath) => fsAppend q (textToBytes "{t}\n")) "{run}/log"
+
+def readText : Text -> Script Text := fun (p : Text) => option (scriptPure Text "") (fun (q : FsPath) => scriptMap (Capped FsErr Bytes) Text (fun (r : Capped FsErr Bytes) => fold textOr "" (fun (_ : FsErr) => "") r) (fsRead q 1048576)) (fsPath (textToBytes p))
+
+def writeText : Text -> Text -> Script Unit := fun (p t : Text) => onPath (fun (q : FsPath) => fsWrite q (textToBytes t)) p
+
+-- FAKE AGENT
+
+-- SECONDS RUN JOB
+def sleepBody : Script ExitCode := withArgs (fun (at : Nat -> Text) => onUnit ExitCode (sleepBounded (lasting (intMul 1000 (number (at 0))))) (endsWith 0))
+
+def sleeper : Entry := entryOf 4194304 0 sleepBody bare
+
+def slowEnd : RunDir -> Text -> Script ExitCode := fun (run who : Text) => onUnit ExitCode (allDone [note run "slow {who} has SIGTERM", sleepBounded (lasting 4000), note run "slow {who} was not killed"]) (exit ExitCode (exitCodeClamp 130))
+
+-- The fake claude, a shell and a tool, each in its own group. The tool lives on when claude and the shell are gone. SECONDS RUN JOB HOME
+def startsIn : Text -> (Nat -> Text) -> Script ExitCode := fun (next : Text) (at : Nat -> Text) => scriptBind ProcResult ExitCode (runAt "{at 1}/work/{at 2}" (lasting 60000) 65536 (mine (at 3) [next, at 0, at 1, at 2, at 3])) (fun (_ : ProcResult) => endsWith 0)
+
+def shell : Entry := entryOf 16777216 0 (withArgs (startsIn "sleeper")) bare
+
+def fakeClaude : Entry := entryOf 16777216 0 (withArgs (startsIn "shell")) bare
+
+def slowClaude : Entry := entryOf 16777216 256 (withArgs (startsIn "shell")) (fun (_ : Interrupt) => withArgs (fun (at : Nat -> Text) => slowEnd (at 1) "child {at 2}"))
+
+-- HOME RUN SECONDS JOB LIMIT. Its child has its own process group, so a SIGKILL to the agent leaves the child alive.
+-- The child sleeps for SECONDS. LIMIT comes from startJob and is the time limit of the child.
+def agentBody : Text -> Script Unit -> (Nat -> Text) -> Script ExitCode := fun (child : Text) (rest : Script Unit) (at : Nat -> Text) => onUnit ExitCode (allDone [makeDir "{at 1}/work/{at 3}", note (at 1) "agent {at 3} starts"]) (scriptBind ProcResult ExitCode (runAt "{at 1}/work/{at 3}" (lasting (intMul 1000 (number (at 4)))) 65536 (mine (at 0) [child, at 2, at 1, at 3, at 0])) (fun (_ : ProcResult) => scriptBind Bool ExitCode (stopped (at 1)) (fun (s : Bool) => onUnit ExitCode (boolIf s rest (note (at 1) "agent {at 3} ends")) (endsWith 0))))
+
+def agent : Entry := entryOf 16777216 0 (withArgs (agentBody "fakeClaude" idle)) bare
+
+-- Its child is only a sleeper, for the test LATE: a tool in another group would stay when Errand ends the child at its limit.
+def plainAgent : Entry := entryOf 16777216 0 (withArgs (agentBody "sleeper" idle)) bare
+
+-- After the end of its claude this agent stays, and it goes on for 4 s after SIGTERM. So the tool has no claude for a long time before the last SIGKILL.
+def cling : Entry := entryOf 16777216 256 (withArgs (agentBody "fakeClaude" (sleepBounded (lasting 3000)))) (fun (_ : Interrupt) => withArgs (fun (at : Nat -> Text) => slowEnd (at 1) (at 3)))
+
+-- An agent and a child that go on for 4 s after SIGTERM. Errand permits at most 5 s.
+def slowAgent : Entry := entryOf 16777216 256 (withArgs (agentBody "slowClaude" idle)) (fun (_ : Interrupt) => withArgs (fun (at : Nat -> Text) => slowEnd (at 1) (at 3)))
+
+-- A tool that looks from RUNDIR/guard all the time, as a stop inside of an agent could do. It ends after 45 s. SECONDS RUN JOB HOME
+def looker : Entry := entryOf 67108864 0 (withArgs (fun (at : Nat -> Text) => scriptBind Instant ExitCode monotonicNow (fun (a : Instant) => scriptBind (Option Unit) ExitCode (until Unit (scriptBind Table (Option Unit) (lookFrom "{at 1}/guard" nil) (fun (_ : Table) => scriptMap Instant (Option Unit) (fun (b : Instant) => boolIf (isLate 45000 a b) (some unit) none) monotonicNow))) (fun (_ : Option Unit) => endsWith 0)))) bare
+
+def lookShell : Entry := entryOf 16777216 0 (withArgs (startsIn "looker")) bare
+
+def lookClaude : Entry := entryOf 16777216 0 (withArgs (startsIn "lookShell")) bare
+
+def lookAgent : Entry := entryOf 16777216 0 (withArgs (agentBody "lookClaude" idle)) bare
+
+def hasLine : Text -> Text -> Bool := fun (log line : Text) => intLt 1 (natToInt (listLen (textSplit "\n{line}\n" "\n{log}")))
+
+def canBreed : JobName -> Bool -> Text -> Bool := fun (job : JobName) (closed : Bool) (log : Text) => boolAnd closed (hasLine log "slow child {job} has SIGTERM")
+
+def lawCanBreed : Path (List Bool) (map (fun (p : Prod Bool Text) => canBreed "a" (first p) (second p)) [pair true "", pair true "slow child b has SIGTERM\n", pair false "slow child a has SIGTERM\n", pair true "slow child a has SIGTERM\n", pair true "agent a starts\nslow child a has SIGTERM\nslow child b has SIGTERM\n"]) [false, false, false, true, true] := refl
+
+-- The stop file appears before the opening looks. Wait for this job's SIGTERM
+-- so the child first appears in a later look even on a busy machine.
+def waitToBreed : RunDir -> JobName -> Instant -> Script (Option Bool) := fun (run : RunDir) (job : JobName) (a : Instant) => scriptBind Bool (Option Bool) (stopped run) (fun (s : Bool) => scriptBind Text (Option Bool) (boolIf s (readText "{run}/log") (scriptPure Text "")) (fun (log : Text) => scriptBind Instant (Option Bool) monotonicNow (fun (b : Instant) => (fun (ready : Bool) => boolIf (boolOr ready (isLate 45000 a b)) (scriptPure (Option Bool) (some ready)) (onUnit (Option Bool) (sleepBounded (lasting 50)) (scriptPure (Option Bool) none))) (canBreed job s log))))
+
+-- BREED: a tool starts a child in its own group. SECONDS RUN JOB HOME
+def breeder : Entry := entryOf 67108864 0 (withArgs (fun (at : Nat -> Text) => scriptBind Instant ExitCode monotonicNow (fun (a : Instant) => scriptBind (Option Bool) ExitCode (until Bool (waitToBreed (at 1) (at 2) a)) (fun (r : Option Bool) => boolIf (option false (fun (b : Bool) => b) r) (onUnit ExitCode (note (at 1) "tool {at 2} starts a child") (startsIn "sleeper" at)) (endsWith 1))))) bare
+
+def breedShell : Entry := entryOf 16777216 0 (withArgs (startsIn "breeder")) bare
+
+-- This claude and its agent go on for 4 s after SIGTERM, so the child starts long before the last SIGKILL.
+def breedClaude : Entry := entryOf 16777216 256 (withArgs (startsIn "breedShell")) (fun (_ : Interrupt) => withArgs (fun (at : Nat -> Text) => slowEnd (at 1) "child {at 2}"))
+
+def breedAgent : Entry := entryOf 16777216 256 (withArgs (agentBody "breedClaude" idle)) (fun (_ : Interrupt) => withArgs (fun (at : Nat -> Text) => slowEnd (at 1) (at 3)))
+
+-- HOME RUN AGENT SECONDS JOB
+def one : Entry := entryOf 16777216 0 (withArgs (fun (at : Nat -> Text) => scriptBind (Option ProcResult) ExitCode (startJob (at 1) (at 4) 55 (mine (at 0) [at 2, at 0, at 1, at 3, at 4])) (fun (_ : Option ProcResult) => endsWith 0))) bare
+
+-- HOME RUN AGENT SECONDS LIMIT
+def runner : Entry := entryOf 16777216 256 (withArgs (fun (at : Nat -> Text) => scriptBind (Sum Text RunDir) ExitCode (realRun (at 1)) (fun (r : Sum Text RunDir) => either (fun (e : Text) => endsWith 2) (fun (run : RunDir) => onUnit ExitCode (openRun run) (scriptBind (Sum Text ProcResult) ExitCode (poolWithin "{at 0}/stop.lang" run (mine (at 0) ["one", at 0, run, at 2, at 3]) ["a", "b", "c"] 2 (number (at 4))) (fun (_ : Sum Text ProcResult) => onUnit ExitCode (note run "main ends") (endsWith 0)))) r))) (fun (i : Interrupt) => withArgs (fun (at : Nat -> Text) => onStop "{at 0}/stop.lang" (at 1) i))
+
+-- WATCHER
+
+def everyone : Script Table := lookFrom "/" nil
+
+def below : Text -> Table -> Table := fun (dir : Text) (t : Table) => filter (isAt (fun (f : Text) => textStartsWith "{dir}/" "{f}/")) t
+
+def ready : RunDir -> Table -> Bool := fun (run : RunDir) (t : Table) => boolAnd (intLe 2 (many (filter (isAgent run) (below "{run}/live" t)))) (intLe 6 (many (below "{run}/work" t)))
+
+def pidsIf : (Row -> Bool) -> Table -> List Pid := fun (f : Row -> Bool) (t : Table) => map (fun (r : Row) => first r) (filter f t)
+
+def hasParent : List Pid -> Row -> Bool := fun (ps : List Pid) (r : Row) => option false (fun (p : Pid) => intLt 0 (natToInt (listLen (filter (intEq p) ps)))) (parentIn r)
+
+def mainOf : RunDir -> Table -> List Pid := fun (run : RunDir) (t : Table) => pidsIf (isAt (textEq run)) t
+
+def guardRows : RunDir -> Table -> Table := fun (run : RunDir) (t : Table) => filter (fun (r : Row) => boolAnd (inGuard run r) (textEq "langc" (nameIn r))) t
+
+-- The guard is the langc in RUN/guard below guard0, and guard0 is the langc there below main. `one` has xargs as parent.
+-- Select candidates once, then follow each generation once on a busy host.
+def guardOf : RunDir -> Table -> List Pid := fun (run : RunDir) (t : Table) => (fun (gs : Table) => pidsIf (hasParent (pidsIf (hasParent (mainOf run t)) gs)) gs) (guardRows run t)
+
+def rowText : Int -> Int -> Int -> Text -> Text -> Text := fun (p g parent : Int) (name folder : Text) => "p{intToText p}\ng{intToText g}\nR{intToText parent}\nc{name}\nfcwd\nn{folder}\n"
+
+def watcherTable : Table := tableOf (textToBytes (textJoin "" [rowText 50 50 1 "langc" "/x/run1", rowText 51 51 50 "langc" "/x/run1/guard", rowText 52 52 51 "langc" "/x/run1/guard", rowText 53 53 51 "langc" "/x/run10/guard", rowText 54 54 51 "lsof" "/x/run1/guard", rowText 60 60 50 "xargs" "/x/run1/guard", rowText 61 60 60 "langc" "/x/run1/guard"]))
+
+def lawWatcherGuard : Path (Prod (List Pid) (List Pid)) (pair (map (fun (r : Row) => first r) (guardRows "/x/run1" watcherTable)) (guardOf "/x/run1" watcherTable)) (pair [51, 52, 61] [52]) := refl
+
+-- Reclaim the predicate's temporary allocations between process table reads.
+def waitFor : (Table -> Bool) -> Int -> Script Bool := fun (f : Table -> Bool) (ms : Int) => scriptBind Instant Bool monotonicNow (fun (a : Instant) => scriptMap (Option Bool) Bool (option false (fun (b : Bool) => b)) (until Bool (scriptBind Table (Option Bool) everyone (fun (t : Table) => scriptBind Instant (Option Bool) monotonicNow (fun (b : Instant) => boolIf (lean Bool (fun (_ : Unit) => f t) false) (scriptPure (Option Bool) (some true)) (boolIf (isLate ms a b) (scriptPure (Option Bool) (some false)) (onUnit (Option Bool) (sleepBounded (lasting 100)) (scriptPure (Option Bool) none))))))))
+
+def send : Text -> List Pid -> Script Unit := fun (sig : Text) (ps : List Pid) => option idle (fun (av : Argv) => scriptMap ProcResult Unit (fun (_ : ProcResult) => unit) (runAt "/" (lasting 5000) 65536 av)) (killArgs sig ps)
+
+def codeIs0 : ProcResult -> Bool := fun (r : ProcResult) => fold (fun (c : Nat) (_ _ : Bytes) => intEq 0 (natToInt c)) (fun (_ : Nat) (_ _ : Bytes) => false) (fun (_ : FsErr) => false) (fun (_ _ : Bytes) => false) false r
+
+def sure : Script Unit -> Script Bool := fun (s : Script Unit) => onUnit Bool s (scriptPure Bool true)
+
+
+-- TWICE has a pause of 150 ms, TWICE400 one of 400 ms.
+def pauseOf : Kind -> Int := fun (k : Kind) => (fun (n : Int) => boolIf (intLt 0 n) n 150) (number (textSlice k 5 (textLen k)))
+
+-- True when each of these claudes is gone and a tool is still there.
+def toolAlone : RunDir -> List Pid -> Script Bool := fun (run : RunDir) (claudes : List Pid) => waitFor (fun (u : Table) => boolAnd (intLt 0 (many (below "{run}/work" u))) (intEq 0 (natToInt (listLen (pidsIf (fun (r : Row) => isIn (setOf claudes) (first r)) u))))) 10000
+
+def claudesOf : RunDir -> Table -> List Pid := fun (run : RunDir) (t : Table) => pidsIf (hasParent (pidsIf (isAgent run) t)) t
+
+def childExit : Nat -> Bytes -> Bytes -> Text := fun (c : Nat) (out err : Bytes) => (fun (s why : Text) => boolIf (boolAnd (textEq s "") (intLt 0 (natToInt c))) "FAIL: child exit {intToText (natToInt c)}{boolIf (textEq why "") "" " {why}"}" s) (textOr out) (textOr err)
+
+def childReport : ProcResult -> Text := fun (r : ProcResult) => fold childExit (fun (n : Nat) (_ _ : Bytes) => "FAIL: child signal {intToText (natToInt n)}") (fun (_ : FsErr) => "FAIL: cannot start child") (fun (_ _ : Bytes) => "FAIL: child timed out") "FAIL: child output limit" r
+
+def lawChildReport : Path (List Text) (map childReport [procExited 0 b"" b"", procExited 1 b"" b"", procExited 0 b"ok" b"", procExited 1 b"FAIL INT" b"", procExited 125 b"" b"RUN_OOM", procSignaled 9 b"" b"", procSpawnFailed fsIo, procTimedOut b"" b"", procOver]) ["", "FAIL: child exit 1", "ok", "FAIL INT", "FAIL: child exit 125 RUN_OOM", "FAIL: child signal 9", "FAIL: cannot start child", "FAIL: child timed out", "FAIL: child output limit"] := refl
+
+-- Two processes side by side, each in its own folder. The text and the end of the second count.
+def beside : Prod Text Argv -> Prod Text Argv -> Script Bool := fun (a b : Prod Text Argv) => (fun (spec : Prod Text Argv -> Option CmdSpec) => option (scriptPure Bool false) (fun (c1 : CmdSpec) => option (scriptPure Bool false) (fun (c2 : CmdSpec) => scriptBind (Prod ProcResult ProcResult) Bool (procPipe c1 b"" c2) (fun (rs : Prod ProcResult ProcResult) => onUnit Bool (say (textJoin "" (textSplit "\n" (childReport (second rs))))) (scriptPure Bool (codeIs0 (second rs))))) (spec b)) (spec a)) (fun (p : Prod Text Argv) => specAt (first p) (lasting 100000) 65536 (second p))
+
+-- RUN CLAUDES SIGNAL: the signal to the stop in the folder RUN-hand, when only a tool is left.
+def cutter : Entry := entryOf 1073741824 0 (withArgs (fun (at : Nat -> Text) => scriptBind Bool ExitCode (toolAlone (at 0) (map number (textSplit "," (at 1)))) (fun (b : Bool) => scriptBind Table ExitCode everyone (fun (u : Table) => onUnit ExitCode (send (at 2) (mainOf "{at 0}-hand" u)) (endsWith (boolIf (boolAnd b (intEq 1 (natToInt (listLen (mainOf "{at 0}-hand" u))))) 0 1)))))) bare
+
+def noMore : Argv := nil
+
+def cutting : Home -> RunDir -> Table -> Text -> Argv := fun (dir : Home) (run : RunDir) (t : Table) (sig : Text) => mine dir ["cutter", run, textJoin "," (map (fun (p : Pid) => intToText p) (claudesOf run t)), sig]
+
+-- Main and the guard are killed. The agents must still live, and then the entry `stop` must end them. In HANDCUT this stop is cut.
+def byHand : Home -> RunDir -> Kind -> Table -> Script Bool := fun (dir : Home) (run : RunDir) (k : Kind) (t : Table) => (fun (own : Argv) => onUnit Bool (allDone [send "KILL" (listAppend (mainOf run t) (guardOf run t)), makeDir "{run}-hand", sleepBounded (lasting 1500)]) (scriptBind Table Bool everyone (fun (u : Table) => scriptMap Bool Bool (boolAnd (ready run u)) (boolIf (textEq k "HANDCUT") (beside (pair "{run}-hand" own) (pair "/" (cutting dir run t "INT"))) (scriptMap ProcResult Bool codeIs0 (runAt "/" (lasting 30000) 65536 own)))))) (selfOf "{dir}/stop.lang" (listAppend ["stop", run] (boolIf (textEq k "SLOW") noMore ["{dir}/stop.lang"])))
+
+-- The guard is killed first, because its own stop would hide a stop that was cut.
+-- The second SIGINT comes when each claude of the first table is gone and a tool is still there.
+def cutLate : RunDir -> Table -> Script Bool := fun (run : RunDir) (t : Table) => onUnit Bool (allDone [send "KILL" (guardOf run t), sleepBounded (lasting 300), send "INT" (mainOf run t)]) (scriptBind Bool Bool (toolAlone run (claudesOf run t)) (fun (b : Bool) => onUnit Bool (send "INT" (mainOf run t)) (scriptPure Bool b)))
+
+-- Main and the guard are killed. The next stop is killed too, when only a tool is left: no later table can connect this tool with the run.
+-- So a new stop must give 1 while the tool is alive. After the test has ended the tool and deleted the mark, a stop must give 0.
+def lost : Home -> RunDir -> Table -> Script Bool := fun (dir : Home) (run : RunDir) (t : Table) => (fun (again : Script Nat) => onUnit Bool (allDone [send "KILL" (listAppend (mainOf run t) (guardOf run t)), makeDir "{run}-hand", sleepBounded (lasting 300)]) (scriptBind Bool Bool (beside (pair "{run}-hand" (selfOf "{dir}/stop.lang" ["stopNow", run])) (pair "/" (cutting dir run t "KILL"))) (fun (cut : Bool) => scriptBind Nat Bool again (fun (c1 : Nat) => scriptBind Table Bool everyone (fun (u : Table) => onUnit Bool (send "KILL" (pidsIf (fun (_ : Row) => true) (below "{run}/work" u))) (scriptBind (List MarkName) Bool (marksOn run) (fun (ms : List MarkName) => onUnit Bool (allDone (map (fun (m : MarkName) => onPath fsRemove "{run}/guard/{m}") ms)) (scriptBind Nat Bool again (fun (c2 : Nat) => (fun (tools marks : Int) => onUnit Bool (say "LOST: the stop was killed {boolIf cut "yes" "no"}, then exit {intToText (natToInt c1)} with {intToText tools} tools and {intToText marks} mark, after the clean-up exit {intToText (natToInt c2)}") (scriptPure Bool (boolAnd cut (boolAnd (intEq 1 (natToInt c1)) (boolAnd (intLt 0 tools) (boolAnd (intEq 1 marks) (intEq 0 (natToInt c2)))))))) (many (below "{run}/work" u)) (natToInt (listLen ms))))))))))) (scriptMap ProcResult Nat codeOf (runAt "/" (lasting 30000) 65536 (selfOf "{dir}/stop.lang" ["stop", run, "{dir}/stop.lang"])))
+
+-- Again and again for at most 10 s, until the script gives true.
+def soon : Script Bool -> Script Bool := fun (s : Script Bool) => scriptBind Instant Bool monotonicNow (fun (a : Instant) => scriptMap (Option Bool) Bool (option false (fun (b : Bool) => b)) (until Bool (scriptBind Bool (Option Bool) s (fun (yes : Bool) => scriptBind Instant (Option Bool) monotonicNow (fun (b : Instant) => boolIf yes (scriptPure (Option Bool) (some true)) (boolIf (isLate 10000 a b) (scriptPure (Option Bool) (some false)) (onUnit (Option Bool) (sleepBounded (lasting 20)) (scriptPure (Option Bool) none))))))))
+
+def rename : Text -> Text -> Script Unit := fun (from to : Text) => scriptMap ProcResult Unit (fun (_ : ProcResult) => unit) (runAt "/" (lasting 5000) 65536 ["/bin/mv", from, to])
+
+-- Main is killed. In the first pass of the guard its folder goes away for 15 s, so none of its looks can start.
+-- After that only tools live, and they have no parent: the guard must still be there and must know them.
+def blindLate : RunDir -> Table -> Script Bool := fun (run : RunDir) (t : Table) => onUnit Bool (send "KILL" (mainOf run t)) (scriptBind Bool Bool (soon (stopped run)) (fun (b : Bool) => onUnit Bool (allDone [rename "{run}/guard" "{run}/away", sleepBounded (lasting 15000)]) (scriptBind Table Bool everyone (fun (u : Table) => onUnit Bool (rename "{run}/away" "{run}/guard") (scriptMap (List MarkName) Bool (fun (ms : List MarkName) => boolAnd (intEq 1 (natToInt (listLen ms))) (boolAnd b (intLt 0 (many (below "{run}/work" u))))) (marksOn run))))))
+
+def strike : Home -> RunDir -> Kind -> Table -> Script Bool := fun (dir : Home) (run : RunDir) (k : Kind) (t : Table) => (fun (is : Text -> Bool) => boolIf (boolOr (is "INSIDE") (boolOr (is "LIMIT") (is "NORMAL"))) (sure (boolIf (is "INSIDE") (note run "go") idle)) (boolIf (boolOr (boolOr (is "BREED") (is "LOST")) (boolOr (is "HANDCUT") (boolOr (is "BOTH") (is "SLOW")))) (boolIf (is "LOST") (lost dir run t) (byHand dir run k t)) (boolIf (is "BLIND") (blindLate run t) (boolIf (is "INNER") (sure (send "INT" (mainOf run t))) (boolIf (textStartsWith "TWICE" k) (sure (allDone [send "INT" (mainOf run t), sleepBounded (lasting (pauseOf k)), send "INT" (mainOf run t)])) (boolIf (boolOr (is "HANDLER") (is "SLOWHANDLER")) (sure (allDone [send "KILL" (guardOf run t), sleepBounded (lasting 300), send "INT" (mainOf run t)])) (sure (send k (mainOf run t))))))))) (textEq k)
+
+def logOf : RunDir -> Script Text := fun (run : RunDir) => scriptMap ProcResult Text (fun (r : ProcResult) => option "" textOr (outputOf r)) (runAt "/" (lasting 5000) 65536 ["/bin/cat", "{run}/log"])
+
+-- The number of folders that the looks of the guard and of each stop made for themselves.
+def spotsOf : RunDir -> Script Text := fun (run : RunDir) => scriptMap ProcResult Text (fun (r : ProcResult) => "spots {intToText (natToInt (listLen (filter (fun (l : Text) => boolNot (textEq l "")) (textSplit "\n" (option "" textOr (outputOf r))))))}") (runAt "/" (lasting 5000) 65536 ["/bin/ls", "{run}/guard"])
+
+-- INSIDE: when the line `go` is in the log, the tool of agent a stops the run from the inside. Each other tool sleeps. SECONDS RUN JOB HOME
+def insider : Entry := entryOf 67108864 0 (withArgs (fun (at : Nat -> Text) => boolIf (textEq (at 2) "a") (scriptBind Bool ExitCode ((fun (go : Script Bool) => scriptBind Bool Bool go (fun (b : Bool) => boolIf b (scriptPure Bool true) go)) (soon (scriptMap Text Bool (fun (log : Text) => hasLine log "go") (logOf (at 1))))) (fun (_ : Bool) => scriptBind ProcResult ExitCode (runAt "/" (lasting 30000) 65536 (selfOf "{at 3}/stop.lang" ["stop", at 1, "{at 3}/stop.lang"])) (fun (r : ProcResult) => onUnit ExitCode (note (at 1) "inside: exit {intToText (natToInt (codeOf r))} {textSlice (option "" textOr (outputOf r)) 0 11}") (endsWith 0)))) sleepBody)) bare
+
+def insideShell : Entry := entryOf 16777216 0 (withArgs (startsIn "insider")) bare
+
+def insideClaude : Entry := entryOf 16777216 0 (withArgs (startsIn "insideShell")) bare
+
+def insideAgent : Entry := entryOf 16777216 0 (withArgs (agentBody "insideClaude" idle)) bare
+
+def logChecks : Kind -> Text -> List Check := fun (k : Kind) (log : Text) => boolIf (textEq k "NORMAL") (map (fun (l : Text) => pair "log: {l}" (hasLine log l)) ["agent a ends", "agent b ends", "agent c ends", "main ends"]) (cons (pair "no further job" (boolNot (hasLine log "agent c starts"))) (cons (pair "the stop inside of the run reports its own agent" (boolOr (boolNot (textEq k "INSIDE")) (hasLine log "inside: exit 1 still there"))) (cons (pair "the guard and the stop have two own folders" (boolOr (boolNot (textEq k "INNER")) (hasLine log "spots 2"))) (cons (pair "a slow process was killed too late" (boolOr (textEq k "BLIND") (intEq 1 (natToInt (listLen (textSplit " was not killed" log)))))) (map (fun (who : Text) => pair "SIGTERM reached {who}" (boolOr (boolNot (textStartsWith "SLOW" k)) (hasLine log "{who} has SIGTERM"))) ["slow child a", "slow a"])))))
+
+def neighbour : RunDir -> Table -> Bool := fun (run : RunDir) (t : Table) => intEq 1 (many (below "{run}0/live/a" t))
+
+def sameEmpty : List Check -> Bool := fun (cs : List Check) => intEq 0 (natToInt (listLen cs))
+
+def msOf : Instant -> Instant -> Int := fun (from to : Instant) => option 0 (fun (by : NonZero Int) => first (intDivMod (natToInt (durationNanos (instantSince to from))) by)) (nonZero 1000000)
+
+-- HOME RUN KIND
+def watch : Entry := entryOf 1073741824 0 (withArgs (fun (at : Nat -> Text) => (fun (run : RunDir) => scriptBind Bool ExitCode (waitFor (fun (t : Table) => boolAnd (ready run t) (neighbour run t)) 20000) (fun (r : Bool) => scriptBind Table ExitCode everyone (fun (t : Table) => scriptBind Instant ExitCode monotonicNow (fun (i0 : Instant) => scriptBind Bool ExitCode (boolIf (textEq (at 2) "CUT") (cutLate run t) (strike (at 0) run (at 2) t)) (fun (a : Bool) => scriptBind Instant ExitCode monotonicNow (fun (i1 : Instant) => scriptBind Bool ExitCode (waitFor (fun (u : Table) => intEq 0 (many (below run u))) 25000) (fun (gone : Bool) => scriptBind Instant ExitCode monotonicNow (fun (i2 : Instant) => onUnit ExitCode (sleepBounded (lasting 1000)) (scriptBind Table ExitCode everyone (fun (u : Table) => scriptBind Text ExitCode (scriptBind Text Text (logOf run) (fun (l : Text) => scriptMap Text Text (fun (s : Text) => "{l}\n{s}\n") (spotsOf run))) (fun (log : Text) => (fun (bad : List Check) => onUnit ExitCode (allDone [say "{boolIf (sameEmpty bad) "PASS" "FAIL"} {at 2}: the step took {intToText (msOf i0 i1)} ms, all gone {intToText (msOf i0 i2)} ms after its start. {textJoin ", " (map (fun (c : Check) => first c) bad)}", send "KILL" (pidsIf (fun (_ : Row) => true) (below run u)), send "TERM" (pidsIf (fun (_ : Row) => true) (below "{run}0" u))]) (endsWith (boolIf (sameEmpty bad) 0 1))) (filter (fun (c : Check) => boolNot (second c)) (listAppend [pair "two agents were ready" r, pair "each tool started a child during the stop" (boolOr (boolNot (textEq (at 2) "BREED")) (boolAnd (hasLine log "tool a starts a child") (hasLine log "tool b starts a child"))), pair "the step of the test" a, pair "all processes gone" gone, pair "still gone after 1 s" (intEq 0 (many (below run u))), pair "the neighbour lives" (neighbour run u)] (logChecks (at 2) log)))))))))))))) (at 1))) bare
+
+-- SCENARIOS
+
+
+-- HOME RUN KIND: the neighbour and the watcher.
+def watch0 : Entry := entryOf 67108864 0 (withArgs (fun (at : Nat -> Text) => onUnit ExitCode (makeDir "{at 1}0/live/a") (scriptBind Bool ExitCode (beside (pair "{at 1}0/live/a" (mine (at 0) ["sleeper", "50"])) (pair "/" (mine (at 0) ["watch", at 0, at 1, at 2]))) (fun (ok : Bool) => endsWith (boolIf ok 0 1))))) bare
+
+def agentKind : Kind -> Text := fun (k : Kind) => boolIf (boolOr (textStartsWith "SLOW" k) (textEq k "BLIND")) "slowAgent" (boolIf (textEq k "INNER") "lookAgent" (boolIf (textEq k "INSIDE") "insideAgent" (boolIf (boolOr (textEq k "LOST") (boolOr (textStartsWith "TWICE" k) (textEndsWith "CUT" k))) "cling" (boolIf (textEq k "BREED") "breedAgent" "agent"))))
+
+-- The run of TERM has a space and quotes in its path.
+def scenario : Home -> Text -> Kind -> Script Bool := fun (dir : Home) (base : Text) (k : Kind) => (fun (run : Text) => onUnit Bool (makeDir run) (beside (pair run (mine dir ["runner", dir, run, agentKind k, boolIf (textEq k "NORMAL") "3" "50", boolIf (textEq k "LIMIT") "14" "100"])) (pair "/" (mine dir ["watch0", dir, run, k])))) "{base}/{k}/{boolIf (textEq k "TERM") "run 1 \"q\" it's" "run1"}"
+
+-- No agents: a job starts, then the file `stop` blocks it, then openRun permits it again.
+def fileTest : RunDir -> Script Bool := fun (run : RunDir) => (fun (once : Script Bool) => onUnit Bool (openRun run) (scriptBind Bool Bool once (fun (a : Bool) => onUnit Bool (writeText "{run}/stop" "stop\n") (scriptBind Bool Bool once (fun (b : Bool) => onUnit Bool (openRun run) (scriptBind Bool Bool once (fun (c : Bool) => (fun (ok : Bool) => onUnit Bool (say "{boolIf ok "PASS FILE" "FAIL FILE: the file stop must block a start, and only that"}") (scriptPure Bool ok)) (boolAnd a (boolAnd (boolNot b) c))))))))) (scriptMap (Option ProcResult) Bool (option false codeIs0) (startJob run "a" 5 ["/bin/echo", "started"]))
+
+-- The folder guard/ takes no new file, so the stop cannot write its mark. It must say so.
+def markTest : Home -> RunDir -> Script Bool := fun (dir : Home) (run : RunDir) => (fun (mode : Text -> Script Unit) => onUnit Bool (openRun run) (onUnit Bool (mode "555") (scriptBind ProcResult Bool (runAt "/" (lasting 60000) 65536 (selfOf "{dir}/stop.lang" ["stop", run, "{dir}/stop.lang"])) (fun (r : ProcResult) => onUnit Bool (mode "755") ((fun (ok : Bool) => onUnit Bool (say "{boolIf ok "PASS MARK" "FAIL MARK: the stop must say that its mark cannot be written"}") (scriptPure Bool ok)) (intLt 1 (natToInt (listLen (textSplit "cannot be written" (option "" textOr (outputOf r)))))))))))  (fun (m : Text) => scriptMap ProcResult Unit (fun (_ : ProcResult) => unit) (runAt "/" (lasting 5000) 65536 ["/bin/chmod", m, "{run}/guard"]))
+
+-- The child wants 20 s and its limit is 5 s. The agent must end itself after that, and no process may stay.
+def lateTest : Home -> RunDir -> Script Bool := fun (dir : Home) (run : RunDir) => onUnit Bool (openRun run) (scriptBind (Option ProcResult) Bool (startJob run "a" 5 (mine dir ["plainAgent", dir, run, "20", "a"])) (fun (r : Option ProcResult) => scriptBind Table Bool everyone (fun (t : Table) => scriptBind Text Bool (logOf run) (fun (log : Text) => (fun (bad : List Check) => onUnit Bool (allDone [send "KILL" (pidsIf (fun (_ : Row) => true) (below run t)), say "{boolIf (sameEmpty bad) "PASS" "FAIL"} LATE: {textJoin ", " (map (fun (c : Check) => first c) bad)}"]) (scriptPure Bool (sameEmpty bad))) (filter (fun (c : Check) => boolNot (second c)) [pair "the agent started" (hasLine log "agent a starts"), pair "the agent ended itself" (boolAnd (option false codeIs0 r) (hasLine log "agent a ends")), pair "a table was read" (intLt 0 (many t)), pair "its child is gone" (intEq 0 (many (below run t)))])))))
+
+-- A table as on a busy machine: 1500 other processes in short chains, and one run. The sandbox shows only a few.
+def lastDigit : Int -> Int := fun (n : Int) => option 0 (fun (by : NonZero Int) => second (intDivMod n by)) (nonZero 10)
+
+def noTexts : List Text := nil
+
+def othersText : Nat -> Text := fun (n : Nat) => textJoin "" (second (fold (fun (g : Prod Int (List Text)) => pair (intAdd 1 (first g)) (cons (rowText (first g) (first g) (boolIf (intEq 0 (lastDigit (first g))) 1 (intSub (first g) 1)) "process" "/Users/x/a folder/of some/process") (second g))) (pair 10000 noTexts) n))
+
+def runText : Text := textJoin "" [rowText 50 50 1 "langc" "/x", rowText 51 51 50 "langc" "/x/run1/guard", rowText 52 52 51 "langc" "/x/run1/guard", rowText 53 53 52 "lsof" "/x/run1/guard", rowText 60 60 50 "xargs" "/x/run1/guard", rowText 61 60 60 "langc" "/x/run1/guard", rowText 70 70 61 "langc" "/x/run1/live/a", rowText 80 80 70 "claude" "/x/work"]
+
+def sizesOf : Option (List Phase) -> Text := fun (o : Option (List Phase)) => option "no steps" (fun (ps : List Phase) => textJoin "," (map (fun (p : Phase) => intToText (natToInt (listLen (second p)))) ps)) o
+
+-- Also run the watcher's guard lookup with the same 1500 unrelated processes.
+def bigTest : Text -> Script Bool := fun (dir : Text) => onUnit Bool (writeText "{dir}/table" "{othersText 1500}{runText}") (scriptBind Instant Bool monotonicNow (fun (a : Instant) => scriptBind ProcResult Bool (runAt "/" (lasting 5000) 8388608 ["/bin/cat", "{dir}/table"]) (fun (r : ProcResult) => (fun (t : Table) => (fun (rows : Int) (sizes : Text) (guards : List Pid) => scriptBind Instant Bool monotonicNow (fun (b : Instant) => (fun (ok : Bool) => onUnit Bool (say "{boolIf ok "PASS" "FAIL"} BIG: {intToText rows} rows read and the steps made in {intToText (msOf a b)} ms, sizes {sizes}, guard {textJoin "," (map (fun (p : Pid) => intToText p) guards)}") (scriptPure Bool ok)) (boolAnd (boolAnd (intEq rows 1508) (textEq sizes "2,1,1,2")) (boolAnd (intEq 1 (natToInt (listLen guards))) (option false (intEq 52) (listGet guards 0)))))) (many t) (sizesOf (map (fun (p : Plan) => first p) (planOf "/x/run1" noDebt t))) (guardOf "/x/run1" (listAppend watcherTable (below "/Users/x" t)))) (option nil tableOf (outputOf r)))))
+
+def tableIn : Text -> Script Table := fun (path : Text) => scriptMap ProcResult Table readOf (runAt "/" (lasting 5000) 8388608 ["/bin/cat", path])
+
+-- LONG: 100 looks in one process with the memory of the stop, beside 531 other processes. FILE
+def longLook : Entry := entryOf 1073741824 0 (withArgs (fun (at : Nat -> Text) => scriptBind Table ExitCode (tableIn (at 0)) (fun (t : Table) => either (fun (_ : Pass) => endsWith 1) (fun (x : Stand) => scriptBind Stand ExitCode (fold (fun (s : Script Stand) => scriptBind Stand Stand s (fun (y : Stand) => scriptMap Table Stand (fun (fresh : Table) => first (judged "/x/run1" x [70, 80] (pair false false) y fresh)) (tableIn (at 0)))) (scriptPure Stand x) 100) (fun (y : Stand) => endsWith (boolIf (option false (fun (ps : List Pid) => intEq 4 (natToInt (listLen ps))) (first (endOf y))) 0 1))) (opening "/x/run1" noDebt (some t) (some t))))) bare
+
+def longTest : Home -> Text -> Script Bool := fun (dir : Home) (base : Text) => onUnit Bool (writeText "{base}/table" "{othersText 531}{runText}") (scriptBind ProcResult Bool (runAt "/" (lasting 60000) 65536 (mine dir ["longLook", "{base}/table"])) (fun (r : ProcResult) => onUnit Bool (say "{boolIf (codeIs0 r) "PASS" "FAIL"} LONG: 100 looks with 539 rows in one process, exit {intToText (natToInt (codeOf r))}") (scriptPure Bool (codeIs0 r))))
+
+-- LAWS OF stop.lang THAT ARE HERE, because the checks of run.lang and run-test.lang have little memory left for stop.lang.
+
+-- The walks of lawTaken from one table. They share their first looks to save memory.
+def takenWalks : Table -> List (Option Seen) := fun (start : Table) => (fun (x0 : Option Stand) => (fun (x1 u1 : Option Stand) => (fun (x2 : Option Stand) => listAppend (map (fun (x : Option Stand) => map seenOf x) [x1, x2, lookOn tookOver x2, lookOn (unread [71] tookOver) x1, u1, lookOn tookOver u1, lookOn heir (lookOn (without [81, 83, 91] tookOver) x0), lookOn heir (lookOn heir x0)]) [bind x1 (fun (x : Stand) => either (fun (_ : Pass) => noSeen) (fun (y : Stand) => some (seenOf y)) (opening "/x/run1" (second (endOf x)) (some tookOver) (some tookOver)))]) (lookOn tookOver x1)) (lookOn tookOver x0) (lookOn (unread [71] tookOver) x0)) (startOf "/x/run1" noDebt start)
+
+-- An agent keeps its folder. So the number of an agent with another folder is another process: it and its children get no signal. In order: the first, the second and the third look after the change;
+-- a later look cannot read the folder; the first look cannot read it, so 71 is judged by number, name and parent; then a look can read it; the first look misses the claude with the old number;
+-- two looks show this claude; the next pass.
+def lawTaken : Path (List (Option Seen)) (takenWalks [proc 71 71 (some 61) "langc" "/x/run1/live/b", proc 81 81 (some 71) "claude" "/w/b", myLook]) [twoLeft, twoLeft, twoLeft, twoLeft, some (pair [pair "KILL" nil, pair "TERM" [81, 83], pair "TERM" [71], pair "KILL" [71, 81, 83, 91]] (pair (some [71, 83, 81, 91]) [71, 83, 81, 91])), twoLeft,some (pair noSignals (pair (some [71, 81]) [71, 81])), some (pair noSignals (pair (some [71, 81]) [71, 81])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" [81, 91]] (pair (some [81, 91, 71, 83]) [81, 91, 71, 83]))] := refl
+
+-- The other process with the number 71 has no child in the look, and the look shows the tool 91 but not the claude 81 above it. 81 can be a claude of the other process now, so 91 gets no signal.
+-- In order: this look; 81 comes back with launchd as parent, so 91 is a tool of the ended agent; 81 and 91 come back below the other process.
+def lawTakenTool : Path (List (Option Seen)) ((fun (x1 : Option Stand) => map (fun (x : Option Stand) => map seenOf x) [x1, lookOn tookOver x1, lookOn (listAppend heir [proc 91 91 (some 81) "zsh" "/w/n"]) x1]) (lookOn (without [81, 83] tookOver) (startOf "/x/run1" noDebt withTool))) [some (pair noSignals (pair (some [71, 91, 81]) [71, 91, 81])), twoLeft, some (pair noSignals (pair (some [71, 81, 91]) [71, 81, 91]))] := refl
+
+-- The number 71 is a new agent of the same run.
+def newHere : List Pid -> Table := fun (ps : List Pid) => cons (proc 71 71 none "langc" "/x/run1/live/c") (without ps tookOver)
+
+-- The fourth walk of lawMissed: 71 is a new agent of this run. In order: the look shows 91 but not 81, so only 71 gets signals; then 81 comes back.
+def lawMissedNew : Path (List (Option Seen)) ((fun (x1 : Option Stand) => map (fun (x : Option Stand) => map seenOf x) [x1, lookOn (newHere [71, 83]) x1]) (lookOn (newHere [71, 83, 81]) (startOf "/x/run1" noDebt withTool))) [some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" [71], pair "KILL" [71]] (pair (some [71, 91, 81]) [71, 91, 81])), some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [71, 81, 91]) [71, 81, 91]))] := refl
+
+-- WRONG COPIES: each has one changed text in stop.lang, and one law or one scenario must fail.
+
+def LawName : Type 0 := Text
+-- The old text, then the new text.
+def Change : Type 0 := Prod Text Text
+-- The place of a law: `inl` is a law in stop.lang, `inr` is a law in this file.
+def Law : Type 0 := Sum LawName LawName
+-- A law in the check, or a scenario with the name of the check that fails in it.
+def Harm : Type 0 := Sum Law (Prod Kind Text)
+def Wrong : Type 0 := Prod Text (Prod Change Harm)
+
+def wrongs : List Wrong := [pair "hasty" (pair (pair "def patience : Doubts := 3" "def patience : Doubts := 1") (inl (inl "lawPatience"))), pair "missed" (pair (pair "(setOf (others free (pidsOf maybe)))" "(setOf (pidsOf maybe))") (inl (inl "lawMissed"))), pair "loosed" (pair (pair "(listAppend near (loosed free absent))" "(listAppend near absent)") (inl (inl "lawMissed"))), pair "poolfolder" (pair (pair "(boolIf (sameNat n 0) moved noPids)" "noPids") (inl (inl "lawPoolMoved"))), pair "elsewhere" (pair (pair "boolNot (isAt (textEq f) old)" "false") (inl (inl "lawMissed"))), pair "lean" (pair (pair "fold (fun (_ : Unit) (_ : A) => f unit) a [unit]" "f unit") (inr (pair "LONG" "exit 125"))), pair "unknown" (pair (pair "boolIf (known run fresh) (boolIf" "boolIf true (boolIf") (inl (inl "lawWait"))), pair "carry" (pair (pair "(addTo roots (sameOf owed t (pidsOf owed)))" "roots") (inl (inl "lawSteps"))), pair "chain" (pair (pair "boolIf (textEq (lineAt ls 4) \"!\") none" "boolIf (option true (fun (_ : Folder) => false) (placeOf ls)) none") (inl (inl "lawTable"))), pair "kept" (pair (pair "listAppend kept (listAppend" "listAppend noPids (listAppend") (inl (inl "lawLeft"))), pair "cut" (pair (pair "[\"stop0\", run, program]" "[\"stopNow\", run]") (inr (pair "CUT" "all processes gone"))), pair "hand" (pair (pair "(stopBeside (boolIf (textEq (at 1) \"\") usualProgram (at 1)) run (lasting 310000))" "(scriptPure ProcResult (procSpawnFailed fsIo))") (inr (pair "HANDCUT" "all processes gone"))), pair "prefix" (pair (pair "boolIf (boolAnd (textStartsWith top f) (goodJob j))" "boolIf (goodJob j)") (inl (inl "lawJobs"))), pair "number" (pair (pair "(boolAnd (intLt 1 n) (intLe n 2147483647))" "(intLe n 2147483647)") (inl (inl "lawPids"))), pair "parent" (pair (pair "boolAnd (textEq (nameIn old) (nameIn fresh)) (mayBe old fresh)" "textEq (nameIn old) (nameIn fresh)") (inl (inl "lawSteps"))), pair "spared" (pair (pair "(boolNot (isIn spared (first r)))" "true") (inl (inl "lawSteps"))), pair "pool" (pair (pair "boolAnd (inGuard run r) (boolOr (textEq \"xargs\"" "boolAnd true (boolOr (textEq \"xargs\"") (inl (inl "lawSteps"))), pair "margin" (pair (pair "(intAdd s reserve)" "s") (inl (inl "lawJob"))), pair "late" (pair (pair "(lasting (intMul (second p) 1000))" "(lasting (intMul (intSub (second p) reserve) 1000))") (inr (pair "LATE" "the agent ended itself"))), pair "handler" (pair (pair "(stopBeside program run (lasting 4500))" "(runAt \"/\" (lasting 4500) 65536 [\"/bin/echo\", \"no stop\"])") (inr (pair "HANDLER" "all processes gone"))), pair "guard" (pair (pair "scriptBind Nat ExitCode (guardLoop me) endsWith" "scriptBind Vigil ExitCode (guardStep me 0) (fun (_ : Vigil) => endsWith 0)") (inr (pair "KILL" "all processes gone"))), pair "name" (pair (pair "(addTo tree (thereOf owed t (pidsOf owed)))" "(addTo tree (sameOf owed t (pidsOf owed)))") (inl (inl "lawSteps"))), pair "grow" (pair (pair "listAppend kept (others kept (second s))" "kept") (inl (inl "lawGrow"))), pair "blinkers" (pair (pair "(standOf run x (some fresh))" "(standOf run x (some (filter (fun (r : Row) => boolOr (isLook run r) (isIn (setOf (pidsOf (first x))) (first r))) fresh)))") (inr (pair "BREED" "all processes gone"))), pair "mark" (pair (pair "onUnit Left (setMark me)" "onUnit Left idle") (inr (pair "LOST" "the step of the test"))), pair "guardmark" (pair (pair "onUnit Nat (setMark me)" "onUnit Nat idle") (inr (pair "BLIND" "the step of the test"))), pair "verdict" (pair (pair "boolIf (sameNat (listLen ms) 0) (pair (leftText l) 0)" "boolIf true (pair (leftText l) 0)") (inl (inl "lawVerdict"))), pair "wait" (pair (pair "(thereOf old fresh ps)" "(sameOf old fresh ps)") (inl (inl "lawWait"))), pair "doubt" (pair (pair "(doubtOf tree (first o) near mine)" "noRows") (inl (inl "lawSteps"))), pair "below" (pair (pair "(closed (goDown near) near (addTo roots " "(closed (goDown t) t (addTo roots ") (inl (inl "lawForeign"))), pair "asked" (pair (pair "boolAnd (isIn tree (first r)) (childOf roots r)" "childOf roots r") (inl (inl "lawForeign"))), pair "children" (pair (pair "(closed (goDown near) near (addTo tree (thereOf owed t (pidsOf owed))))" "(addTo tree (thereOf owed t (pidsOf owed)))") (inl (inl "lawDoubt"))), pair "sure" (pair (pair "(oursIn gone free t (sureIn o))" "(oursIn gone free t (first o))") (inl (inl "lawDoubt"))), pair "nextpass" (pair (pair "(pair (missedIn o) (doubtIn o))" "(pair (missedIn o) noMark)") (inl (inl "lawDoubt"))),pair "looks" (pair (pair "(boolIf (isLook (first me) r) (placed r none) r)" "r") (inl (inl "lawMine"))), pair "forget" (pair (pair "(inl (second x))" "(inl noDebt)") (inl (inl "lawRound"))), pair "giveup" (pair (pair "(guardRound me seen) 20)" "(guardRound me seen) 0)") (inr (pair "BLIND" "all processes gone"))), pair "file" (pair (pair "scriptBind Bool (Option ProcResult) (stopped run)" "scriptBind Bool (Option ProcResult) (scriptPure Bool false)") (inr (pair "FILE" "must block a start"))), pair "memory" (pair (pair "(addTo (missedIn o) (pidsOf fresh))" "(addTo (setOf (pidsOf (rowsIn o))) (pidsOf fresh))") (inl (inl "lawGap"))), pair "stays" (pair (pair "(listAppend (pidsOf (looksOf run t)) (stillSpared o t))" "(pidsOf (looksOf run t))") (inl (inl "lawGap"))), pair "unseen" (pair (pair "filter (fun (p : Pid) => boolNot (isIn (missedIn (owedOf x)) p)) ps" "ps") (inl (inl "lawGap"))), pair "twice" (pair (pair "(standOf run x b)" "(some x)") (inl (inl "lawStart"))), pair "above" (pair (pair "(sparedIn (second (second q)))" "(setOf (first (second q)))") (inl (inl "lawAbove"))), pair "folders" (pair (pair "(withPlaces o fresh)" "fresh") (inl (inl "lawAbove"))), pair "reused" (pair (pair "boolIf (isSame old r) (placed r" "boolIf true (placed r") (inl (inl "lawUnread"))), pair "links" (pair (pair "(besideOf rows mine)" "(besideOf rows (filter (fun (r : Row) => boolOr (isIn spared (first r)) (inPool run r)) mine))") (inl (inl "lawLinks"))), pair "silent" (pair (pair "resultCase FsErr Unit (Script Unit) (fun (_ : FsErr) => bad)" "resultCase FsErr Unit (Script Unit) (fun (_ : FsErr) => idle)") (inr (pair "MARK" "must say that its mark"))), pair "onetaken" (pair (pair "(sameNat (mapSize gone) 0)" "(sameNat (mapSize gone) 1)") (inl (inr "lawTakenTool"))), pair "oldparents" (pair (pair "closed (goDown t) t (addTo gone free)" "closed (goDown rows) rows (addTo gone free)") (inl (inr "lawTaken"))), pair "newagent" (pair (pair "(setOf (pidsOf (filter (isAgent run) t)))" "(setOf (filter (fun (p : Pid) => boolNot (isIn gone p)) (pidsOf (filter (isAgent run) t))))") (inl (inr "lawMissedNew")))]
+
+-- The texts that the output must have.
+def signsOf : Harm -> List Text := fun (h : Harm) => either (fun (l : Law) => cons "\"code\":\"PATH_END\",\"def\":\"{either (fun (n : LawName) => n) (fun (n : LawName) => n) l}\"" nil) (fun (p : Prod Kind Text) => cons (second p) (cons "FAIL {first p}: " nil)) h
+
+def showsAll : Text -> List Text -> Bool := fun (out : Text) (signs : List Text) => intEq 0 (natToInt (listLen (filter (fun (s : Text) => intEq 1 (natToInt (listLen (textSplit s out)))) signs)))
+
+-- `none`: the old text is not there exactly one time.
+def changed : Change -> Text -> Option Text := fun (c : Change) (t : Text) => (fun (parts : List Text) => boolIf (intEq 2 (natToInt (listLen parts))) (some (textJoin (second c) parts)) none) (textSplit (first c) t)
+
+def testOf : Home -> Harm -> Argv := fun (copy : Home) (h : Harm) => either (fun (l : Law) => cons langcPath ["check", "--json", either (fun (_ : LawName) => "{copy}/stop.lang") (fun (_ : LawName) => "{copy}/stop-test.lang") l]) (fun (p : Prod Kind Text) => mine copy ["main", copy, first p]) h
+
+-- What starts for a law of stop.lang, for a law of this file and for a scenario, and the texts that the output must have.
+def lawHarm : Path (List (Prod Argv (List Text))) (map (fun (h : Harm) => pair (testOf "/c" h) (signsOf h)) [inl (inl "lawWait"), inl (inr "lawTaken"), inr (pair "FILE" "must block a start")]) [pair [langcPath, "check", "--json", "/c/stop.lang"] ["\"code\":\"PATH_END\",\"def\":\"lawWait\""], pair [langcPath, "check", "--json", "/c/stop-test.lang"] ["\"code\":\"PATH_END\",\"def\":\"lawTaken\""], pair (mine "/c" ["main", "/c", "FILE"]) ["must block a start", "FAIL FILE: "]] := refl
+
+def wrongCopy : Home -> Text -> Wrong -> Script Bool := fun (dir : Home) (base : Text) (w : Wrong) => (fun (copy : Home) => onUnit Bool (makeDir copy) (scriptBind Text Bool (readText "{dir}/stop.lang") (fun (good : Text) => scriptBind Text Bool (readText "{dir}/stop-test.lang") (fun (test : Text) => option (onUnit Bool (say "FAIL wrong copy {first w}: the old text is not there one time") (scriptPure Bool false)) (fun (bad : Text) => onUnit Bool (allDone [writeText "{copy}/stop.lang" bad, writeText "{copy}/stop-test.lang" test]) (scriptBind ProcResult Bool (runAt "/" (lasting 100000) 1048576 (testOf copy (second (second w)))) (fun (r : ProcResult) => (fun (out : Text) => (fun (ok : Bool) => onUnit Bool (say "{boolIf ok "PASS" "FAIL"} wrong copy {first w}: {boolIf ok (textJoin " and " (signsOf (second (second w)))) out}") (scriptPure Bool ok)) (boolAnd (boolNot (codeIs0 r)) (showsAll out (signsOf (second (second w)))))) (option "" textOr (outputOf r))))) (changed (first (second w)) good))))) "{base}/{first w}"
+
+-- MAIN
+
+def every : (A : Type 0) -> (A -> Script Bool) -> List A -> Script Bool := fun (A : Type 0) (f : A -> Script Bool) (xs : List A) => fold (fun (x : A) (rest : Script Bool) => scriptBind Bool Bool (f x) (fun (a : Bool) => scriptMap Bool Bool (boolAnd a) rest)) (scriptPure Bool true) xs
+
+-- BREAK: line breaks that look like the row of an agent, 2147480001 from a folder and 99998 from a name. BASE
+def breakLook : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => (fun (base : Text) => scriptBind Bool ExitCode (waitFor (fun (t : Table) => intEq 1 (many (filter (isAt (textStartsWith "{base}/w")) t))) 8000) (fun (seen : Bool) => scriptBind Table ExitCode everyone (fun (t : Table) => (fun (agents : Table) => (fun (ok : Bool) => onUnit ExitCode (say "{boolIf ok "PASS" "FAIL"} BREAK: folder seen {boolIf seen "yes" "no"}, agents {textJoin " and " (map (fun (r : Row) => "{intToText (first r)} with the name {nameIn r}") agents)}") (endsWith (boolIf ok 0 1))) (boolAnd seen (boolAnd (intEq 1 (many agents)) (intEq 0 (many (filter (fun (r : Row) => boolOr (intEq 99998 (first r)) (intEq 2147480001 (first r))) agents)))))) (filter (isAgent "{base}/run1") t)))) (at 0))) bare
+
+-- One process stands in the odd folder. The other one has the odd name (16 characters), it is a real agent of run1 by its folder, and it looks.
+def breakTest : Home -> Text -> Script Bool := fun (dir : Home) (base : Text) => (fun (folder program : Text) => onUnit Bool (allDone [makeDir folder, makeDir "{base}/run1/live/b", makeDir "{base}/bin", scriptMap ProcResult Unit (fun (_ : ProcResult) => unit) (runAt "/" (lasting 10000) 65536 ["/bin/cp", langcPath, program])]) (beside (pair folder (mine dir ["sleeper", "5"])) (pair "{base}/run1/live/b" [program, "run", "{dir}/stop-test.lang", "breakLook", base]))) "{base}/w\np2147480001\ng2147480001\nR1\ncfoo\nfcwd\nn{base}/run1/live/a" "{base}/bin/a\np99998\ng9\nR1\nc"
+
+def test : Home -> Text -> Kind -> Script Bool := fun (dir : Home) (base : Text) (k : Kind) => boolIf (textEq k "WRONG") (every Wrong (wrongCopy dir "{base}/wrong") wrongs) (boolIf (textEq k "FILE") (onUnit Bool (makeDir "{base}/FILE/run1") (fileTest "{base}/FILE/run1")) (boolIf (textEq k "LATE") (onUnit Bool (makeDir "{base}/LATE/run1") (lateTest dir "{base}/LATE/run1")) (boolIf (textEq k "BIG") (onUnit Bool (makeDir "{base}/BIG") (bigTest "{base}/BIG")) (boolIf (textEq k "LONG") (onUnit Bool (makeDir "{base}/LONG") (longTest dir "{base}/LONG")) (boolIf (textEq k "BREAK") (breakTest dir "{base}/BREAK") (boolIf (textEq k "MARK") (onUnit Bool (makeDir "{base}/MARK/run1") (markTest dir "{base}/MARK/run1")) (scenario dir base k)))))))
+
+-- An empty table says nothing, because each look sees at least itself.
+def nothingLeft : Text -> Script Bool := fun (base : Text) => waitFor (fun (t : Table) => boolAnd (intLt 0 (many t)) (intEq 0 (many (below base t)))) 5000
+
+-- Not in `main`: 2048 looks with a small memory budget, to see if a guard can look for hours. FOLDER
+def endure : Entry := entryOf 67108864 0 (withArgs (fun (at : Nat -> Text) => (fun (run : RunDir) => onUnit ExitCode (makeDir "{run}/guard") (scriptBind Instant ExitCode monotonicNow (fun (a : Instant) => onUnit ExitCode (fold (fun (s : Script Unit) => onUnit Unit s s) (scriptBind Table Unit (look (pair run "{run}/guard")) (fun (t : Table) => boolIf (known run t) idle (say "a look without its own row"))) 11) (scriptBind Instant ExitCode monotonicNow (fun (b : Instant) => onUnit ExitCode (say "2048 looks in {intToText (msOf a b)} ms") (endsWith 0)))))) (at 0))) bare
+
+def allKinds : Text :="INT,TERM,KILL,HUP,TWICE,TWICE400,TWICE700,TWICE1000,CUT,HANDCUT,LIMIT,HANDLER,BOTH,SLOW,SLOWHANDLER,NORMAL,BLIND,INNER,INSIDE,BREED,LOST,FILE,LATE,BIG,LONG,BREAK,WRONG"
+
+def orElse : Text -> Text -> Text := fun (usual t : Text) => boolIf (textEq t "") usual t
+
+-- No argument: all scenarios with the files beside this one. Else: HOME KIND,KIND.
+def main : Entry := entryOf 268435456 0 (withArgs (fun (at : Nat -> Text) => scriptBind Instant ExitCode monotonicNow (fun (i0 : Instant) => scriptBind UtcTime ExitCode utcNow (fun (u : UtcTime) => (fun (dir : Home) => (fun (base : Text) => scriptBind Bool ExitCode (every Kind (test dir base) (textSplit "," (orElse "{allKinds},MARK" (at 1)))) (fun (ok : Bool) => scriptBind Bool ExitCode (nothingLeft base) (fun (clean : Bool) => scriptBind Instant ExitCode monotonicNow (fun (i1 : Instant) => onUnit ExitCode (say "{boolIf clean "PASS" "FAIL"} no process of the test is left") (onUnit ExitCode (say "the test took {intToText (msOf i0 i1)} ms") (onUnit ExitCode (say (boolIf (boolAnd ok clean) "ALL PASS" "FAIL")) (endsWith (boolIf (boolAnd ok clean) 0 1)))))))) "{dir}/build/test/{intToText (natToInt (utcTimeMicros u))}") (orElse home (at 0)))))) bare

@@ -1,0 +1,86 @@
+-- Test of job.lang. Entries:
+-- main: checks wrong copies of job.lang. Each one must make its law fail.
+-- api: compares JOB-API.md with the source.
+-- The laws of this file compare the command with the one of the trial. The check of this file proves them.
+-- plan-test.lang almost fills the memory of one check (1 GiB), so it does not fit in here together with the trial.
+import "../../no-js-work/trial/trial.lang" (agentArgv, jobsIn)
+import "logic.lang" (AgentType, Allowance, Effort, Flags, Job, JobName, Model, Prompt, Schemas, effortHigh, effortLow, newJob)
+import "logic-test.lang" (LawName, Problems, Ran, Wrong, allOf, caughtBy, changed, codeOf, judgeSame, makeDir, onInt, readText, runLangc, runnerDir, size, told, unless, writeText)
+import "plan.lang" (Reasons, Seconds)
+import "job.lang" (Command, claudeArgv, commandReasons, isIn, isSome, jobBytes, jobOfBytes, poolTime)
+
+-- The command. The trial has no agent type and no effort, only flags.
+
+def TrialAsk : Type 0 := Prod Prompt (Prod Schemas (Prod Model Flags))
+
+def TrialJob : Type 0 := Prod JobName (Prod TrialAsk Allowance)
+
+def trialJobs : List TrialJob := jobsIn "/w"
+
+def trialAsk : TrialJob -> TrialAsk := fun (t : TrialJob) => first (second t)
+
+def trialFlags : TrialJob -> Flags := fun (t : TrialJob) => second (second (second (trialAsk t)))
+
+def plainFlags : TrialJob -> Flags := fun (t : TrialJob) => filter (fun (w : Text) => boolNot (isIn w ["--effort", "low"])) (trialFlags t)
+
+-- The same job for the runner.
+def ours : AgentType -> Effort -> TrialJob -> Job := fun (a : AgentType) (e : Effort) (t : TrialJob) => (fun (k : TrialAsk) => newJob (first t) (first k) (first (second k)) (pair a (pair (first (second (second k))) e)) (pair (plainFlags t) (fsPathOf b"/w")) (second (second t))) (trialAsk t)
+
+-- The job of the trial with these words after its other flags.
+def withWords : List Text -> TrialJob -> TrialJob := fun (ws : List Text) (t : TrialJob) => (fun (k : TrialAsk) => pair (first t) (pair (pair (first k) (pair (first (second k)) (pair (first (second (second k))) (listAppend (plainFlags t) ws)))) (second (second t)))) (trialAsk t)
+
+def lowJobs : List TrialJob := filter (fun (t : TrialJob) => isIn "--effort" (trialFlags t)) trialJobs
+
+def Named : Type 0 := Prod JobName Command
+
+def named : (TrialJob -> Command) -> List TrialJob -> List Named := fun (f : TrialJob -> Command) (ts : List TrialJob) => map (fun (t : TrialJob) => pair (first t) (f t)) ts
+
+-- First the jobs with effort low as they are, then all jobs with an agent type and another effort.
+def lawSameCommand : Path (List Named) (listAppend (named (fun (t : TrialJob) => claudeArgv "/c" "/w" (ours "" effortLow t)) lowJobs) (named (fun (t : TrialJob) => claudeArgv "/c" "/w" (ours "wf-builder" effortHigh t)) trialJobs)) (listAppend (named (fun (t : TrialJob) => agentArgv "/c" "/w" t) lowJobs) (named (fun (t : TrialJob) => agentArgv "/c" "/w" (withWords ["--agent", "wf-builder", "--effort", "high"] t)) trialJobs)) := refl
+
+def ourJobs : List Job := map (ours "wf-builder" effortHigh) trialJobs
+
+-- (the names, (the jobs with effort low, (the reasons against the commands, (is each job file read again, the time limits of the pool))))
+def lawTrialJobs : Path (Prod (List JobName) (Prod (List JobName) (Prod Reasons (Prod (List Bool) (List Seconds))))) (pair (map (fun (t : TrialJob) => first t) trialJobs) (pair (map (fun (t : TrialJob) => first t) lowJobs) (pair (bind ourJobs commandReasons) (pair (map (fun (j : Job) => isSome Job (jobOfBytes (jobBytes j))) ourJobs) [poolTime 4 180 ourJobs, poolTime 4 600 ourJobs])))) (pair ["edit", "refusal", "tools", "opus", "sonnet", "budget", "misfit"] (pair ["opus", "sonnet"] (pair nil (pair [true, true, true, true, true, true, true] [885, 2565])))) := refl
+
+-- The wrong copies.
+
+-- A copy is three folders deeper, so its imports need longer paths.
+def movedJob : Text -> Text := fun (t : Text) => fold (fun (file : Text) (r : Text) => textJoin "import \"../../../{file}\"" (textSplit "import \"{file}\"" r)) t ["logic.lang", "plan.lang"]
+
+def lawMovedJob : Path Text (movedJob "import \"logic.lang\" (a)\nimport \"plan.lang\" (b)") "import \"../../../logic.lang\" (a)\nimport \"../../../plan.lang\" (b)" := refl
+
+-- (the law that must refuse the copy, the change)
+def Copy : Type 0 := Prod LawName Wrong
+
+def wrongCopies : List Copy := [
+  pair "lawBadJobFile" (pair "job-effort" (pair "bind (textIn f \"effort\") effortOf" "bind (textIn f \"effort\") (fun (w : Text) => option (some effortHigh) (fun (e : Effort) => some e) (effortOf w))")),
+  pair "lawBadJobFile" (pair "job-flags" (pair "boolIf (intEq (amount Text ts) (amount Json vs)) (some ts) none" "some ts")),
+  pair "lawClaudeArgv" (pair "command-cap" (pair "\"--max-budget-usd\", usdText (jobCap j), " "")),
+  pair "lawCommandReasons" (pair "command-loose" (pair "(bind (textSplit \"=\" w) (fun (p : Text) => textSplit \"\\\"\" p))" "[w]")),
+  pair "lawLogs" (pair "money-cut-line" (pair "boolIf (textEndsWith \"\\n\" t)" "boolIf true")),
+  pair "lawPast" (pair "money-no-cost" (pair "(pair (amount Text starts) costs)" "(pair (amount Text costs) costs)")),
+  pair "lawPast" (pair "money-file-name" (pair "(badPast [\"starts/\{at}: the file name is not a cap\"])" "(goodPast noPasts)")),
+  pair "lawReport" (pair "report-reply" (pair "either (fun (e : Ending) => endingWord e)" "either (fun (e : Ending) => option (endingWord e) (fun (x : Reply) => jsonPrint x) (replyOf e))")),
+  pair "lawExit" (pair "report-exit" (pair "isSome Reply (replyOf e)" "true"))]
+
+def judgeCopy : Copy -> Ran -> Script Problems := fun (c : Copy) (r : Ran) => (fun (found : LawName) => told "wrong copy {first (second c)}: caught by {found}" (unless (textEq found (first c)) "{first (second c)}: caught by {found} and not by {first c}, exit {intToText (first r)}: {textSlice (second r) 0 300}")) (option "no law" (fun (l : LawName) => l) (caughtBy r))
+
+-- Writes DIR/FILE, then starts langc with these words, the path of the file and these last words.
+def langcOn : Text -> Text -> Text -> List Text -> List Text -> Script Ran := fun (dir file source : Text) (before after : List Text) => scriptBind Unit Ran (makeDir dir) (fun (_ : Unit) => scriptBind Unit Ran (writeText "{dir}/{file}" source) (fun (_ : Unit) => runLangc (listAppend before (cons "{dir}/{file}" after))))
+
+def checkCopy : Text -> Text -> (Ran -> Script Problems) -> Script Problems := fun (name source : Text) (judge : Ran -> Script Problems) => scriptBind Ran Problems (langcOn "{runnerDir}/build/wrong-job/{name}" "job.lang" (movedJob source) ["check", "--json"] nil) judge
+
+def tryCopy : Text -> Copy -> Script Problems := fun (source : Text) (c : Copy) => option (told "wrong copy {first (second c)}: the old text is not there exactly one time" ["{first (second c)}: no copy"]) (fun (t : Text) => checkCopy (first (second c)) t (judgeCopy c)) (changed (second c) source)
+
+def main : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/job.lang") (fun (source : Text) => scriptBind Problems ExitCode (allOf (cons (checkCopy "unchanged" source judgeSame) (map (tryCopy source) wrongCopies))) codeOf)) onInt
+
+-- The API file. The limit of 100 lines is ours. The other claims are those of apiProblems of plan-test.lang, in a program of its own because of the memory.
+
+def apiProgram : Text := "import \"../../logic-test.lang\" (Problems, codeOf, onInt, readText, runnerDir)\nimport \"../../plan-test.lang\" (apiProblems)\n\ndef main : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText \"\{runnerDir}/job.lang\") (fun (source : Text) => scriptBind Text ExitCode (readText \"\{runnerDir}/JOB-API.md\") (fun (doc : Text) => scriptBind Problems ExitCode (apiProblems source doc) codeOf))) onInt\n"
+
+def judgeApi : Ran -> Script Problems := fun (r : Ran) => told "apiProblems: exit {intToText (first r)}\n{textTrim (second r)}" (unless (intEq (first r) 0) "apiProblems has exit {intToText (first r)}")
+
+def judgeLines : Text -> Script Problems := fun (doc : Text) => (fun (lines : Int) => told "JOB-API.md: {intToText lines} lines" (unless (intLe lines 100) "more than 100 lines")) (intSub (size (textSplit "\n" doc)) 1)
+
+def api : Entry := entryOf 67108864 0 (scriptBind Text ExitCode (readText "{runnerDir}/JOB-API.md") (fun (doc : Text) => scriptBind Problems ExitCode (allOf [scriptBind Ran Problems (langcOn "{runnerDir}/build/job-api" "api.lang" apiProgram ["run"] ["main"]) judgeApi, judgeLines doc]) codeOf)) onInt

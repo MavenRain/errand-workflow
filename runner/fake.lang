@@ -1,0 +1,118 @@
+-- The fake agent of run-test.lang. It takes the arguments of claude, costs nothing and never uses the network.
+-- It reads plan/NAME.txt in its start folder. NAME comes from the mark [job:NAME] in the prompt. Line N of the file is for start N.
+-- A line is one JSON object, each key can be missing: reply (no reply: a crash with exit code 1), cost in dollars, waits and writes (lists of paths), runs (a tool: one command with its arguments).
+-- With `--tool GO --log FILE` this program is such a tool: it adds `start` to FILE, waits for the file GO for at most 55 s, and adds `end`.
+-- Each start adds one line to fake/NAME.log, and each start that ends by itself adds one line to fake/NAME.end.
+
+def JobName : Type 0 := Text
+def ModelName : Type 0 := Text
+def Prompt : Type 0 := Text
+def FilePath : Type 0 := Text
+def Folder : Type 0 := Text
+
+-- What claude would cost, as a JSON number.
+def Cost : Type 0 := Json
+
+-- The files to write first, and the files to wait for.
+def Files : Type 0 := Prod (List FilePath) (List FilePath)
+
+-- The command of a tool. Errand starts it in its own process group, so it lives on when a time limit ends the agent. Empty: no tool.
+def Tool : Type 0 := List Text
+
+-- The file that ends the tool, and its log.
+def ToolFiles : Type 0 := Prod FilePath FilePath
+
+-- One line of the plan. Without a reply the agent crashes.
+def Order : Type 0 := Prod (Option Json) (Prod Cost (Prod Tool Files))
+
+-- The job of the mark, the model, the prompt.
+def Ask : Type 0 := Prod JobName (Prod ModelName Prompt)
+
+-- All lines that the runner wrote for the starts of this job, counted when the agent starts.
+def Seen : Type 0 := Int
+
+def Scan : Type 0 := Prod (Option Text) (Option Text)
+
+def noScan : Scan := pair none none
+
+def noTexts : List Text := nil
+
+def orText : Text -> Option Text -> Text := fun (dflt : Text) (t : Option Text) => option dflt (fun (x : Text) => x) t
+
+def valueAfter : Text -> List Text -> Option Text := fun (flag : Text) (args : List Text) => second (fold (fun (x : Text) (s : Scan) => pair (some x) (boolIf (textEq x flag) (first s) (second s))) noScan args)
+
+def markOf : Prompt -> Option JobName := fun (p : Prompt) => bind (listGet (textSplit "[job:" p) 1) (fun (tail : Text) => bind (listGet (textSplit "]" tail) 1) (fun (_ : Text) => listGet (textSplit "]" tail) 0))
+
+def askOf : List Text -> Option Ask := fun (args : List Text) => bind (valueAfter "-p" args) (fun (p : Prompt) => map (fun (n : JobName) => pair n (pair (orText "no-model" (valueAfter "--model" args)) p)) (markOf p))
+
+def toolFilesOf : List Text -> Option ToolFiles := fun (args : List Text) => bind (valueAfter "--tool" args) (fun (go : FilePath) => map (fun (log : FilePath) => pair go log) (valueAfter "--log" args))
+
+def textsAt : Text -> Json -> List Text := fun (key : Text) (j : Json) => option noTexts (fun (vs : List Json) => bind vs (fun (v : Json) => option noTexts (fun (t : Text) => cons t nil) (jsonAsText v))) (bind (jsonField j key) jsonAsArray)
+
+def orderOf : Text -> Option Order := fun (t : Text) => bind (jsonDecode t) (fun (j : Json) => map (fun (_ : Map Text Json) => pair (jsonField j "reply") (pair (option (jsonInt 0) (fun (c : Json) => c) (jsonField j "cost")) (pair (textsAt "runs" j) (pair (textsAt "writes" j) (textsAt "waits" j))))) (jsonAsObject j))
+
+def blank : Map Text Json := mapEmpty
+
+def obj : List (Prod Text Json) -> Json := fun (ps : List (Prod Text Json)) => jsonObject (fold (fun (p : Prod Text Json) (m : Map Text Json) => mapInsert m (first p) (second p)) blank ps)
+
+def arrayOf1 : Json -> Json := fun (j : Json) => jsonArray (cons j nil)
+
+def linesOf : List Json -> Text := fun (js : List Json) => textJoin "" (map (fun (j : Json) => "{jsonPrint j}\n") js)
+
+def callId : Json := jsonText "toolu_fake_1"
+
+-- The first line of the stream of claude.
+def opening : ModelName -> Text := fun (m : ModelName) => linesOf [obj [pair "type" (jsonText "system"), pair "subtype" (jsonText "init"), pair "model" (jsonText m)]]
+
+-- The reply as a tool call, its answer, and the result line.
+def closing : ModelName -> Cost -> Json -> Text := fun (m : ModelName) (c : Cost) (reply : Json) => linesOf [obj [pair "type" (jsonText "assistant"), pair "message" (obj [pair "model" (jsonText m), pair "content" (arrayOf1 (obj [pair "type" (jsonText "tool_use"), pair "id" callId, pair "name" (jsonText "StructuredOutput"), pair "input" reply]))])], obj [pair "type" (jsonText "user"), pair "message" (obj [pair "content" (arrayOf1 (obj [pair "type" (jsonText "tool_result"), pair "tool_use_id" callId, pair "content" (jsonText "Structured output provided successfully")]))])], obj [pair "type" (jsonText "result"), pair "subtype" (jsonText "success"), pair "is_error" (jsonBool false), pair "num_turns" (jsonInt 2), pair "duration_ms" (jsonInt 1000), pair "permission_denials" (jsonArray nil), pair "total_cost_usd" c, pair "structured_output" reply]]
+
+def countLines : Text -> Int := fun (t : Text) => intSub (natToInt (listLen (textSplit "\n" t))) 1
+
+def logLine : Ask -> Seen -> Text := fun (a : Ask) (s : Seen) => linesOf [obj [pair "seen" (jsonInt s), pair "model" (jsonText (first (second a))), pair "prompt" (jsonText (second (second a)))]]
+
+def lineAt : Nat -> Text -> Option Text := fun (n : Nat) (plan : Text) => listGet (textSplit "\n" plan) n
+
+def replyJson : Json := obj [pair "text" (jsonText "x")]
+
+-- The arguments of a tool, the arguments of claude, then the lines of a plan: a reply with a cost and a wait, a crash that writes a file, a crash after a tool, and text that is not JSON.
+def lawFake : Path (Prod (List (Option ToolFiles)) (Prod (List (Option Ask)) (List (Option Order)))) (pair (map toolFilesOf [["--tool", "go", "--log", "l"], ["--log", "l", "--tool", "go"], ["--tool", "go"], ["-p", "x"]]) (pair (map askOf [["-p", "do [job:a-1] now", "--model", "opus"], ["-p", "no mark", "--model", "opus"], ["--model", "opus"]]) (map orderOf ["\{\"reply\":\{\"text\":\"x\"},\"cost\":2,\"waits\":[\"p\",\"q\"]}", "\{\"writes\":[\"s\"]}", "\{\"runs\":[\"t\",\"-x\"]}", "x"]))) (pair [some (pair "go" "l"), some (pair "go" "l"), none, none] (pair [some (pair "a-1" (pair "opus" "do [job:a-1] now")), none, none] [some (pair (some replyJson) (pair (jsonInt 2) (pair nil (pair nil ["p", "q"])))), some (pair none (pair (jsonInt 0) (pair nil (pair ["s"] nil)))), some (pair none (pair (jsonInt 0) (pair ["t", "-x"] (pair nil nil)))), none])) := refl
+
+-- FILE WORK
+
+def idle : Script Unit := scriptPure Unit unit
+
+def onUnit : (A : Type 0) -> Script Unit -> Script A -> Script A := fun (A : Type 0) (a : Script Unit) (b : Script A) => scriptBind Unit A a (fun (_ : Unit) => b)
+
+def onPath : (FsPath -> Script (Result FsErr Unit)) -> FilePath -> Script Unit := fun (f : FsPath -> Script (Result FsErr Unit)) (p : FilePath) => option idle (fun (q : FsPath) => scriptBind (Result FsErr Unit) Unit (f q) (fun (_ : Result FsErr Unit) => idle)) (fsPath (textToBytes p))
+
+def addTo : FilePath -> Text -> Script Unit := fun (p : FilePath) (t : Text) => onPath (fun (q : FsPath) => fsAppend q (textToBytes t)) p
+
+def readText : FilePath -> Script (Option Text) := fun (p : FilePath) => option (scriptPure (Option Text) none) (fun (q : FsPath) => scriptMap (Capped FsErr Bytes) (Option Text) (fun (r : Capped FsErr Bytes) => fold bytesToText none (fun (_ : FsErr) => none) r) (fsRead q 262144)) (fsPath (textToBytes p))
+
+def filesIn : Folder -> Script (List Text) := fun (dir : Folder) => option (scriptPure (List Text) nil) (fun (q : FsPath) => scriptMap (Capped FsErr (List Bytes)) (List Text) (fun (r : Capped FsErr (List Bytes)) => fold (fun (bs : List Bytes) => map (fun (b : Bytes) => orText "" (bytesToText b)) bs) noTexts (fun (_ : FsErr) => noTexts) r) (fsList q 1000)) (fsPath (textToBytes dir))
+
+-- The run folder is beside the start folder of the agent.
+def seenNow : JobName -> Script Seen := fun (n : JobName) => (fun (dir : Folder) => scriptBind (List Text) Seen (filesIn dir) (fun (fs : List Text) => fold (fun (f : Text) (rest : Script Seen) => scriptBind (Option Text) Seen (readText "{dir}/{f}") (fun (t : Option Text) => scriptMap Seen Seen (intAdd (countLines (orText "" t))) rest)) (scriptPure Seen 0) fs)) "../run/starts/{n}"
+
+def say : Text -> Script Unit := fun (t : Text) => scriptBind (Result StdioErr Unit) Unit (writeStdout (textToBytes t)) (fun (_ : Result StdioErr Unit) => idle)
+
+def allThere : List FilePath -> Script Bool := fun (ps : List FilePath) => fold (fun (p : FilePath) (rest : Script Bool) => scriptBind (Option Text) Bool (readText p) (fun (t : Option Text) => option (scriptPure Bool false) (fun (_ : Text) => rest) t)) (scriptPure Bool true) ps
+
+-- 275 looks and at most 55 seconds. True: all files are there.
+def waitFor : List FilePath -> Script Bool := fun (ps : List FilePath) => scriptBind Instant Bool monotonicNow (fun (a : Instant) => fold (fun (rest : Script Bool) => scriptBind Bool Bool (allThere ps) (fun (there : Bool) => boolIf there (scriptPure Bool true) (scriptBind Instant Bool monotonicNow (fun (b : Instant) => boolIf (intLt 55000000000 (natToInt (durationNanos (instantSince b a)))) (scriptPure Bool false) (onUnit Bool (sleepBounded (durationOfNanos 200000000)) rest))))) (scriptPure Bool false) 275)
+
+def endWith : Nat -> Script ExitCode := fun (code : Nat) => scriptPure ExitCode (exitCodeClamp code)
+
+-- It comes back when the tool ended. The tool itself ends after at most 55 s.
+def runTool : Tool -> Script Unit := fun (t : Tool) => option idle (fun (c : CmdSpec) => scriptBind ProcResult Unit (procRun c b"") (fun (_ : ProcResult) => idle)) (cmdSpec (map textToBytes t) (durationOfNanos 60000000000) 4096 4096)
+
+def beTool : ToolFiles -> Script ExitCode := fun (t : ToolFiles) => onUnit ExitCode (addTo (second t) "start\n") (scriptBind Bool ExitCode (waitFor [first t]) (fun (_ : Bool) => onUnit ExitCode (addTo (second t) "end\n") (endWith 0)))
+
+def follow : Ask -> Order -> Script ExitCode := fun (a : Ask) (o : Order) => onUnit ExitCode (say (opening (first (second a)))) (onUnit ExitCode (fold (fun (p : FilePath) (rest : Script Unit) => onUnit Unit (addTo p "fake\n") rest) idle (first (second (second (second o))))) (onUnit ExitCode (runTool (first (second (second o)))) (scriptBind Bool ExitCode (waitFor (second (second (second (second o))))) (fun (there : Bool) => onUnit ExitCode (addTo "fake/{first a}.end" (boolIf there "all\n" "late\n")) (option (endWith 1) (fun (r : Json) => onUnit ExitCode (say (closing (first (second a)) (first (second o)) r)) (endWith 0)) (first o))))))
+
+def start : Ask -> Script ExitCode := fun (a : Ask) => (fun (log : FilePath) => scriptBind (Option Text) ExitCode (readText log) (fun (old : Option Text) => scriptBind Seen ExitCode (seenNow (first a)) (fun (s : Seen) => onUnit ExitCode (addTo log (logLine a s)) (scriptBind (Option Text) ExitCode (readText "plan/{first a}.txt") (fun (plan : Option Text) => option (endWith 9) (follow a) (bind (bind (intToNat (countLines (orText "" old))) (fun (n : Nat) => lineAt n (orText "" plan))) orderOf)))))) "fake/{first a}.log"
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeClamp 130)
+
+def main : Entry := entryOf 67108864 0 (scriptBind (List Bytes) ExitCode argv (fun (bs : List Bytes) => (fun (args : List Text) => option (option (endWith 9) start (askOf args)) beTool (toolFilesOf args)) (map (fun (b : Bytes) => orText "" (bytesToText b)) bs))) onInt

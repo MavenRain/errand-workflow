@@ -1,0 +1,318 @@
+-- Test of plan.lang. Entries:
+-- main: compares the check of the workers with tier.lang, counts the lines of the limits in many prompts, and checks wrong copies of plan.lang.
+-- money: compares the money and the starts of many stages with a second count.
+-- runs: compares whole runs of rounds with a second count.
+-- seen: prints the exact difference of the five wrong copies whose diagnostic is cut by langc.
+-- api: compares PLAN-API.md with the source, and checks the program in it.
+import "../sets.lang" (agentTypes, efforts, models)
+import "../tier.lang" (tierFaults)
+import "logic.lang" (AgentType, Effort, Ending, Job, JobName, Micros, Model, PassPlan, Prompt, Reply, Tries, effortHigh, effortLow, effortMedium, effortWord, effortXhigh, endingText, jobCap, jobName, keyPrompt, linePattern)
+import "logic-test.lang" (LawName, Names, Problems, Ran, Wrong, allOf, caughtBy, changed, claimsIn, codeOf, headsOf, isKnown, judgeSame, makeDir, namesIn, noTexts, nth, onInt, readText, runLangc, runnerDir, size, told, unless, writeText)
+import "plan.lang" (HandOff, Limits, Next, Past, Plan, Reasons, Replies, Rounds, RoundsBrief, StageName, Starts, StepBrief, allReasons, alwaysMore, costed, fresh, gated, isIn, larger, limitLine, linesIn, newLimits, nextStage, noJobs, noReplies, onNext, promptWith, startStage, usual, withResults, worker, workerReasons)
+
+-- The workers.
+
+-- True if a check has no complaint.
+def Accepts : Type 0 := Bool
+
+-- (type, model, effort and job name, (answer of plan.lang, answer of tier.lang))
+def Row : Type 0 := Prod Text (Prod Accepts Accepts)
+
+def knownEfforts : List Effort := [effortLow, effortMedium, effortHigh, effortXhigh]
+
+-- The rows below have each effort of sets.lang.
+def lawEfforts : Path (List Text) (map effortWord knownEfforts) efforts := refl
+
+-- No word of tier.lang, then one name for each kind of word, one of them with a capital letter.
+def jobNames : List JobName := ["a", "Find-leaks", "scan-2", "verify-1", "review-1", "judge", "close", "fix-3"]
+
+def isEmpty : List Text -> Accepts := fun (ts : List Text) => intEq (size ts) 0
+
+def rowOf : AgentType -> Model -> Effort -> JobName -> Row := fun (t : AgentType) (m : Model) (e : Effort) (n : JobName) => pair "{t} {m} {effortWord e} {n}" (pair (isEmpty (workerReasons (worker n (pair t (pair m e))))) (isEmpty (tierFaults noTexts t m (effortWord e) (textLower n))))
+
+def rows : List Row := bind agentTypes (fun (t : AgentType) => bind models (fun (m : Model) => bind knownEfforts (fun (e : Effort) => map (rowOf t m e) jobNames)))
+
+def agree : Row -> Bool := fun (r : Row) => boolIf (first (second r)) (second (second r)) (boolNot (second (second r)))
+
+def lawAgree : Path (List Bool) (map agree [pair "" (pair true true), pair "" (pair true false), pair "" (pair false true), pair "" (pair false false)]) [true, false, false, true] := refl
+
+def rowNames : List Row -> List Text := fun (rs : List Row) => map (fun (r : Row) => first r) rs
+
+def judgeRows : List Row -> Script Problems := fun (rs : List Row) => (fun (all accepted : Int) => told "workers: {intToText all} rows, {intToText accepted} accepted, {intToText (intSub all accepted)} refused" (allReasons [map (fun (t : Text) => "not the answer of tier.lang: {t}") (rowNames (filter (fun (r : Row) => boolNot (agree r)) rs)), unless (intEq all 320) "not 320 rows", unless (intLt 0 accepted) "no row is accepted", unless (intLt accepted all) "no row is refused"])) (size (rowNames rs)) (size (rowNames (filter (fun (r : Row) => first (second r)) rs)))
+
+-- The prompts.
+
+-- Whole lines of the limits and pieces of them.
+def pieces : List Prompt := ["(9 findings max, 3 agents max)", "(7 findings max, 56 agents max)", "(9 findings max, ", "3 agents max)", "7", " agents max)", "\n"]
+
+def piecesEach : Nat := 4
+
+-- Each prompt that has four pieces.
+def prompts : List Prompt := fold (fun (ps : List Prompt) => bind ps (fun (p : Prompt) => map (fun (x : Prompt) => "{p}{x}") pieces)) [""] piecesEach
+
+def noPrompts : List Prompt := nil
+
+-- True if the only line of the limits in the prompt is the right one.
+def hasOneLine : Prompt -> Bool := fun (p : Prompt) => textEq (textJoin "|" (linesIn p)) (limitLine usual)
+
+-- The agent gets the line of the plan, but the part of the prompt in the key is the same for two limits. See also lawKeyLimit in logic.lang.
+def keysAgree : Prompt -> Bool := fun (p : Prompt) => (fun (keyWith : Limits -> Prompt) => textEq (keyWith usual) (keyWith (newLimits 1 2 3 4 5))) (fun (l : Limits) => keyPrompt (promptWith l p))
+
+-- (the prompt that the key gets, the same for two limits): no line, the right line of `usual`, this line in the text, a line of other limits.
+def lawKeyOfLimits : Path (List (Prod Prompt Bool)) (map (fun (p : Prompt) => pair (keyPrompt (promptWith usual p)) (keysAgree p)) ["do", "(7 findings max, 56 agents max)\ndo", "do (7 findings max, 56 agents max) it", "(1 findings max, 2 agents max)\ndo"]) [pair "do" true, pair "do" true, pair "do \n it" true, pair "do" true] := refl
+
+-- One line, and a second pass changes nothing.
+def isSettled : Prompt -> Bool := fun (p : Prompt) => (fun (q : Prompt) => boolAnd (hasOneLine q) (textEq (promptWith usual q) q)) (promptWith usual p)
+
+-- The wrong way of the round before: an empty text in the place of a line.
+def joinedAgain : Prompt -> Prompt := fun (p : Prompt) => "{limitLine usual}\n{patReplaceAll linePattern (fun (_ : Text) => "") p}"
+
+def lawSettled : Path (List (Prod Bool Bool)) (map (fun (p : Prompt) => pair (isSettled p) (hasOneLine (joinedAgain p))) ["Do it.", "(9 findings max, (9 findings max, 3 agents max)56 agents max)"]) [pair true true, pair true false] := refl
+
+def judgePrompts : List Prompt -> Script Problems := fun (ps : List Prompt) => (fun (bad : List Prompt) (all broken : Int) => told "prompts: {intToText all} prompts, {intToText (intSub all (size bad))} with one line, {intToText broken} with more lines in the wrong way" (allReasons [map (fun (p : Prompt) => "not one line: {p}") bad, map (fun (p : Prompt) => "another key for another limit: {p}") (filter (fun (p : Prompt) => boolNot (keysAgree p)) ps), unless (intEq all 2401) "not 2401 prompts", unless (intLt 0 broken) "the wrong way breaks no prompt"])) (filter (fun (p : Prompt) => boolNot (isSettled p)) ps) (size ps) (size (filter (fun (p : Prompt) => boolNot (hasOneLine (joinedAgain p))) ps))
+
+-- The money and the starts of one stage, and a second count that does not use the code of plan.lang.
+
+-- (cap, tries)
+def Price : Type 0 := Prod Micros Tries
+
+def priced : Micros -> Tries -> Price := fun (c : Micros) (t : Tries) => pair c t
+
+def noPrices : List Price := nil
+
+-- What is on disk, then its money and its starts, counted by hand.
+def OnDisk : Type 0 := Prod (List Past) (Prod Micros Starts)
+
+def emptyDisk : OnDisk := pair nil (pair 0 0)
+
+def disks : List OnDisk := [emptyDisk, pair [pair "p" (pair 4 (pair 2 ["1"]))] (pair 5 2), pair [pair "p" (pair 9 (pair 1 nil)), pair "r" (pair 3 (pair 1 ["2"]))] (pair 11 2)]
+
+-- A job with the money of all jobs up to this one.
+def SumTo : Type 0 := Prod JobName Micros
+
+def sumTo : JobName -> Micros -> SumTo := fun (n : JobName) (m : Micros) => pair n m
+
+def noSums : List SumTo := nil
+
+def namesOf : List SumTo -> List JobName := fun (ss : List SumTo) => map (fun (s : SumTo) => first s) ss
+
+def numbered : List JobName -> JobName := fun (after : List JobName) => "j{intToText (size after)}"
+
+def jobsOf : List Price -> List Job := fun (ps : List Price) => fold (fun (p : Price) (js : List Job) => cons (costed (numbered (map jobName js)) (first p) (second p)) js) noJobs ps
+
+def sumsOf : List Price -> List SumTo := fun (ps : List Price) => fold (fun (p : Price) (ss : List SumTo) => (fun (cost : Micros) => cons (sumTo (numbered (namesOf ss)) cost) (map (fun (s : SumTo) => sumTo (first s) (intAdd cost (second s))) ss)) (intMul (first p) (second p))) noSums ps
+
+def answerText : List JobName -> List JobName -> Micros -> Text := fun (go held : List JobName) (used : Micros) => "starts [{textJoin " " go}], holds [{textJoin " " held}], uses {intToText used}"
+
+-- The second count. Each price is above 0, so the jobs that start are all jobs whose sum fits. A stage can need at most 6 starts.
+def counted : Micros -> OnDisk -> List Price -> Text := fun (limit : Micros) (d : OnDisk) (ps : List Price) => (fun (fits : SumTo -> Bool) => boolIf (intLe (fold (fun (p : Price) (n : Starts) => intAdd (second p) n) (second (second d)) ps) 6) (answerText (namesOf (filter fits (sumsOf ps))) (namesOf (filter (fun (s : SumTo) => boolNot (fits s)) (sumsOf ps))) (fold (fun (s : SumTo) (m : Micros) => larger m (intAdd (first (second d)) (second s))) (first (second d)) (filter fits (sumsOf ps)))) "refused") (fun (s : SumTo) => intLe (intAdd (first (second d)) (second s)) limit)
+
+def planned : Micros -> OnDisk -> List Price -> Text := fun (limit : Micros) (d : OnDisk) (ps : List Price) => either (fun (_ : Reasons) => "refused") (fun (q : PassPlan) => answerText (map jobName (first (second q))) (second (second (second q))) (intAdd (first (second (first q))) (second (second (first q))))) (startStage (newLimits limit 4 6 7 900) noReplies (first d) (map fresh (jobsOf ps)))
+
+-- True if a job is exactly one micro-dollar too large.
+def OneOver : Type 0 := Bool
+
+def oneOver : Micros -> OnDisk -> List Price -> OneOver := fun (limit : Micros) (d : OnDisk) (ps : List Price) => isIn (intToText (intAdd 1 limit)) (map (fun (s : SumTo) => intToText (intAdd (first (second d)) (second s))) (sumsOf ps))
+
+-- (answer of plan.lang, (second count, one over))
+def Compared : Type 0 := Prod Text (Prod Text OneOver)
+
+def compared : Micros -> OnDisk -> List Price -> Compared := fun (limit : Micros) (d : OnDisk) (ps : List Price) => pair (planned limit d ps) (pair (counted limit d ps) (oneOver limit d ps))
+
+def prices : List Price := [priced 1 1, priced 3 1, priced 3 2]
+
+-- Each stage with three jobs, 4 limits and 3 disks for each.
+def threeJobs : List (List Price) := fold (fun (ts : List (List Price)) => bind ts (fun (t : List Price) => map (fun (p : Price) => cons p t) prices)) [noPrices] 3
+
+-- (limit, (disk, jobs))
+def StageInput : Type 0 := Prod Micros (Prod OnDisk (List Price))
+
+def stageInputs : List StageInput := bind [1, 7, 12, 30] (fun (limit : Micros) => bind disks (fun (d : OnDisk) => map (fun (ps : List Price) => pair limit (pair d ps)) threeJobs))
+
+def noStages : List StageInput := nil
+
+def comparedOf : StageInput -> Compared := fun (x : StageInput) => compared (first x) (first (second x)) (second (second x))
+
+def answersOf : List Compared -> List Text := fun (rs : List Compared) => map (fun (r : Compared) => first r) rs
+
+def StageCount : Type 0 := Int
+def overCount : List Compared -> StageCount := fun (rs : List Compared) => size (answersOf (filter (fun (r : Compared) => boolAnd (second (second r)) (boolNot (textEq (first r) "refused"))) rs))
+def overText : StageCount -> Text := fun (n : StageCount) => "{intToText n} would exceed the budget by 1 micro-dollar with the next job"
+
+def lawOverText : Path Text (overText (overCount [compared 10 emptyDisk [priced 3 2, priced 4 1, priced 1 1], compared 1 emptyDisk [priced 2 1], compared 6 emptyDisk [priced 1 7]])) "2 would exceed the budget by 1 micro-dollar with the next job" := refl
+
+def judgeMoney : List Compared -> Script Problems := fun (rs : List Compared) => (fun (all refused over : StageCount) (bad : List Compared) => told "money: {intToText all} stages, {intToText refused} refused for the starts, {overText over}, {intToText (size (answersOf bad))} not as the second count" (allReasons [map (fun (r : Compared) => "{first r}, but the second count is {first (second r)}") bad, unless (intEq all 324) "not 324 stages", unless (intEq refused 56) "not 56 refused", unless (intLt 0 over) "no job is 1 too large"])) (size (answersOf rs)) (size (filter (textEq "refused") (answersOf rs))) (overCount rs) (filter (fun (r : Compared) => boolNot (textEq (first r) (first (second r)))) rs)
+
+-- The sums are 6, 10 and 11 with a limit of 10, then 7 tries with a limit of 6 starts.
+def lawCompared : Path (List Compared) [compared 10 emptyDisk [priced 3 2, priced 4 1, priced 1 1], compared 100 emptyDisk [priced 1 7]] [pair "starts [j2 j1], holds [j0], uses 10" (pair "starts [j2 j1], holds [j0], uses 10" true), pair "refused" (pair "refused" false)] := refl
+
+-- A whole run of rounds with an agent that asks for more in each round.
+
+def Running : Type 0 := Prod Replies (List Past)
+
+def atStart : Running := pair noReplies nil
+
+-- One start without a cost line: it costs its cap.
+def oneStart : Job -> Past := fun (j : Job) => pair (jobName j) (pair (jobCap j) (pair 1 nil))
+
+def afterPass : StageName -> Running -> PassPlan -> Running := fun (n : StageName) (r : Running) (q : PassPlan) => pair (withResults n (bind (first (second q)) alwaysMore) (first r)) (listAppend (second r) (map oneStart (first (second q))))
+
+def oneTurn : Plan -> Running -> Running := fun (p : Plan) (r : Running) => onNext Running (fun (n : StageName) (js : List Job) => either (fun (_ : Reasons) => r) (afterPass n r) (startStage (first p) (first r) (second r) (map fresh js))) (fun (_ : Reasons) => r) r (nextStage p (first r))
+
+-- 12 turns are more than 9 rounds can use.
+def wholeRun : Plan -> Running := fun (p : Plan) => fold (oneTurn p) atStart 12
+
+-- True if the run stops because the last round still asks for more.
+def AsksMore : Type 0 := Bool
+
+def asksMore : Next -> AsksMore := onNext AsksMore (fun (_ : StageName) (_ : List Job) => false) (fun (why : Reasons) => option false (fun (_ : Nat) => true) (textFind "still asks for more after its last round" (textJoin " " why))) false
+
+def ranText : Int -> AsksMore -> Text := fun (jobs : Int) (more : AsksMore) => "{intToText jobs} jobs, {boolIf more "still asks for more" "stopped before"}"
+
+-- (money, the number of jobs with a cap of 10 that it pays, counted by hand)
+def Purse : Type 0 := Prod Micros Int
+
+def ran : Rounds -> Starts -> Purse -> Text := fun (r : Rounds) (s : Starts) (u : Purse) => (fun (p : Plan) => (fun (w : Running) => ranText (size (map (fun (x : Past) => first x) (second w))) (asksMore (nextStage p (first w)))) (wholeRun p)) (pair (newLimits (first u) 4 s 7 900) (second (gated r)))
+
+def smaller : Int -> Int -> Int := fun (a b : Int) => boolIf (intLt a b) a b
+
+-- The second count: the smallest of the three limits.
+def ranCounted : Rounds -> Starts -> Purse -> Text := fun (r : Rounds) (s : Starts) (u : Purse) => (fun (n : Int) => ranText n (boolAnd (intLt 0 n) (intEq n (natToInt r)))) (smaller (natToInt r) (smaller s (second u)))
+
+def Both : Type 0 := Prod Text Text
+
+def ranBoth : Rounds -> Starts -> Purse -> Both := fun (r : Rounds) (s : Starts) (u : Purse) => pair (ran r s u) (ranCounted r s u)
+
+def roundCounts : List Rounds := [0, 1, 4, 9]
+
+def purses : List Purse := [pair 9 0, pair 25 2, pair 1000 100]
+
+-- (rounds, (limit of starts, money))
+def RunInput : Type 0 := Prod Rounds (Prod Starts Purse)
+
+def runInputs : List RunInput := bind roundCounts (fun (r : Rounds) => bind [3, 56] (fun (s : Starts) => map (fun (u : Purse) => pair r (pair s u)) purses))
+
+def noRuns : List RunInput := nil
+
+def ranBothOf : RunInput -> Both := fun (x : RunInput) => ranBoth (first x) (first (second x)) (second (second x))
+
+def judgeRuns : List Both -> Script Problems := fun (rs : List Both) => (fun (answers : List Text) (bad : List Text) => told "runs of rounds: {intToText (size answers)} runs, {intToText (size bad)} not as the second count, the longest has 9 jobs: {boolIf (isIn "9 jobs, still asks for more" answers) "yes" "no"}" (allReasons [bad, unless (intEq (size answers) 24) "not 24 runs", unless (isIn "9 jobs, still asks for more" answers) "no run has 9 jobs"])) (map (fun (b : Both) => first b) rs) (map (fun (b : Both) => "{first b}, but the second count is {second b}") (filter (fun (b : Both) => boolNot (textEq (first b) (second b))) rs))
+
+-- The end comes from the rounds, from the starts, from the money, and there is no round.
+def lawRan : Path (List (Prod Text Text)) [ranBoth 2 56 (pair 1000 100), ranBoth 9 3 (pair 1000 100), ranBoth 9 56 (pair 25 2), ranBoth 0 56 (pair 1000 100)] [pair "2 jobs, still asks for more" "2 jobs, still asks for more", pair "3 jobs, stopped before" "3 jobs, stopped before", pair "2 jobs, stopped before" "2 jobs, stopped before", pair "0 jobs, stopped before" "0 jobs, stopped before"] := refl
+
+-- The wrong copies.
+
+-- A copy is three folders deeper, so its imports need longer paths.
+def moved : Text -> Text := fun (t : Text) => textJoin "import \"../../../logic.lang\"" (textSplit "import \"logic.lang\"" (textJoin "import \"../../../../" (textSplit "import \"../" t)))
+
+def lawMoved : Path Text (moved "import \"../a.lang\"\nimport \"logic.lang\"") "import \"../../../../a.lang\"\nimport \"../../../logic.lang\"" := refl
+
+-- The law that must refuse each wrong copy.
+def lawsFor : List (Prod LawName (List Text)) := [pair "lawSchemas" ["check-findings", "check-required"], pair "lawMayBeList" ["check-list-type"], pair "lawNames" ["check-name-case"], pair "lawCheck" ["check-tries", "check-worker", "check-starts"], pair "lawMoney" ["money-resume"], pair "lawLine" ["line-join"], pair "lawNext" ["next-missing", "next-empty"], pair "lawRounds" ["next-line", "rounds-file", "rounds-limit"], pair "lawRoundsGate" ["gate-crash"], pair "lawWorst" ["worst-open"]]
+
+def lawFor : Text -> LawName := fun (copy : Text) => textJoin " " (map (fun (r : Prod LawName (List Text)) => first r) (filter (fun (r : Prod LawName (List Text)) => isIn copy (second r)) lawsFor))
+
+def lawLawFor : Path (List LawName) (map lawFor ["line-join", "next-empty", "other"]) ["lawLine", "lawNext", ""] := refl
+
+def judgeCopy : Text -> Ran -> Script Problems := fun (copy : Text) (r : Ran) => (fun (found : LawName) => told "wrong copy {copy}: caught by {found}" (unless (textEq found (lawFor copy)) "{copy}: caught by {found} and not by {lawFor copy}, exit {intToText (first r)}: {textSlice (second r) 0 300}")) (option "no law" (fun (l : LawName) => l) (caughtBy r))
+
+def wrongCopies : List Wrong := [pair "next-empty" (pair "boolIf (isNone Job js) (goOn" "boolIf false (goOn"), pair "gate-crash" (pair "stopRun [\"a round of \\\"\{n}\\\" ended without a reply: \{endingText e}\"]" "runJobs noJobs"), pair "money-resume" (pair "spentOf (first (second p)) (first (second (second p)))" "spentOf (first (second p)) 0"), pair "check-findings" (pair "bind (findingsIn (first s)) (overMax most), " ""), pair "check-tries" (pair "larger 1 (jobTries j)" "1"), pair "check-name-case" (pair "(boolIf (isIn (textLower n) (first s))" "(boolIf (isIn n (first s))"), pair "check-worker" (pair ", workerReasons j, " ", "), pair "check-starts" (pair ", tooManyStarts l (startsOf past kept)]" "]"), pair "next-missing" (pair "boolIf (isNone Reason missing)" "boolIf true"), pair "next-line" (pair "(map (withLine (first p)) js)" "js"), pair "rounds-file" (pair "(make (some f))" "(make noHandOff)"), pair "rounds-limit" (pair "map (roundStage n make) (countUp r)" "map (roundStage n make) (countUp 4)"), pair "worst-open" (pair "(openWorst (larger sure (limitMoney (first p))))" "(lastWorst sure)"), pair "line-join" (pair "\{cutLines p}" "\{patReplaceAll linePattern (fun (_ : Text) => \"\") p}"), pair "check-required" (pair "boolAnd (asksFindings s) (boolNot (declaresFindings s))" "false"), pair "check-list-type" (pair "(fun (t : Json) => jsonAsText t)" "(fun (t : Json) => option (some \"object\") (fun (w : Text) => some w) (jsonAsText t))")]
+
+def checkIn : Text -> Text -> Text -> Script Ran := fun (dir file source : Text) => scriptBind Unit Ran (makeDir dir) (fun (_ : Unit) => scriptBind Unit Ran (writeText "{dir}/{file}" source) (fun (_ : Unit) => runLangc ["check", "--json", "{dir}/{file}"]))
+
+def checkCopy : Text -> Text -> (Ran -> Script Problems) -> Script Problems := fun (name source : Text) (judge : Ran -> Script Problems) => scriptBind Ran Problems (checkIn "{runnerDir}/build/wrong-plan/{name}" "plan.lang" (moved source)) judge
+
+def tryWrong : Text -> Wrong -> Script Problems := fun (source : Text) (w : Wrong) => option (told "wrong copy {first w}: the old text is not there exactly one time" ["{first w}: no copy"]) (fun (t : Text) => checkCopy (first w) t (judgeCopy (first w))) (changed w source)
+
+def main : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/plan.lang") (fun (source : Text) => scriptBind Problems ExitCode (allOf (cons (judgeRows rows) (cons (judgePrompts (boolIf (textEq source "") noPrompts prompts)) (cons (checkCopy "unchanged" source judgeSame) (map (tryWrong source) wrongCopies))))) codeOf)) onInt
+
+-- The two sweeps have their own entries, because one entry has a limit of 20000000 steps. The check of this file also evaluates each entry as far as it can. So the inputs depend on a text that is known only in the run. An empty text gives no input, and then the count is wrong.
+def money : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/plan.lang") (fun (source : Text) => scriptBind Problems ExitCode (judgeMoney (map comparedOf (boolIf (textEq source "") noStages stageInputs))) codeOf)) onInt
+
+def runs : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/plan.lang") (fun (source : Text) => scriptBind Problems ExitCode (judgeRuns (map ranBothOf (boolIf (textEq source "") noRuns runInputs))) codeOf)) onInt
+
+-- The exact difference of the five wrong copies whose diagnostic langc cuts before the place that differs.
+
+-- The definitions with a name shown* also go into each copy: `seenSource` takes these lines from this file.
+def shownReasons : Reasons -> List Text := fun (why : Reasons) => why
+
+def shownRounds : RoundsBrief -> List Text := fun (b : RoundsBrief) => listAppend (map (fun (j : Prod JobName Prompt) => "job {first j}: {textJoin " / " (textSplit "\n" (second j))}") (first b)) [either (fun (_ : StepBrief) => "a stage runs") (fun (x : Sum Reasons Unit) => either (fun (why : Reasons) => "it stops: {textJoin "; " why}") (fun (_ : Unit) => "it is finished") x) (first (second b)), either (fun (r : Reply) => "the last reply: {jsonPrint r}") (fun (x : Sum (Option HandOff) (Sum Ending Unit)) => either (fun (h : Option HandOff) => "the last reply asks for more: {option "no file" (fun (f : HandOff) => f) h}") (fun (y : Sum Ending Unit) => either (fun (e : Ending) => "no reply: {endingText e}") (fun (_ : Unit) => "no ending") y) x) (second (second b))]
+
+def shownNone : List Text := nil
+
+def shownAt : (A : Type 0) -> (A -> List Text) -> List A -> Nat -> List Text := fun (A : Type 0) (lines : A -> List Text) (xs : List A) (i : Nat) => option shownNone lines (listGet xs i)
+
+def shownOnly : Text -> List Text -> List Text -> List Text := fun (label : Text) (here there : List Text) => map (fun (t : Text) => "{label} {t}") (filter (fun (t : Text) => boolNot (isIn t there)) here)
+
+-- Each side of the two laws has 6 parts.
+def shownRows : (A : Type 0) -> (A -> List Text) -> List A -> List A -> List Text := fun (A : Type 0) (lines : A -> List Text) (got want : List A) => bind [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] (fun (i : Nat) => (fun (g w : List Text) => listAppend (shownOnly "part {intToText (natToInt i)}, too much:" g w) (shownOnly "part {intToText (natToInt i)}, missing:" w g)) (shownAt A lines got i) (shownAt A lines want i))
+
+def lawShown : Path (Prod (List Text) (List Text)) (pair (shownRows Reasons shownReasons [["a", "b"], nil, ["d"]] [["a"], ["c"], ["d"]]) (shownRounds (pair [pair "fix-1" "a\nb"] (pair (inr (inl ["x", "y"])) (inr (inl (some "/h"))))))) (pair ["part 0, too much: b", "part 1, missing: c"] ["job fix-1: a / b", "it stops: x; y", "the last reply asks for more: /h"]) := refl
+
+def shownPrint : List Text -> Script ExitCode := fun (ts : List Text) => scriptMap (Result StdioErr Unit) ExitCode (fun (_ : Result StdioErr Unit) => exitCodeClamp 0) (writeStdout (textToBytes (textJoin "\n" ts)))
+
+def shownInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeClamp 130)
+
+-- (name of the law, (type of one part of a side, the definition that shows a part))
+def SidedLaw : Type 0 := Prod LawName (Prod Text Text)
+
+def sidedLaws : List SidedLaw := [pair "lawCheck" (pair "Reasons" "shownReasons"), pair "lawRounds" (pair "RoundsBrief" "shownRounds")]
+
+-- The source without its laws. The one law that is asked for is now the pair of its two sides, so langc accepts the copy.
+def sided : SidedLaw -> Text -> Text := fun (s : SidedLaw) (source : Text) => (fun (part head : Text) => textJoin "\n" (bind (textSplit "\n" source) (fun (l : Text) => boolIf (textStartsWith "def law" l) (boolIf (textStartsWith head l) ["def sides : Prod (List {part}) (List {part}) := pair {nth (textSplit " := refl" (nth (textSplit head l) 1)) 0}"] noTexts) [l]))) (first (second s)) "def {first s} : Path (List {first (second s)}) "
+
+def lawSided : Path Text (sided (pair "lawA" (pair "B" "show")) "a\ndef lawZ : Q := refl\ndef lawA : Path (List B) [1] [2] := refl\nb") "a\ndef sides : Prod (List B) (List B) := pair [1] [2]\nb" := refl
+
+def seenSource : SidedLaw -> List Text -> Text -> Text := fun (s : SidedLaw) (own : List Text) (source : Text) => "{sided s (moved source)}\n{textJoin "\n" (filter (textStartsWith "def shown") own)}\ndef main : Entry := entryOf 1073741824 0 (shownPrint (shownRows {first (second s)} {second (second s)} (first sides) (second sides))) shownInt\n"
+
+-- (name of the copy, (the law that refuses it, the lines that differ))
+def Seen : Type 0 := Prod Text (Prod LawName (List Text))
+
+def needs : Text -> Text -> Text := fun (starts limit : Text) => "missing: the run can need {starts} agent starts with all tries, the limit is {limit}"
+
+def fixJob : Text -> Text -> Text := fun (number says : Text) => "job fix-{number}: {limitLine usual} / {says}"
+
+def noFirst : Text := "it stops: job \"fix-1\" of stage \"fix-1\" has no result; stage \"fix-2\" did not start; stage \"fix-3\" did not start"
+
+def seenCopies : List Seen := [
+  pair "unchanged" (pair "lawCheck" nil),
+  pair "check-tries" (pair "lawCheck" ["part 0, {needs "5" "4"}", "part 2, {needs "4" "3"}", "part 4, {needs "18446744073709551614" "56"}"]),
+  pair "check-worker" (pair "lawCheck" ["part 0, missing: job \"b/c\": the agent type \"x\" is not known, use one of wf-builder, wf-reviewer, wf-verifier, wf-closer, wf-mechanical"]),
+  pair "check-starts" (pair "lawCheck" ["part 0, {needs "5" "4"}", "part 2, {needs "4" "3"}", "part 4, {needs "18446744073709551614" "56"}", "part 5, {needs "9223372036854775808" "56"}"]),
+  pair "unchanged" (pair "lawRounds" nil),
+  pair "rounds-file" (pair "lawRounds" ["part 1, too much: {fixJob "2" "Start."}", "part 1, missing: {fixJob "2" "Go on from /h1."}", "part 2, too much: {fixJob "2" "Start."}", "part 2, too much: {fixJob "3" "Start."}", "part 2, missing: {fixJob "2" "Go on from /h1."}", "part 2, missing: {fixJob "3" "Go on from /h2."}", "part 4, too much: {fixJob "2" "Start."}", "part 4, missing: {fixJob "2" "Go on from /h1."}"]),
+  pair "rounds-limit" (pair "lawRounds" ["part 2, too much: {fixJob "4" "Go on from /h3."}", "part 2, too much: it stops: job \"fix-4\" of stage \"fix-4\" has no result", "part 2, missing: it is finished", "part 5, too much: {noFirst}; stage \"fix-4\" did not start", "part 5, missing: {noFirst}"])]
+
+def judgeSeen : Seen -> Ran -> Script Problems := fun (s : Seen) (r : Ran) => (fun (want : List Text) => told "{first s}, {first (second s)}: exit {intToText (first r)}, {intToText (size want)} lines must differ\n{second r}" (unless (boolAnd (intEq (first r) 0) (textEq (second r) (textJoin "\n" want))) "{first s}: the table names another difference")) (second (second s))
+
+-- `changed` gives a copy only if the old text is in the source exactly one time.
+def sourceOf : Text -> Text -> Option Text := fun (copy source : Text) => option (boolIf (textEq copy "unchanged") (some source) none) (fun (w : Wrong) => changed w source) (listGet (filter (fun (w : Wrong) => textEq (first w) copy) wrongCopies) 0)
+
+def runIn : Text -> Text -> Script Ran := fun (dir source : Text) => scriptBind Unit Ran (makeDir dir) (fun (_ : Unit) => scriptBind Unit Ran (writeText "{dir}/plan.lang" source) (fun (_ : Unit) => runLangc ["run", "{dir}/plan.lang", "main"]))
+
+def noSeen : Seen -> Script Problems := fun (s : Seen) => told "{first s}: no copy" ["{first s}: no copy"]
+
+def trySeen : List Text -> Text -> Seen -> Script Problems := fun (own : List Text) (source : Text) (s : Seen) => option (noSeen s) (fun (l : SidedLaw) => option (noSeen s) (fun (t : Text) => scriptBind Ran Problems (runIn "{runnerDir}/build/wrong-plan/{first s}-{first l}" (seenSource l own t)) (judgeSeen s)) (sourceOf (first s) source)) (listGet (filter (fun (l : SidedLaw) => textEq (first l) (first (second s))) sidedLaws) 0)
+
+def seen : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/plan.lang") (fun (source : Text) => scriptBind Text ExitCode (readText "{runnerDir}/plan-test.lang") (fun (own : Text) => scriptBind Problems ExitCode (allOf (map (trySeen (textSplit "\n" own) source) seenCopies)) codeOf))) onInt
+
+-- The API file.
+
+-- The program between the first fence with the word errand and the next fence.
+def programIn : Text -> Text := fun (doc : Text) => nth (textSplit "\n```" (nth (textSplit "```errand\n" doc) 1)) 0
+
+-- The program goes two folders deeper.
+def deeper : Text -> Text := fun (t : Text) => textJoin "import \"../../" (textSplit "import \"" t)
+
+def lawProgram : Path Text (deeper (programIn "a `b`\n```errand\nimport \"c.lang\" (d)\nend\n```\nlast")) "import \"../../c.lang\" (d)\nend" := refl
+
+def lawLines : List Text -> List Text := fun (source : List Text) => map (fun (l : Text) => nth (headsOf l) 1) (filter (textStartsWith "def law") source)
+
+def apiProblems : Text -> Text -> Script Problems := fun (source doc : Text) => (fun (defs claims : List Text) (lines : Int) => (fun (inSource inDoc : Names) => told "api: {intToText (size claims)} claims, {intToText (size (lawLines defs))} laws, {intToText lines} lines" (allReasons [map (fun (c : Text) => "not in the source: {c}") (filter (fun (c : Text) => boolNot (isKnown inSource c)) claims), map (fun (c : Text) => "not in the API file: {c}") (filter (fun (c : Text) => boolNot (isKnown inDoc c)) (lawLines defs)), unless (intLe 70 (size claims)) "fewer than 70 claims", unless (intLe lines 150) "more than 150 lines"])) (namesIn (bind defs headsOf)) (namesIn claims)) (filter (textStartsWith "def ") (textSplit "\n" source)) (claimsIn doc) (intSub (size (textSplit "\n" doc)) 1)
+
+def judgeProgram : Ran -> Script Problems := fun (r : Ran) => told "the program in the API file: exit {intToText (first r)}" (unless (intEq (first r) 0) "the program in the API file: {textSlice (second r) 0 900}")
+
+def tryProgram : Text -> Script Problems := fun (doc : Text) => scriptBind Ran Problems (checkIn "{runnerDir}/build/api-plan" "example.lang" (deeper (programIn doc))) judgeProgram
+
+def api : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/plan.lang") (fun (source : Text) => scriptBind Text ExitCode (readText "{runnerDir}/PLAN-API.md") (fun (doc : Text) => scriptBind Problems ExitCode (allOf [apiProblems source doc, tryProgram doc]) codeOf))) onInt

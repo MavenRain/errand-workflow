@@ -1,0 +1,808 @@
+-- The stop of a run: find the processes of one run by their start folder and end them.
+-- A run is known by its folder. No process number is kept in a file.
+-- Limit: a child that claude or one of its tools starts after the last look that shows its parent, while this parent ends, can stay alive.
+-- Limit: an ancestor of the stop that lsof never shows cuts the chain, so an ancestor above it can get a signal.
+-- Limit: if main, the guard and the stop are all killed with SIGKILL, start the entry `stop` by hand.
+-- Limit: the memory of one process is enough for 200 looks beside 1500 other processes. The 5 passes of a stop need fewer. A guard that waits longer for a process that does not end can stop with exit 125, and its mark stays.
+-- Limit: a process of the run ends and another process gets its number. If one look misses this process but shows a new child of it, the child can get a signal.
+-- Limit: the number of an ended agent, of xargs or of a `one` is used again, and the look cannot read the folder of the new process. If the name is also the same and the parent is the same or launchd, the new process can get a signal, and below an agent its children too.
+-- Limit: on a very busy machine the 4.5 s after Ctrl-C can end before the stop has its own process group. Then only the guard ends the agents.
+-- A tool that becomes another program (`exec`) while its claude ends gets no more signal by its number, and its children get none. All of them are reported as left, never as gone.
+-- The number of an ended agent that shows another folder gets no signal, and its children get none. All of them are reported as left, never as gone.
+-- If the look of this change misses a claude of the ended agent, the claude is judged as before when it comes back with launchd as parent. A tool below it gets no signal until this claude comes back, and is reported as left.
+-- The number of xargs or of a `one` that shows another folder gets no signal and is not reported: this process of the pool is gone.
+
+-- A number of a process: always above 1. A parent `none` is launchd (number 1).
+def Pid : Type 0 := Int
+def Parent : Type 0 := Option Pid
+def Kin : Type 0 := Prod Pid Parent
+def ProcName : Type 0 := Text
+def Folder : Type 0 := Text
+-- Where a process started. `none`: lsof shows no folder that can be read.
+def Place : Type 0 := Option Folder
+-- Number, then group and parent, then name and start folder.
+def Row : Type 0 := Prod Pid (Prod Kin (Prod ProcName Place))
+def Table : Type 0 := List Row
+-- The rows of the run from the pass before. They are looked for again by number, name and parent.
+def Carried : Type 0 := Table
+def Pids : Type 0 := Map Int Unit
+-- The numbers of the spared processes, then the numbers that the last good look did not show, then the numbers in doubt.
+-- In doubt: a number of the run that can belong to another process now, because its name is new. And each child of such a process.
+def Marks : Type 0 := Prod Pids (Prod Pids Pids)
+-- What the stop remembers from look to look: the rows of the run, all other rows of the look, and the marks.
+def Owed : Type 0 := Prod Carried (Prod Table Marks)
+-- The real path of the folder of a run.
+def RunDir : Type 0 := Text
+def JobName : Type 0 := Text
+def SignalName : Type 0 := Text
+def Phase : Type 0 := Prod SignalName (List Pid)
+-- The steps of a pass, the spared processes of the run, and the tree for the next pass.
+def Plan : Type 0 := Prod (List Phase) (Prod (List Pid) Owed)
+-- A table and the plan that was made from it.
+def Stand : Type 0 := Prod Table Plan
+-- What a wait does after a look: look again, give up without a table, or go on with a table.
+def Wait : Type 0 := Option (Option Table)
+-- The newest stand of a wait, and what the wait does next.
+def Waited : Type 0 := Prod Stand Wait
+-- The numbers that are left after a stop. `none`: no table was read, so nothing is known.
+def Left : Type 0 := Option (List Pid)
+def Pass : Type 0 := Prod Left Owed
+-- What the guard does after a look: look again, end, or stop the run.
+def Choice : Type 0 := Option (Option Unit)
+-- How many full looks one after the other said `stopping`.
+def Doubts : Type 0 := Int
+-- What the guard does now, and the count for its next look.
+def Weighed : Type 0 := Prod Choice Doubts
+-- What the guard does after a full look: look again with this count, or end with this exit code.
+def Vigil : Type 0 := Sum Doubts Nat
+-- The numbers of guard0, main and xargs.
+def Watch : Type 0 := Prod Pid (Prod Pid Pid)
+-- The run, and the folder in which only the looks of this process start.
+def Spot : Type 0 := Prod RunDir Folder
+-- What the guard does after a round: one more round with these rows, or end with this exit code.
+def Round : Type 0 := Sum Owed Nat
+def Argv : Type 0 := List Text
+def Reason : Type 0 := Text
+-- The name of a file in RUNDIR/guard. A stop or a guard makes it before its first signal, and removes it when it sees that nothing is left.
+def MarkName : Type 0 := Text
+-- What the stop by hand says, and its exit code.
+def Verdict : Type 0 := Prod Text Nat
+-- The arguments of xargs and the text of its input.
+def PoolPlan : Type 0 := Prod Argv Text
+def Seconds : Type 0 := Int
+-- The arguments of an agent and the time limit of the agent itself.
+def JobPlan : Type 0 := Prod Argv Seconds
+
+-- PURE PART
+
+def lazyIf : (A : Type 0) -> Bool -> (Unit -> A) -> (Unit -> A) -> A := fun (A : Type 0) (c : Bool) (yes no : Unit -> A) => boolIf c yes no unit
+
+-- An entry gives memory back only at the end of a fold. So a long pure step is a fold with one step: only its result stays. `a` is not used.
+def lean : (A : Type 0) -> (Unit -> A) -> A -> A := fun (A : Type 0) (f : Unit -> A) (a : A) => fold (fun (_ : Unit) (_ : A) => f unit) a [unit]
+
+def sameNat : Nat -> Nat -> Bool := fun (a b : Nat) => intEq (natToInt a) (natToInt b)
+
+def isIn : Pids -> Pid -> Bool := fun (m : Pids) (p : Pid) => option false (fun (_ : Unit) => true) (mapLookup m p)
+
+def addTo : Pids -> List Pid -> Pids := fun (start : Pids) (ps : List Pid) => fold (fun (p : Pid) (m : Pids) => mapInsert m p unit) start ps
+
+def setOf : List Pid -> Pids := fun (ps : List Pid) => addTo mapEmpty ps
+
+-- 4294967295 would be -1 for the system, and -1 means every process. So the size has a limit.
+def pidOf : Text -> Option Pid := fun (t : Text) => bind (textToInt t) (fun (n : Int) => boolIf (boolAnd (textEq (intToText n) t) (boolAnd (intLt 1 n) (intLe n 2147483647))) (some n) none)
+
+def parentOf : Text -> Option Parent := fun (t : Text) => boolIf (textEq t "1") (some none) (map (fun (p : Pid) => some p) (pidOf t))
+
+def after : Text -> Text -> Option Text := fun (mark line : Text) => boolIf (textEq (textSlice line 0 1) mark) (some (textSlice line 1 (textLen line))) none
+
+def lineAt : List Text -> Nat -> Text := fun (ls : List Text) (n : Nat) => option "" (fun (t : Text) => t) (listGet ls n)
+
+def folderOf : Text -> Option Folder := fun (line : Text) => bind (after "n" line) (fun (f : Text) => boolIf (textStartsWith "/" f) (some f) none)
+
+-- The folder needs exactly six lines: number, group, parent, name, `fcwd`, folder.
+def placeOf : List Text -> Place := fun (ls : List Text) => boolIf (boolAnd (sameNat (listLen ls) 6) (textEq (lineAt ls 4) "fcwd")) (folderOf (lineAt ls 5)) none
+
+-- A row with good numbers and a whole name stays also without a folder, for the chain of the parents. A line `!` after the name shows that the name is cut.
+def rowOf : List Text -> Option Row := fun (ls : List Text) => boolIf (textEq (lineAt ls 4) "!") none (bind (pidOf (lineAt ls 0)) (fun (p : Pid) => bind (bind (after "g" (lineAt ls 1)) pidOf) (fun (g : Pid) => bind (bind (after "R" (lineAt ls 2)) parentOf) (fun (r : Parent) => map (fun (c : ProcName) => pair p (pair (pair g r) (pair c (placeOf ls)))) (after "c" (lineAt ls 3))))))
+
+-- The text after the last line break makes a cut last process have a wrong number of lines.
+def tableText : Text -> Table := fun (t : Text) => bind (textSplit "\np" "\n{t}{boolIf (textEndsWith "\n" t) "p" "\n!"}") (fun (c : Text) => option nil (fun (r : Row) => cons r nil) (rowOf (textSplit "\n" c)))
+
+def tableOf : Bytes -> Table := fun (b : Bytes) => option nil tableText (bytesToText b)
+
+def parentIn : Row -> Parent := fun (r : Row) => second (first (second r))
+
+def groupIn : Row -> Pid := fun (r : Row) => first (first (second r))
+
+def nameIn : Row -> ProcName := fun (r : Row) => first (second (second r))
+
+def placeIn : Row -> Place := fun (r : Row) => second (second (second r))
+
+def isAt : (Folder -> Bool) -> Row -> Bool := fun (f : Folder -> Bool) (r : Row) => option false f (placeIn r)
+
+def jobLetters : List Text := textSplit " " "a b c d e f g h i j k l m n o p q r s t u v w x y z A B C D E F G H I J K L M N O P Q R S T U V W X Y Z 0 1 2 3 4 5 6 7 8 9 . _ -"
+
+def pathLetters : List Text := listAppend jobLetters (textSplit "|" " |!|\"|#|$|%|&|'|(|)|+|,|:|;|=|@|[|]|^|~|/")
+
+def onlyOf : List Text -> Text -> Bool := fun (cs : List Text) (t : Text) => textEq "" (fold (fun (c rest : Text) => textJoin "" (textSplit c rest)) t cs)
+
+def isDots : Text -> Bool := fun (t : Text) => boolOr (textEq t "") (boolOr (textEq t ".") (textEq t ".."))
+
+def goodJob : Text -> Bool := fun (t : Text) => boolAnd (onlyOf jobLetters t) (boolNot (boolOr (isDots t) (textStartsWith "-" t)))
+
+-- lsof writes a letter outside ASCII and a backslash in another form, so such a folder is refused.
+def goodRun : Text -> Bool := fun (t : Text) => boolAnd (textStartsWith "/" t) (boolAnd (onlyOf pathLetters t) (sameNat (listLen (filter isDots (textSplit "/" t))) 1))
+
+def realOf : Text -> Option RunDir := fun (out : Text) => (fun (ls : List Text) => boolIf (boolAnd (sameNat (listLen ls) 2) (boolAnd (textEq "" (lineAt ls 1)) (goodRun (lineAt ls 0)))) (some (lineAt ls 0)) none) (textSplit "\n" out)
+
+def jobOf : RunDir -> Folder -> Option JobName := fun (run : RunDir) (f : Folder) => (fun (top : Text) => (fun (j : Text) => boolIf (boolAnd (textStartsWith top f) (goodJob j)) (some j) none) (textSlice f (textLen top) (textLen f))) "{run}/live/"
+
+def isAgent : RunDir -> Row -> Bool := fun (run : RunDir) (r : Row) => isAt (fun (f : Folder) => option false (fun (_ : JobName) => true) (jobOf run f)) r
+
+def inGuard : RunDir -> Row -> Bool := fun (run : RunDir) (r : Row) => isAt (textEq "{run}/guard") r
+
+def pidsOf : Table -> List Pid := fun (t : Table) => map (fun (r : Row) => first r) t
+
+def childOf : Pids -> Row -> Bool := fun (m : Pids) (r : Row) => option false (isIn m) (parentIn r)
+
+-- One round over the table: the set grows down to the children, or up to the parents.
+def goDown : Table -> Pids -> Pids := fun (t : Table) (s : Pids) => fold (fun (r : Row) (m : Pids) => boolIf (childOf m r) (mapInsert m (first r) unit) m) s t
+
+def goUp : Table -> Pids -> Pids := fun (t : Table) (s : Pids) => fold (fun (r : Row) (m : Pids) => option m (fun (p : Pid) => boolIf (isIn m (first r)) (mapInsert m p unit) m) (parentIn r)) s t
+
+-- Round after round until nothing is new. The number of rows is the limit, also for a loop in the table.
+def closed : (Pids -> Pids) -> Table -> Pids -> Pids := fun (step : Pids -> Pids) (t : Table) (s : Pids) => second (fold (fun (g : Prod Bool Pids) => lazyIf (Prod Bool Pids) (first g) (fun (_ : Unit) => (fun (m : Pids) => pair (boolNot (sameNat (mapSize m) (mapSize (second g)))) m) (step (second g))) (fun (_ : Unit) => g)) (pair true s) (listLen t))
+
+-- After mineOf only the own look is an lsof in RUNDIR/guard. Its row shows who looks: the parent.
+def isLook : RunDir -> Row -> Bool := fun (run : RunDir) (r : Row) => boolAnd (textEq "lsof" (nameIn r)) (inGuard run r)
+
+def placed : Row -> Place -> Row := fun (r : Row) (p : Place) => pair (first r) (pair (first (second r)) (pair (nameIn r) p))
+
+-- The look of another stop must not spare its parents here: a stop outside of an agent ends this agent also when a tool of it looks.
+-- So the own look gets the folder RUNDIR/guard in the table, and each other lsof there loses its folder.
+def asMine : Spot -> Row -> Row := fun (me : Spot) (r : Row) => boolIf (boolAnd (textEq "lsof" (nameIn r)) (isAt (textEq (second me)) r)) (placed r (some "{first me}/guard")) (boolIf (isLook (first me) r) (placed r none) r)
+
+def mineOf : Spot -> Table -> Table := fun (me : Spot) (t : Table) => map (asMine me) t
+
+def looksOf : RunDir -> Table -> Table := fun (run : RunDir) (t : Table) => filter (isLook run) t
+
+-- A table without the row of a look is not complete or not ours: it is not used.
+def known : RunDir -> Table -> Bool := fun (run : RunDir) (t : Table) => intLt 0 (natToInt (listLen (looksOf run t)))
+
+-- The pool: xargs, and each `one` in its group. `one` has the start folder of xargs, so another folder is never of the pool.
+def inPool : RunDir -> Row -> Bool := fun (run : RunDir) (r : Row) => boolAnd (inGuard run r) (boolOr (textEq "xargs" (nameIn r)) (boolNot (intEq (first r) (groupIn r))))
+
+-- The steps in order: end the pool, ask the children of the agents, ask the agents, end the rest.
+def phasesOf : ((Row -> Bool) -> List Pid) -> (Row -> Bool) -> Pids -> Pids -> List Phase := fun (pick : (Row -> Bool) -> List Pid) (pool : Row -> Bool) (roots tree : Pids) => cons (pair "KILL" (pick pool)) (cons (pair "TERM" (pick (fun (r : Row) => boolAnd (isIn tree (first r)) (childOf roots r)))) (cons (pair "TERM" (pick (fun (r : Row) => isIn roots (first r)))) (cons (pair "KILL" (pick (fun (r : Row) => isIn tree (first r)))) nil)))
+
+
+def Index : Type 0 := Map Int Row
+
+def indexOf : Table -> Index := fun (t : Table) => fold (fun (r : Row) (m : Index) => mapInsert m (first r) r) mapEmpty t
+
+-- The first row, then the row of a fresh table: the same parent or launchd. It can be the same process, also with a new name.
+def mayBe : Row -> Row -> Bool := fun (old fresh : Row) => option true (fun (p : Pid) => option false (intEq p) (parentIn old)) (parentIn fresh)
+
+-- Only a row with the same name too can get a signal.
+def isSame : Row -> Row -> Bool := fun (old fresh : Row) => boolAnd (textEq (nameIn old) (nameIn fresh)) (mayBe old fresh)
+
+def stillOf : (Row -> Row -> Bool) -> Table -> Table -> List Pid -> List Pid := fun (f : Row -> Row -> Bool) (old fresh : Table) (ps : List Pid) => (fun (a b : Index) => filter (fun (p : Pid) => option false (fun (r : Row) => option false (f r) (mapLookup b p)) (mapLookup a p)) ps) (indexOf old) (indexOf fresh)
+
+def sameOf : Table -> Table -> List Pid -> List Pid := stillOf isSame
+
+def thereOf : Table -> Table -> List Pid -> List Pid := stillOf mayBe
+
+def others : List Pid -> List Pid -> List Pid := fun (told ps : List Pid) => (fun (m : Pids) => filter (fun (p : Pid) => boolNot (isIn m p)) ps) (setOf told)
+
+-- The rows in doubt: the remembered rows that are there but not in the tree, and all below them. They go on to the next look and the next pass, but they get no signal.
+def doubtOf : Pids -> Carried -> Table -> Table -> Carried := fun (tree : Pids) (owed : Carried) (near t : Table) => (fun (told : Pids) => filter (fun (r : Row) => boolAnd (isIn told (first r)) (boolNot (isIn tree (first r)))) t) (closed (goDown near) near (addTo tree (thereOf owed t (pidsOf owed))))
+
+def noPids : List Pid := nil
+
+def noRows : Table := nil
+
+def notKnown : Left := none
+
+def noMark : Pids := mapEmpty
+
+-- A memory with rows of the run only.
+def owe : Table -> Owed := fun (rows : Table) => pair rows (pair noRows (pair noMark (pair noMark noMark)))
+
+def noDebt : Owed := owe noRows
+
+def sparedIn : Owed -> Pids := fun (o : Owed) => first (second (second o))
+
+def missedIn : Owed -> Pids := fun (o : Owed) => first (second (second (second o)))
+
+def doubtIn : Owed -> Pids := fun (o : Owed) => second (second (second (second o)))
+
+-- The remembered rows of the run that are not in doubt.
+def sureIn : Owed -> Carried := fun (o : Owed) => filter (fun (r : Row) => boolNot (isIn (doubtIn o) (first r))) (first o)
+
+def rowsIn : Owed -> Table := fun (o : Owed) => listAppend (first o) (first (second o))
+
+-- An agent keeps its folder. So a row with another folder is another process. A row without a folder that can be read says nothing.
+def hasOther : Row -> Row -> Bool := fun (old fresh : Row) => isAt (fun (f : Folder) => boolNot (isAt (textEq f) old)) fresh
+
+-- The numbers that show another folder now. Only the rows of these few numbers go into the two maps: this saves memory in each look.
+def movedOf : Table -> Table -> List Pid -> List Pid := fun (old fresh : Table) (ps : List Pid) => (fun (told : Pids) => (fun (few : Table -> Table) => stillOf hasOther (few old) (few fresh) ps) (fun (t : Table) => filter (fun (r : Row) => isIn told (first r)) t)) (setOf ps)
+
+-- The rows of a table that have the number of a remembered agent and another folder. The cheap question comes first: this saves memory in each look.
+def takenIn : RunDir -> Table -> Carried -> Table := fun (run : RunDir) (t : Table) (rows : Carried) => (fun (told : Index) => filter (fun (r : Row) => option false (fun (old : Row) => lazyIf Bool (hasOther old r) (fun (_ : Unit) => isAgent run old) (fun (_ : Unit) => false)) (mapLookup told (first r))) t) (indexOf rows)
+
+-- The numbers that another process took from an agent, and all below them in this look.
+def goneIn : RunDir -> Table -> Carried -> Pids := fun (run : RunDir) (near : Table) (rows : Carried) => fold (fun (r : Row) (m : Pids) => closed (goDown near) near (mapInsert m (first r) unit)) noMark (takenIn run near rows)
+
+-- The children of such a number that were not in doubt and that this look does not show. Their parent is gone, so launchd is their parent now.
+def freeIn : Owed -> Pids -> Table -> List Pid := fun (o : Owed) (gone : Pids) (absent : Table) => filter (fun (p : Pid) => boolNot (isIn (doubtIn o) p)) (pidsOf (filter (childOf gone) absent))
+
+def loosed : List Pid -> Table -> Table := fun (free : List Pid) (absent : Table) => (fun (m : Pids) => map (fun (r : Row) => boolIf (isIn m (first r)) (pair (first r) (pair (pair (groupIn r) none) (second (second r)))) r) absent) (setOf free)
+
+-- The remembered rows without the numbers that another process took from an agent, and without all below them.
+-- A tool below a free process stays out too: this look cannot show whose tool it is. It is in the tree again when the free process comes back.
+def oursIn : Pids -> List Pid -> Table -> Carried -> Carried := fun (gone : Pids) (free : List Pid) (t : Table) (rows : Carried) => (fun (out : Pids) => filter (fun (r : Row) => boolNot (isIn out (first r))) rows) (lazyIf Pids (sameNat (mapSize gone) 0) (fun (_ : Unit) => gone) (fun (_ : Unit) => closed (goDown t) t (addTo gone free)))
+
+-- The remembered rows that this look does not show, but the look before did. Two looks one after the other without a process: it is gone.
+def absentOf : Owed -> Table -> Table := fun (o : Owed) (fresh : Table) => (fun (out : Pids) => filter (fun (r : Row) => boolNot (isIn out (first r))) (rowsIn o)) (addTo (missedIn o) (pidsOf fresh))
+
+-- In one look lsof can fail to read a folder. Then a process that is still the same keeps the folder of the memory.
+def withPlaces : Owed -> Table -> Table := fun (o : Owed) (fresh : Table) => (fun (told : Index) => map (fun (r : Row) => option r (fun (old : Row) => boolIf (isSame old r) (placed r (option (placeIn old) (fun (f : Folder) => some f) (placeIn r))) r) (mapLookup told (first r))) fresh) (indexOf (rowsIn o))
+
+-- A process that was spared before stays spared, as long as its number is not of another process.
+def stillSpared : Owed -> Table -> List Pid := fun (o : Owed) (t : Table) => (fun (rows : Table) => thereOf rows t (pidsOf (filter (fun (r : Row) => isIn (sparedIn o) (first r)) rows))) (rowsIn o)
+
+-- All other rows of a look, also those not of the run: each of them can be a link above the stop that the next look does not show.
+def besideOf : Table -> Table -> Table := fun (rows t : Table) => (fun (told : Pids) => filter (fun (r : Row) => boolNot (isIn told (first r))) t) (setOf (pidsOf rows))
+
+-- The tree starts at the agents and at the rows of the pass before that are still the same process.
+-- Spared of the run: the agents above the stop with all between, and the pool above these agents.
+-- `absent`: only the memory has these rows. `near`: the look has them. `t`: both. An old parent in `absent` can be the number of another process now.
+-- So the tree goes down only over `near`. The way up to the spared processes goes over `t`.
+def planFrom : RunDir -> Owed -> Pids -> List Pid -> Table -> Table -> Table -> Plan := fun (run : RunDir) (o : Owed) (gone : Pids) (free : List Pid) (absent near t : Table) => (fun (owed : Carried) (roots spared : Pids) => (fun (tree above : Pids) => (fun (pick : (Row -> Bool) -> Table) => (fun (mine : Table) => (fun (maybe : Carried) => (fun (rows : Carried) => pair (phasesOf (fun (f : Row -> Bool) => pidsOf (pick (fun (r : Row) => boolAnd (f r) (boolNot (isIn spared (first r)))))) (inPool run) roots tree) (pair (pidsOf (pick (fun (r : Row) => boolAnd (isIn spared (first r)) (boolOr (isIn tree (first r)) (boolAnd (inPool run r) (isIn above (first r))))))) (pair rows (pair (besideOf rows mine) (pair spared (pair (setOf (pidsOf absent)) (setOf (others free (pidsOf maybe))))))))) (listAppend (pick (fun (r : Row) => isIn tree (first r))) maybe)) (doubtOf tree (first o) near mine)) (pick (fun (_ : Row) => true))) (fun (f : Row -> Bool) => filter (fun (r : Row) => boolAnd (f r) (boolNot (isLook run r))) t)) (closed (goDown near) near (addTo roots (sameOf owed t (pidsOf owed)))) (closed (goUp t) t (setOf (filter (isIn spared) (pidsOf (filter (isAgent run) t)))))) (oursIn gone free t (sureIn o)) (setOf (pidsOf (filter (isAgent run) t))) (closed (goUp t) t (setOf (listAppend (pidsOf (looksOf run t)) (stillSpared o t))))
+
+-- The table of a look with the rows that only this look does not show, and its plan. `none`: the table has no own look.
+def startOf : RunDir -> Owed -> Table -> Option Stand := fun (run : RunDir) (o : Owed) (fresh : Table) => lean (Option Stand) (fun (_ : Unit) => boolIf (known run fresh) (some ((fun (absent near : Table) => (fun (gone : Pids) => (fun (free : List Pid) => (fun (t : Table) => pair t (planFrom run o gone free absent near t)) (listAppend near (loosed free absent))) (freeIn o gone absent)) (goneIn run near (sureIn o))) (absentOf o fresh) (withPlaces o fresh))) none) none
+
+def planOf : RunDir -> Owed -> Table -> Option Plan := fun (run : RunDir) (o : Owed) (t : Table) => map (fun (x : Stand) => second x) (startOf run o t)
+
+-- The two times: the wait is over, and 10 s more are over. A table without its own look never counts as `all gone`.
+def afterLook : RunDir -> Table -> List Pid -> Prod Bool Bool -> Table -> Wait := fun (run : RunDir) (old : Table) (ps : List Pid) (over : Prod Bool Bool) (fresh : Table) => boolIf (known run fresh) (boolIf (boolOr (first over) (sameNat (listLen (thereOf old fresh ps)) 0)) (some (some fresh)) none) (boolIf (second over) (some none) none)
+
+def steps : List Nat := [0, 1, 2, 3]
+
+def stepAt : List Phase -> Nat -> Phase := fun (ps : List Phase) (n : Nat) => option (pair "KILL" noPids) (fun (s : Phase) => s) (listGet ps n)
+
+-- Each fresh table of a pass gives a new plan. So a child that a process of the run started after the last table gets the next signals too.
+-- A number of the plan before keeps its step if it is still the same process, also when its agent is gone. But each process that the new plan spares or has in doubt is in no step.
+-- `moved`: the numbers of the pool step (the first) that show another folder now. They are not of the pool any more, so they lose this step. Below an agent they keep the other steps, as each tool does.
+def renewed : Stand -> Stand -> Stand := fun (x y : Stand) => (fun (still : Pids) (q : Plan) (moved : List Pid) => pair (first y) (pair (bind steps (fun (n : Nat) => option nil (fun (s : Phase) => cons (pair (first s) ((fun (kept : List Pid) => listAppend kept (others kept (second s))) (filter (fun (p : Pid) => boolNot (boolOr (isIn (sparedIn (second (second q))) p) (isIn (doubtIn (second (second q))) p))) (filter (isIn still) (others (boolIf (sameNat n 0) moved noPids) (second (stepAt (first (second x)) n))))))) nil) (listGet (first q) n))) (second q))) (setOf (sameOf (first x) (first y) (bind (first (second x)) (fun (s : Phase) => second s)))) (second y) (movedOf (first x) (first y) (second (stepAt (first (second x)) 0)))
+
+def owedOf : Stand -> Owed := fun (x : Stand) => second (second (second x))
+
+-- The numbers that the newest table shows. Only these get a signal.
+def shownIn : Stand -> List Pid -> List Pid := fun (x : Stand) (ps : List Pid) => filter (fun (p : Pid) => boolNot (isIn (missedIn (owedOf x)) p)) ps
+
+-- Spared counts for one pass. The rows, the numbers that the last look did not show, and the numbers in doubt go on to the next pass.
+def nextOf : Owed -> Owed := fun (o : Owed) => pair (first o) (pair (first (second o)) (pair noMark (pair (missedIn o) (doubtIn o))))
+
+def standOf : RunDir -> Stand -> Option Table -> Option Stand := fun (run : RunDir) (x : Stand) (end : Option Table) => map (renewed x) (bind end (startOf run (owedOf x)))
+
+-- What a wait knows after a look: the new stand if the look was good, and what comes next.
+def judged : RunDir -> Stand -> List Pid -> Prod Bool Bool -> Stand -> Table -> Waited := fun (run : RunDir) (start : Stand) (ps : List Pid) (over : Prod Bool Bool) (x : Stand) (fresh : Table) => lean Waited (fun (_ : Unit) => (fun (o : Option Stand) => pair (option x (fun (y : Stand) => y) o) (afterLook run (first start) ps over (option fresh (fun (y : Stand) => first y) o))) (standOf run x (some fresh))) (pair x none)
+
+-- Left: the spared processes, the pool and the rows for the next pass, also with a new name. Each agent of the table is in these rows.
+def leftOf : Plan -> Left := fun (p : Plan) => some ((fun (kept : List Pid) => listAppend kept (listAppend (second (stepAt (first p) 0)) (others kept (pidsOf (first (second (second p))))))) (first (second p)))
+
+def endOf : Stand -> Pass := fun (x : Stand) => pair (leftOf (second x)) (nextOf (owedOf x))
+
+-- Without a good last table nothing is known, and the rows go on to the next pass.
+def passOf : RunDir -> Stand -> Option Table -> Pass := fun (run : RunDir) (x : Stand) (end : Option Table) => option (pair notKnown (nextOf (owedOf x))) endOf (standOf run x end)
+
+-- A pass starts with two good looks one after the other. So one look alone never says that nothing is left.
+def opening : RunDir -> Owed -> Option Table -> Option Table -> Sum Pass Stand := fun (run : RunDir) (o : Owed) (a b : Option Table) => option (inl (pair notKnown o)) (fun (x : Stand) => option (inl (pair notKnown (nextOf (owedOf x)))) (fun (y : Stand) => inr y) (standOf run x b)) (bind a (startOf run o))
+
+def isEmpty : Left -> Bool := fun (l : Left) => option false (fun (ps : List Pid) => sameNat (listLen ps) 0) l
+
+-- After a round of the guard: `taken` says that a new start of the run took the file `stop` away.
+def roundOf : Bool -> Pass -> Round := fun (taken : Bool) (x : Pass) => boolIf (isEmpty (first x)) (inr 0) (boolIf taken (inr 1) (inl (second x)))
+
+-- The name comes from the own folder, so it has a time and no number of a process.
+def markOf : Spot -> MarkName := fun (me : Spot) => "open-{textSlice (second me) (textLen "{first me}/guard/") (textLen (second me))}"
+
+-- A list of a folder can have names or whole paths. Only the last part of a path counts.
+def marksIn : List Text -> List MarkName := fun (fs : List Text) => filter (textStartsWith "open-") (map (fun (f : Text) => fold (fun (part rest : Text) => boolIf (textEq rest "") part rest) "" (textSplit "/" f)) fs)
+
+def noMarks : List MarkName := nil
+
+def killArgs : SignalName -> List Pid -> Option Argv := fun (sig : SignalName) (ps : List Pid) => (fun (ns : List Text) => boolIf (sameNat (listLen ns) 0) none (some (listAppend ["/bin/kill", "-{sig}"] ns))) (map (fun (p : Pid) => intToText p) (filter (fun (p : Pid) => option false (intEq p) (pidOf (intToText p))) ps))
+
+def watching : Choice := none
+
+def finished : Choice := some none
+
+def stopping : Choice := some (some unit)
+
+def rowIn : Table -> Pid -> Option Row := fun (t : Table) (p : Pid) => listGet (filter (fun (r : Row) => intEq p (first r)) t) 0
+
+-- The guard is the parent of a look, and it has the folder of the guard. Main has another folder.
+def guardIn : RunDir -> Table -> Option Row := fun (run : RunDir) (t : Table) => (fun (lookers : List Pid) => listGet (filter (fun (r : Row) => boolAnd (inGuard run r) (isIn (setOf lookers) (first r))) t) 0) (bind (looksOf run t) (fun (r : Row) => option nil (fun (p : Pid) => cons p nil) (parentIn r)))
+
+-- guard0 and main, if both are alive: without main, guard0 has the parent launchd.
+def aboveOf : Table -> Row -> Option (Prod Pid Pid) := fun (t : Table) (g : Row) => bind (parentIn g) (fun (z : Pid) => bind (rowIn t z) (fun (r : Row) => map (fun (m : Pid) => pair z m) (parentIn r)))
+
+def isXargs : Pid -> Row -> Bool := fun (m : Pid) (r : Row) => boolAnd (textEq "xargs" (nameIn r)) (option false (intEq m) (parentIn r))
+
+def xargsIn : RunDir -> Table -> Pid -> Option Pid := fun (run : RunDir) (t : Table) (m : Pid) => map (fun (r : Row) => first r) (listGet (filter (fun (r : Row) => boolAnd (inGuard run r) (isXargs m r)) t) 0)
+
+def watchOf : RunDir -> Table -> Option Watch := fun (run : RunDir) (t : Table) => bind (guardIn run t) (fun (g : Row) => bind (aboveOf t g) (fun (zm : Prod Pid Pid) => map (fun (x : Pid) => pair (first zm) (pair (second zm) x)) (xargsIn run t (second zm))))
+
+-- The guard ends only if the pool is gone and no agent is there.
+def choose : RunDir -> Table -> Choice := fun (run : RunDir) (t : Table) => option watching (fun (g : Row) => option stopping (fun (zm : Prod Pid Pid) => option (boolIf (sameNat (listLen (filter (isAgent run) t)) 0) finished stopping) (fun (_ : Pid) => watching) (xargsIn run t (second zm))) (aboveOf t g)) (guardIn run t)
+
+-- One look can miss a row. So only the third full look one after the other that says `stopping` ends the run. Each other answer starts the count again.
+def patience : Doubts := 3
+
+def weigh : Doubts -> Choice -> Weighed := fun (n : Doubts) (c : Choice) => option (pair c 0) (fun (x : Option Unit) => option (pair c 0) (fun (_ : Unit) => boolIf (intLt (intAdd n 1) patience) (pair watching (intAdd n 1)) (pair c 0)) x) c
+
+def quiet : Watch -> Table -> Bool := fun (w : Watch) (t : Table) => boolAnd (option false (fun (r : Row) => option false (intEq (first (second w))) (parentIn r)) (rowIn t (first w))) (option false (isXargs (first (second w))) (rowIn t (second (second w))))
+
+def namesOf : List JobName -> Map Text Unit := fun (js : List JobName) => fold (fun (j : JobName) (m : Map Text Unit) => mapInsert m j unit) mapEmpty js
+
+def twoSame : List JobName -> Bool := fun (js : List JobName) => boolNot (sameNat (listLen js) (mapSize (namesOf js)))
+
+def poolPlan : RunDir -> Argv -> List JobName -> Int -> Sum Reason PoolPlan := fun (run : RunDir) (av : Argv) (js : List JobName) (n : Int) => boolIf (boolNot (goodRun run)) (inl "the run folder has no real path that is permitted: {run}") (boolIf (sameNat (listLen js) 0) (inl "there is no job") (option (boolIf (twoSame js) (inl "two jobs have the same name") (boolIf (intLt n 1) (inl "the number of agents at the same time is below 1") (inr (pair (listAppend ["/usr/bin/xargs", "-n", "1", "-P", intToText n] av) "{textJoin "\n" js}\n")))) (fun (j : JobName) => inl "a job name has a letter that is not permitted: {j}") (listGet (filter (fun (j : JobName) => boolNot (goodJob j)) js) 0)))
+
+-- The time that an agent has beside its claude: langc loads and checks run.lang, then the record. If it is too short, `one` kills the agent before the agent ends claude.
+def reserve : Seconds := 600
+
+-- The agent must end after its child: a SIGKILL to the agent leaves the child alive, outside of each tree. So it has the reserve more.
+def jobPlan : JobName -> Seconds -> Argv -> Option JobPlan := fun (j : JobName) (s : Seconds) (av : Argv) => boolIf (boolAnd (goodJob j) (intLt 0 s)) (some (pair (listAppend av (cons (intToText s) nil)) (intAdd s reserve))) none
+
+-- The caller of the pool counts only the time of claude. `one` starts at most two agents for a job (mayRetry in logic.lang), so each job in a place needs two reserves more.
+def poolSeconds : Int -> Int -> Seconds -> Seconds := fun (n jobs : Int) (s : Seconds) => option s (fun (by : NonZero Int) => intAdd s (intMul (intMul 2 reserve) (first (intDivMod (intAdd jobs (intSub n 1)) by)))) (nonZero n)
+
+-- The text and the exit code of a stop beside this program. `none`: that stop did not start, so this program must do the work itself.
+def answerOf : ProcResult -> Option (Prod Bytes Nat) := fun (r : ProcResult) => fold (fun (c : Nat) (out _ : Bytes) => boolIf (intLe (natToInt c) 2) (some (pair out c)) none) (fun (_ : Nat) (_ _ : Bytes) => none) (fun (_ : FsErr) => none) (fun (_ _ : Bytes) => none) none r
+
+-- LAWS
+
+def lawPids : Path (List (Option Pid)) (map pidOf ["2", "95528", "2147483647", "1", "0", "-1", "-2", "", " 2", "2 ", "+2", "02", "2a", "1e3", "2.0", "2147483648", "4294967295", "4294967298"]) [some 2, some 95528, some 2147483647, none, none, none, none, none, none, none, none, none, none, none, none, none, none, none] := refl
+
+def entryText : Text -> Text -> Text -> Text -> Text -> Text := fun (p g r c n : Text) => "p{p}\ng{g}\nR{r}\nc{c}\nfcwd\nn{n}\n"
+
+def goodText : Text := entryText "10" "10" "1" "xargs" "/x/run1/guard"
+
+def goodRow : Row := pair 10 (pair (pair 10 none) (pair "xargs" (some "/x/run1/guard")))
+
+-- Good numbers and a whole name, but no folder that can be read.
+def hidden : Pid -> Pid -> Parent -> ProcName -> Row := fun (p g : Pid) (r : Parent) (c : ProcName) => pair p (pair (pair g r) (pair c none))
+
+-- A row with a damaged or cut number or name is left out. A row with only a damaged folder stays without a folder. The rows beside it stay.
+-- The last text is what lsof writes for line breaks in a name and in a folder (test BREAK): it stays one row.
+def lawTable : Path (List Table) (map (fun (t : Text) => tableOf (textToBytes t)) ["{goodText}{entryText "11" "10" "10" "a b" "/x y"}", "{goodText}p11\ng10\nR10\nclangc\nfcwd\nn/x/ru", "{goodText}p11\ng10\nR10\nclangc\nfcwd\n", "{goodText}p11\ng10\nR10\nclangc\nfcwd", "{goodText}p11\ng10\nR10\nclan", "{goodText}p11\ng10\nR1", "{goodText}p11\ng1", "p11\nR10\nclangc\nfcwd\nn/x\n{goodText}", "p11\ng11\nR10\nclangc\nftxt\nn/x\n{goodText}", "p11\ng11\nR10\nclangc\nfcwd\nn/x\nf3\nn/y\n{goodText}", "{entryText "1" "1" "2" "launchd" "/"}{entryText "0" "0" "0" "kernel" "/"}{entryText "-5" "5" "2" "x" "/"}{entryText "" "5" "2" "x" "/"}{goodText}", "{entryText "12" "12" "0" "x" "/"}{entryText "12" "0" "2" "x" "/"}{entryText "12" "12" "2" "x" "x (denied)"}{goodText}", "", "\n", entryText "13" "13" "2" "a\\np98" "/w\\np99\\ng99\\nR1\\ncfoo\\nfcwd\\nn/x/run1/live/a"]) [[goodRow, pair 11 (pair (pair 10 (some 10)) (pair "a b" (some "/x y")))], [goodRow, hidden 11 10 (some 10) "langc"], [goodRow, hidden 11 10 (some 10) "langc"], [goodRow, hidden 11 10 (some 10) "langc"], [goodRow], [goodRow], [goodRow], [goodRow], [hidden 11 11 (some 10) "langc", goodRow], [hidden 11 11 (some 10) "langc", goodRow], [goodRow], [hidden 12 12 (some 2) "x", goodRow], nil, nil, [pair 13 (pair (pair 13 (some 2)) (pair "a\\np98" (some "/w\\np99\\ng99\\nR1\\ncfoo\\nfcwd\\nn/x/run1/live/a")))]] := refl
+
+def lawJobs : Path (List (Option JobName)) (map (jobOf "/x/run1") ["/x/run1/live/a", "/x/run1/live/job-2.b_C", "/x/run10/live/a", "/x/run2/live/a", "/x/run1/live/../y", "/x/run1/live/a/b", "/x/run1/live/", "/x/run1/live", "/x/run1/live/..", "/x/run1/live/.", "/x/run1/guard", "/y/x/run1/live/a", "/x/run1/live/a b", "/x/run1/live/-a"]) [some "a", some "job-2.b_C", none, none, none, none, none, none, none, none, none, none, none, none] := refl
+
+def lawRunFolder : Path (List Bool) (map goodRun ["/x/run1", "/x/a \"b\" 'c'", "/x/..y", "", "/", "x/run1", "/x/run1/", "/x/../y", "/x/./y", "/x//y", "/x/..", "/x\ny", "/x\\y", "/x/é"]) [true, true, true, false, false, false, false, false, false, false, false, false, false, false] := refl
+
+def proc : Pid -> Pid -> Parent -> ProcName -> Folder -> Row := fun (p g : Pid) (r : Parent) (c : ProcName) (n : Folder) => pair p (pair (pair g r) (pair c (some n)))
+
+def without : List Pid -> Table -> Table := fun (ps : List Pid) (t : Table) => filter (fun (r : Row) => boolNot (isIn (setOf ps) (first r))) t
+
+def only : List Pid -> Table -> Table := fun (ps : List Pid) (t : Table) => filter (fun (r : Row) => isIn (setOf ps) (first r)) t
+
+def myLook : Row := proc 64 64 (some 63) "lsof" "/x/run1/guard"
+
+-- Two agents, the pool, the guard, a neighbour in run10 and a loop. No parent stands before its child on purpose.
+def sample : Table := [proc 90 90 (some 80) "zsh" "/w/a", proc 100 100 (some 50) "langc" "/h", proc 50 50 none "zsh" "/h", proc 61 60 (some 60) "langc" "/x/run1/guard", proc 60 60 (some 100) "xargs" "/x/run1/guard", proc 80 80 (some 70) "claude" "/w/a", proc 70 70 (some 61) "langc" "/x/run1/live/a", proc 71 71 none "langc" "/x/run1/live/b", proc 81 81 (some 71) "claude" "/w/b", proc 62 62 (some 100) "langc" "/x/run1/guard", proc 63 63 (some 62) "langc" "/x/run1/guard", myLook, proc 72 72 none "langc" "/x/run10/live/a", proc 82 82 (some 72) "claude" "/w/n", proc 300 300 (some 301) "x" "/w", proc 301 301 (some 300) "x" "/w"]
+
+def looped : Table := [proc 70 70 (some 80) "langc" "/x/run1/live/a", proc 80 80 (some 70) "claude" "/w/a", proc 63 63 (some 63) "langc" "/h", myLook]
+
+-- The stop is started by a tool of agent a: 90, 80, 70 and all above them are spared, 91 is not.
+def inside : Table := listAppend (without [64] sample) [proc 64 64 (some 90) "lsof" "/x/run1/guard", proc 91 91 (some 80) "zsh" "/w/a"]
+
+-- A script outside the run started one part in RUNDIR/guard: only 501 has a folder of the run, not 500, 502 and 503.
+-- 40 is a `one` with a lower number than its xargs: after the highest number the system starts again at low numbers.
+def strangers : Table := listAppend sample [proc 40 60 (some 60) "langc" "/x/run1/guard", proc 500 500 none "bash" "/h", proc 501 500 (some 500) "sleep" "/x/run1/guard", proc 502 500 (some 500) "make" "/h/p", proc 503 500 (some 502) "cc" "/h/p"]
+
+-- A script outside the run starts the stop itself (601) in RUNDIR/guard, beside a make in the same group.
+def scripted : Table := listAppend (without [64] sample) [proc 600 600 none "bash" "/h", proc 601 600 (some 600) "langc" "/x/run1/guard", proc 602 600 (some 600) "make" "/h", proc 64 64 (some 601) "lsof" "/x/run1/guard"]
+
+-- After a pass that could not see its end: no agent is there, 90 is still the tool, 92 is its child, 80 and 71 now belong to others.
+def orphan : Table := [proc 90 90 none "zsh" "/w/a", proc 92 92 (some 90) "cc" "/w/a", proc 80 80 (some 50) "claude" "/h", proc 71 71 none "vim" "/h", proc 63 63 none "langc" "/h", myLook]
+
+-- The stop (63) is below 90, and lsof cannot read the folder of 90.
+def chained : Table := tableOf (textToBytes (textJoin "" [entryText "70" "70" "1" "langc" "/x/run1/live/a", entryText "80" "80" "70" "claude" "/w/a", entryText "90" "90" "80" "zsh" "x (denied)", entryText "63" "63" "90" "langc" "/h", entryText "64" "64" "63" "lsof" "/x/run1/guard"]))
+
+-- The rows for the next pass as numbers only.
+def shown : Option Plan -> Option (Prod (List Phase) (Prod (List Pid) (List Pid))) := fun (o : Option Plan) => map (fun (p : Plan) => pair (first p) (pair (first (second p)) (pidsOf (first (second (second p)))))) o
+
+-- The steps, then the spared processes of the run, then the tree for the next pass. In `orphan` 71 has a new name: no signal, but it is not forgotten.
+def lawSteps : Path (List (Option (Prod (List Phase) (Prod (List Pid) (List Pid))))) (map (fun (c : Prod Table Table) => shown (planOf "/x/run1" (owe (first c)) (second c))) [pair noRows sample, pair noRows looped, pair noRows inside, pair noRows (without [64] sample), pair noRows noRows, pair noRows strangers, pair noRows scripted, pair (only [90, 80, 71] sample) orphan, pair noRows chained]) [some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair nil [90, 80, 70, 71, 81])), some (pair [pair "KILL" nil, pair "TERM" [80], pair "TERM" [70], pair "KILL" [70, 80]] (pair nil [70, 80])), some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair [90, 61, 60, 80, 70] [90, 80, 70, 71, 81, 91])), none, none, some (pair [pair "KILL" [61, 60, 40, 501], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair nil [90, 80, 70, 71, 81])), some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair nil [90, 80, 70, 71, 81])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" [90, 92]] (pair nil [90, 92, 71])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair [70, 80, 90, 63] [70, 80, 90, 63]))] := refl
+
+-- Late or not, much too late or not. A table without its own look: look again, and at the end give up without a table.
+def lawWait : Path (List Wait) (map (fun (c : Prod (Prod Bool Bool) Table) => afterLook "/x/run1" sample [80, 81] (first c) (second c)) [pair (pair false false) sample, pair (pair true false) sample, pair (pair false false) (without [80, 81] sample), pair (pair false false) noRows, pair (pair true false) noRows, pair (pair true false) (without [64, 80, 81] sample), pair (pair true true) noRows, pair (pair true true) sample, pair (pair false false) [proc 80 80 none "cc" "/w/a", myLook]]) [none, some (some sample), some (some (without [80, 81] sample)), none, none, none, some none, some (some sample), none] := refl
+
+-- What a pass reports that starts with the first table, and the numbers for the next pass.
+def passShown : Table -> Prod Table (Option Table) -> Option (Prod Left (List Pid)) := fun (owed : Table) (c : Prod Table (Option Table)) => map (fun (x : Stand) => (fun (e : Pass) => pair (first e) (pidsOf (first (second e)))) (passOf "/x/run1" (option x (fun (y : Stand) => y) (standOf "/x/run1" x (second c))) (second c))) (startOf "/x/run1" (owe owed) (first c))
+
+def noTable : Option Table := none
+
+-- The tool 90 is another program now, for example after `exec`, and its claude is gone.
+def renamed : Table := [proc 90 90 none "cc" "/w/a", myLook]
+
+-- In order: all is gone; the last look failed; a table without its own look; the stop is inside agent a; a tool and a new agent are left; only the pool is left;
+-- an agent has a new name; a tool has a new name; its number belongs to another process now. The last case is the pass after the new name of the tool.
+def lawLeft : Path (List (Option (Prod Left (List Pid)))) (listAppend (map (passShown noRows) [pair sample (some (without [60, 61, 70, 71, 80, 81, 90] sample)), pair sample noTable, pair sample (some noRows), pair inside (some (without [71, 81, 91] inside)), pair sample (some [proc 90 90 none "zsh" "/w/a", proc 95 95 none "langc" "/x/run1/live/c", myLook]), pair sample (some (without [70, 71, 80, 81, 90] sample)), pair sample (some [proc 70 70 none "node" "/x/run1/live/a", myLook]), pair sample (some renamed), pair sample (some [proc 90 90 (some 50) "zsh" "/h", myLook])]) (map (passShown (only [90] sample)) [pair renamed (some renamed)])) [some (pair (some nil) nil), some (pair none [90, 80, 70, 71, 81]), some (pair none [90, 80, 70, 71, 81]), some (pair (some [90, 61, 60, 80, 70]) [90, 80, 70]), some (pair (some [90, 95]) [90, 95]), some (pair (some [61, 60]) nil), some (pair (some [70]) [70]), some (pair (some [90]) [90]), some (pair (some nil) nil), some (pair (some [90]) [90])] := refl
+
+-- The tables of a pass one after the other, after the first table `sample`: the steps, then what is left, then the rows for the next pass.
+def seenOf : Stand -> Prod (List Phase) (Prod Left (List Pid)) := fun (x : Stand) => pair (map (fun (s : Phase) => pair (first s) (shownIn x (second s))) (first (second x))) ((fun (e : Pass) => pair (first e) (pidsOf (first (second e)))) (endOf x))
+
+def walkedFrom : Table -> List Table -> Option (Prod (List Phase) (Prod Left (List Pid))) := fun (start : Table) (ts : List Table) => map seenOf (fold (fun (t : Table) (rest : Option Stand -> Option Stand) => fun (x : Option Stand) => rest (bind x (fun (s : Stand) => standOf "/x/run1" s (some t)))) (fun (x : Option Stand) => x) ts (startOf "/x/run1" noDebt start))
+
+-- Each table two times: a process is gone only after two looks without it.
+def walked : List Table -> Option (Prod (List Phase) (Prod Left (List Pid))) := fun (ts : List Table) => walkedFrom sample (bind ts (fun (t : Table) => cons t (cons t nil)))
+
+-- A table during a wait: the claude of the tool 90 is gone, 90 has started 95, and 95 has started 96.
+def growing : Table := [proc 96 96 (some 95) "as" "/h", proc 90 90 none "zsh" "/w/a", proc 95 95 (some 90) "cc" "/w/a", myLook]
+
+-- In order: 95 and 96 get the last signal too; after it 90 and 96 are gone, but 95 is still known; all is gone; an agent is gone, and its claude still gets SIGTERM.
+def lawGrow : Path (List (Option (Prod (List Phase) (Prod Left (List Pid))))) (map walked [[growing], [growing, [proc 95 95 none "cc" "/w/a", myLook]], [growing, [myLook]], [[proc 80 80 none "claude" "/w/a", myLook]]]) [some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" [90, 96, 95]] (pair (some [96, 90, 95]) [96, 90, 95])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" [95]] (pair (some [95]) [95])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), some (pair [pair "KILL" nil, pair "TERM" [80], pair "TERM" nil, pair "KILL" [80]] (pair (some [80]) [80]))] := refl
+
+-- The own mark, then the marks in a list of files.
+def lawMarks : Path (Prod (List MarkName) (List MarkName)) (pair (map markOf [pair "/x/run1" "/x/run1/guard/7", pair "/x/run1" "/x/run1/guard"]) (marksIn ["/x/open-9/guard/open-7", "open-8", "7", "/x/run1/guard/open-", "/x/open-2/guard/7", "stop-open-3"])) (pair ["open-7", "open-"] ["open-7", "open-8", "open-"]) := refl
+
+-- What the guard does after a round. With `true` a new start of the run has taken the file `stop` away.
+def lawRound : Path (List Round) (map (fun (c : Prod Bool Pass) => roundOf (first c) (second c)) [pair false (pair (some nil) (owe [goodRow])), pair true (pair (some nil) (owe [goodRow])), pair false (pair notKnown (owe [goodRow])), pair false (pair (some [90]) (owe [goodRow])), pair true (pair notKnown (owe [goodRow])), pair true (pair (some [90]) (owe [goodRow]))]) [inr 0, inr 0, inl (owe [goodRow]), inl (owe [goodRow]), inr 1, inr 1] := refl
+
+-- One look without a process: the signals, what is left, the rows for the next pass. In order: the tool is back; the last look shows nothing; the last two looks show nothing;
+-- the number of the tool is of another process now; the pool is not there; the pool is back; a claude above the stop is not there;
+-- the stop is no more below agent a, and a, its claude and its tool stay spared.
+def lawGap : Path (List (Option (Prod (List Phase) (Prod Left (List Pid))))) (map (fun (c : Prod Table (List Table)) => walkedFrom (first c) (second c)) [pair sample [[myLook], [proc 90 90 none "zsh" "/w/a", myLook]], pair sample [[myLook]], pair sample [[myLook], [myLook]], pair sample [[myLook], [proc 90 90 (some 50) "zsh" "/h", myLook]], pair sample [without [60, 61] sample], pair sample [without [60, 61] sample, sample], pair inside [without [80] inside], pair inside [sample]]) [some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" [90]] (pair (some [90]) [90])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), some (pair [pair "KILL" nil, pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [90, 61, 60, 70, 80, 71, 81, 91]) [90, 70, 71, 81, 91, 80])), some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81]] (pair (some [90, 61, 60, 80, 70, 71, 81, 91]) [90, 80, 70, 71, 81, 91]))] := refl
+
+-- The signals, what is left, and the rows for the next pass.
+def Seen : Type 0 := Prod (List Phase) (Prod Left (List Pid))
+
+def noSignals : List Phase := [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil]
+
+-- 500 is a process of the user, and 400 was its parent.
+def foreign : Table := listAppend sample [proc 400 400 none "login" "/h", proc 500 500 (some 400) "vim" "/h"]
+
+-- Then 400 is this process of the run. The first look misses 500, the second look shows it.
+def takenBy : Row -> List Table := fun (r : Row) => (fun (t : Table) => cons t (cons (listAppend t (cons (proc 500 500 none "vim" "/h") nil)) nil)) (listAppend sample (cons r nil))
+
+-- The old parent of a missed row does not make it a process of the run. In order: 400 is a new tool now; 400 is a new agent now. 500 gets no signal and is not remembered.
+def lawForeign : Path (List (Option Seen)) (map (fun (r : Row) => walkedFrom foreign (takenBy r)) [proc 400 400 (some 80) "sh" "/w/a", proc 400 400 none "langc" "/x/run1/live/c"]) [some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81, 400]] (pair (some [61, 60, 90, 80, 70, 71, 81, 400]) [90, 80, 70, 71, 81, 400])), some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71, 400], pair "KILL" [90, 80, 70, 71, 81, 400]] (pair (some [61, 60, 90, 80, 70, 71, 81, 400]) [90, 80, 70, 71, 81, 400]))] := refl
+
+-- The tool 90 has a new name, its claude is gone, and it has the child 95.
+def moved : Table := [proc 90 90 none "make" "/w/a", proc 95 95 (some 90) "cc" "/w/a", myLook]
+
+def noSeen : Option Seen := none
+
+-- `sample`, then this table, and then a new pass with this table two times.
+def nextPass : Table -> Option Seen := fun (t : Table) => bind (bind (startOf "/x/run1" noDebt sample) (fun (x : Stand) => standOf "/x/run1" x (some t))) (fun (x : Stand) => either (fun (_ : Pass) => noSeen) (fun (y : Stand) => some (seenOf y)) (opening "/x/run1" (second (endOf x)) (some t) (some t)))
+
+-- A process in doubt and its children get no signal, but they are remembered and reported. In order: the tool has a new name; then a look misses it and shows a new child;
+-- or then it is gone and 95 lives; the next pass.
+def lawDoubt : Path (List (Option Seen)) (listAppend (map (walkedFrom sample) [[sample, moved], [sample, moved, [proc 96 96 (some 90) "as" "/h", proc 95 95 (some 90) "cc" "/w/a", myLook]], [sample, moved, [proc 95 95 none "cc" "/w/a", myLook], [proc 95 95 none "cc" "/w/a", myLook]]]) [nextPass moved]) [some (pair noSignals (pair (some [61, 60, 80, 70, 71, 81, 90, 95]) [80, 70, 71, 81, 90, 95])), some (pair noSignals (pair (some [96, 95, 90]) [96, 95, 90])), some (pair noSignals (pair (some [95]) [95])), some (pair noSignals (pair (some [90, 95]) [90, 95]))] := refl
+
+def openShown :Prod (Option Table) (Option Table) -> Sum Left (Prod (List Phase) (Prod Left (List Pid))) := fun (c : Prod (Option Table) (Option Table)) => either (fun (p : Pass) => inl (first p)) (fun (x : Stand) => inr (seenOf x)) (opening "/x/run1" noDebt (first c) (second c))
+
+-- The two looks at the start of a pass. In order: only the second shows the run; only the first shows it; the first does not show a claude above the stop;
+-- both show nothing of the run; the first failed; the second failed.
+def lawStart : Path (List (Sum Left (Prod (List Phase) (Prod Left (List Pid))))) (map openShown [pair (some [myLook]) (some sample), pair (some sample) (some [myLook]), pair (some (without [80] inside)) (some inside), pair (some [myLook]) (some [myLook]), pair noTable (some sample), pair (some sample) noTable]) [inr (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), inr (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), inr (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [90, 61, 60, 80, 70, 71, 81, 91]) [90, 80, 70, 71, 81, 91])), inr (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), inl notKnown, inl notKnown] := refl
+
+-- The same rows, but lsof cannot read the folders of these processes.
+def unread : List Pid -> Table -> Table := fun (ps : List Pid) (t : Table) => map (fun (r : Row) => boolIf (isIn (setOf ps) (first r)) (placed r none) r) t
+
+-- One `one` whose xargs is gone.
+def lonely : Table := [proc 61 60 none "langc" "/x/run1/guard", myLook]
+
+-- A look that cannot read a folder does not make the memory forget. In order: `one` without a folder; then one look without it; then two looks without it;
+-- its number has another name and no folder; the agents, the pool and a claude without folders.
+def lawUnread : Path (List (Option (Prod (List Phase) (Prod Left (List Pid))))) (map (fun (c : Prod Table (List Table)) => walkedFrom (first c) (second c)) [pair lonely [unread [61] lonely], pair lonely [unread [61] lonely, [myLook]], pair lonely [unread [61] lonely, [myLook], [myLook]], pair lonely [unread [61] [proc 61 60 none "vim" "/h", myLook]], pair sample [unread [60, 61, 70, 71, 80] sample]]) [some (pair [pair "KILL" [61], pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some [61]) nil)), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some [61]) nil)), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), some (pair [pair "KILL" nil, pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some nil) nil)), some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81]))] := refl
+
+-- A script in RUNDIR/guard starts the stop (605). So 601 looks like the pool, and no agent is between.
+def launched : Table := listAppend (without [64] sample) [proc 600 600 none "bash" "/x/run1/guard", proc 601 600 (some 600) "sh" "/x/run1/guard", proc 605 600 (some 601) "langc" "/x/run1/guard", proc 64 600 (some 605) "lsof" "/x/run1/guard"]
+
+-- A process that the newest look shows above the stop is in no step, also if the look before did not show the link. In order: two whole looks; the first does not show the stop;
+-- the first does not show the claude above the stop, and the second cannot read the folder of the agent, of its `one`, of xargs.
+def lawAbove : Path (List (Sum Left (Prod (List Phase) (Prod Left (List Pid))))) (map openShown [pair (some launched) (some launched), pair (some (without [605] launched)) (some launched), pair (some (without [80] inside)) (some (unread [70] inside)), pair (some (without [80] inside)) (some (unread [61] inside)), pair (some (without [80] inside)) (some (unread [60] inside))]) [inr (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), inr (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81])), inr (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [90, 61, 60, 80, 70, 71, 81, 91]) [90, 80, 70, 71, 81, 91])), inr (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [90, 61, 60, 80, 70, 71, 81, 91]) [90, 80, 70, 71, 81, 91])), inr (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 91]] (pair (some [90, 61, 60, 80, 70, 71, 81, 91]) [90, 80, 70, 71, 81, 91]))] := refl
+
+-- As `launched`, but a program with its own group (602) is between 601 and the stop. It is not of the run.
+def spread : Table := listAppend (without [64] sample) [proc 600 600 none "bash" "/x/run1/guard", proc 601 600 (some 600) "sh" "/x/run1/guard", proc 602 602 (some 601) "make" "/h", proc 605 602 (some 602) "langc" "/h", proc 64 602 (some 605) "lsof" "/x/run1/guard"]
+
+-- The run of `sample` gets its signals, and nothing above the stop gets one.
+def wholeRun : Sum Left (Prod (List Phase) (Prod Left (List Pid))) := inr (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81]] (pair (some [61, 60, 90, 80, 70, 71, 81]) [90, 80, 70, 71, 81]))
+
+-- Each look misses another link between 601 and the stop. The two looks together show the chain. In order: two whole looks; no stop, then no 602;
+-- no stop and no 601, then no 602; no 602, then no stop.
+def lawLinks : Path (List (Sum Left (Prod (List Phase) (Prod Left (List Pid))))) (map openShown [pair (some spread) (some spread), pair (some (without [605] spread)) (some (without [602] spread)), pair (some (without [601, 605] spread)) (some (without [602] spread)), pair (some (without [602] spread)) (some (without [605] spread))]) [wholeRun, wholeRun, wholeRun, wholeRun] := refl
+
+-- Three looks at the same time: of the guard (64) and two below the tool 90 of agent a.
+def crowded : Table := listAppend (without [64] sample) [proc 64 64 (some 63) "lsof" "/x/run1/guard/7", proc 65 65 (some 90) "lsof" "/x/run1/guard", proc 66 66 (some 90) "lsof" "/x/run1/guard/8"]
+
+-- Only the own look spares its parents. In order: the guard stops, the tool stops, the own look is not in the table, a stop without an own folder.
+def lawMine : Path (List (Option (Prod (List Phase) (Prod (List Pid) (List Pid))))) (map (fun (me : Folder) => shown (planOf "/x/run1" noDebt (mineOf (pair "/x/run1" me) crowded))) ["/x/run1/guard/7", "/x/run1/guard/8", "/x/run1/guard/9", "/x/run1/guard"]) [some (pair [pair "KILL" [61, 60], pair "TERM" [80, 81], pair "TERM" [70, 71], pair "KILL" [90, 80, 70, 71, 81, 65, 66]] (pair nil [90, 80, 70, 71, 81, 65, 66])), some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 65]] (pair [90, 61, 60, 80, 70] [90, 80, 70, 71, 81, 65])), none, some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" [71], pair "KILL" [71, 81, 66]] (pair [90, 61, 60, 80, 70] [90, 80, 70, 71, 81, 66]))] := refl
+
+def oneNow : Parent -> ProcName -> Table := fun (r : Parent) (c : ProcName) => cons (proc 80 80 r c "/w/a") nil
+
+-- The same number counts only with the same name, and with the same parent or launchd.
+def lawSame : Path (List (List Pid)) (listAppend (map (fun (fresh : Table) => sameOf sample fresh [80, 70, 999]) [sample, oneNow (some 70) "claude", oneNow none "claude", oneNow (some 71) "claude", oneNow (some 70) "zsh", oneNow none "zsh", nil]) [sameOf sample [proc 71 71 (some 50) "langc" "/x/run1/live/b", proc 999 999 none "x" "/w"] [71, 999]]) [[80, 70], [80], [80], nil, nil, nil, nil, nil] := refl
+
+-- The agent 71 is gone. An agent of run10 has its number now, with the same name and with launchd as parent, and it started the claude 83.
+-- The claude 81 of the old agent is still there. It has another folder now, and it started 91.
+def tookOver : Table := [proc 71 71 none "langc" "/x/run10/live/b", proc 83 83 (some 71) "claude" "/w/n", proc 81 81 none "claude" "/w/z", proc 91 91 (some 81) "zsh" "/w/z", myLook]
+
+-- The new agent has a claude with the old number 81.
+def heir : Table := listAppend (without [81, 83, 91] tookOver) [proc 81 81 (some 71) "claude" "/w/n"]
+
+-- 81 and 91 get their signals. 71 and 83 get none, but they are reported.
+def twoLeft : Option Seen := some (pair [pair "KILL" nil, pair "TERM" [81], pair "TERM" nil, pair "KILL" [81, 91]] (pair (some [81, 91, 71, 83]) [81, 91, 71, 83]))
+
+def lookOn : Table -> Option Stand -> Option Stand := fun (t : Table) (x : Option Stand) => bind x (fun (s : Stand) => standOf "/x/run1" s (some t))
+
+-- lawTaken is in stop-test.lang: run.lang checks this file too and has little memory left for it. This is the start of lawTaken with the tool 91.
+def withTool : Table := [proc 71 71 (some 61) "langc" "/x/run1/live/b", proc 81 81 (some 71) "claude" "/w/b", proc 91 91 (some 81) "zsh" "/w/b", myLook]
+
+def missedWalks : Option Stand -> List (Option Seen) := fun (x0 : Option Stand) => (fun (x1 : Option Stand) => map (fun (x : Option Stand) => map seenOf x) [x1, lookOn tookOver x1, lookOn (listAppend heir [proc 91 91 (some 81) "zsh" "/w/n"]) x1]) (lookOn (without [81, 91] tookOver) x0)
+
+-- The look of the change misses the claude 81 of the ended agent. In order: this look; 81 comes back with launchd as parent; 81 and 91 come back below the new process.
+-- The fourth walk is lawMissedNew in stop-test.lang: there is little memory left here.
+def lawMissed : Path (List (Option Seen)) (missedWalks (startOf "/x/run1" noDebt withTool)) [some (pair noSignals (pair (some [71, 83, 81, 91]) [71, 83, 81, 91])), twoLeft, some (pair noSignals (pair (some [71, 81, 91, 83]) [71, 81, 91, 83]))] := refl
+
+-- The pool alone, and then its numbers in the pool of run10. 71 is an agent of run10.
+def poolOnly : Table := [proc 61 60 (some 60) "langc" "/x/run1/guard", proc 60 60 none "xargs" "/x/run1/guard", myLook]
+
+def poolMoved : Table := [proc 61 61 none "langc" "/x/run10/guard", proc 60 60 none "xargs" "/x/run10/guard", proc 71 71 (some 61) "langc" "/x/run10/live/a", myLook]
+
+def noneLeft : Option Seen := some (pair noSignals (pair (some nil) nil))
+
+-- The walks of lawPoolMoved from one stand. They share their first looks to save memory.
+def poolWalks : Option Stand -> List (Option Seen) := fun (x0 : Option Stand) => (fun (x1 u1 : Option Stand) => cons (bind x1 (fun (x : Stand) => either (fun (_ : Pass) => noSeen) (fun (y : Stand) => some (seenOf y)) (opening "/x/run1" (second (endOf x)) (some poolMoved) (some poolMoved)))) (map (fun (x : Option Stand) => map seenOf x) [x1, lookOn poolMoved x1, lookOn poolMoved (lookOn [myLook] x0), u1, lookOn poolMoved u1])) (lookOn poolMoved x0) (lookOn (unread [60, 61] poolMoved) x0)
+
+-- The pool keeps its folder too. So the number of xargs or of a `one` with another folder is another process: it gets no signal, and the pool is gone.
+-- In order: a tool that looks like the pool changes its folder while its agent ends, and it still gets its signals; the next pass after the change; the first and the second look after the change;
+-- a look without the pool, then the change; a look cannot read the folders, so the numbers are judged by name and parent; then a look can read them.
+def lawPoolMoved : Path (List (Option Seen)) (cons (walkedFrom [proc 70 70 none "langc" "/x/run1/live/a", proc 90 70 (some 70) "zsh" "/x/run1/guard", myLook] [[proc 90 70 none "zsh" "/w/a", myLook]]) (poolWalks (startOf "/x/run1" noDebt poolOnly))) [some (pair [pair "KILL" nil, pair "TERM" [90], pair "TERM" nil, pair "KILL" [90]] (pair (some [90, 70]) [90, 70])), noneLeft, noneLeft, noneLeft, noneLeft, some (pair [pair "KILL" [61, 60], pair "TERM" nil, pair "TERM" nil, pair "KILL" nil] (pair (some [61, 60]) nil)), noneLeft] := refl
+
+def agentPids : List Pid := [70, 71, 80, 81, 90]
+
+-- In order: all is there; the pool ended; the pool ended but an agent lives; main is gone; guard0 is gone; no look of its own.
+def lawChoice : Path (List Choice) (map (choose "/x/run1") [sample, without (listAppend [60, 61] agentPids) sample, without [60, 61] sample, cons (proc 62 62 none "langc" "/x/run1/guard") (without [62, 100] sample), cons (proc 63 63 none "langc" "/x/run1/guard") (without [62, 63] sample), without [64] sample]) [watching, finished, stopping, stopping, stopping, watching] := refl
+
+-- What the guard does when its full looks give these answers: it goes on as long as it is watching.
+def afterLooks : List Choice -> Choice := fun (cs : List Choice) => (fun (go : Doubts -> Choice) => go 0) (fold (fun (c : Choice) (rest : Doubts -> Choice) => fun (n : Doubts) => (fun (w : Weighed) => option (rest (second w)) (fun (x : Option Unit) => some x) (first w)) (weigh n c)) (fun (_ : Doubts) => watching) cs)
+
+-- Only three looks one after the other lead to the stop.
+def lawPatience : Path (List Choice) (map afterLooks [nil, [stopping], [stopping, stopping], [stopping, stopping, stopping], [stopping, watching, stopping, stopping], [stopping, stopping, watching, stopping, stopping, watching, stopping], [stopping, stopping, watching, stopping, stopping, stopping], [stopping, stopping, finished]]) [watching, watching, watching, stopping, watching, watching, stopping, finished] := refl
+
+-- The short look sees only guard0 and xargs.
+def lawQuiet : Path (Prod (Option Watch) (List Bool)) (pair (watchOf "/x/run1" sample) (map (quiet (pair 62 (pair 100 60))) [sample, without [60] sample, without [62] sample, [proc 60 60 (some 100) "xargs" "/x/run1/guard", proc 62 62 none "langc" "/x/run1/guard"], [proc 60 60 (some 7) "zsh" "/", proc 62 62 (some 100) "langc" "/x/run1/guard"], nil])) (pair (some (pair 62 (pair 100 60))) [true, false, false, false, false, false]) := refl
+
+-- No number below 2 and no number that is too big for the system reaches /bin/kill.
+def lawKill : Path (List (Option Argv)) (map (killArgs "TERM") [[80, 81], [1, 80, 0, intSub 0 1, 4294967295], [1], nil]) [some ["/bin/kill", "-TERM", "80", "81"], some ["/bin/kill", "-TERM", "80"], none, none] := refl
+
+def lawReal : Path (List (Option RunDir)) (map realOf ["/x/run 1\n", "/x/run1", "/x/ru\nn1\n", "x\n", "\n", ""]) [some "/x/run 1", none, none, none, none, none] := refl
+
+def lawPool : Path(List (Sum Reason PoolPlan)) (map (fun (c : Prod RunDir (Prod (List JobName) Int)) => poolPlan (first c) ["/bin/a", "b c"] (first (second c)) (second (second c))) [pair "/x/r 1" (pair ["a", "b-2"] 2), pair "/x/r" (pair nil 2), pair "/x/r" (pair ["a", "b c"] 2), pair "/x/r" (pair ["a\"b"] 2), pair "/x/r" (pair ["a'"] 2), pair "/x/r" (pair ["-n"] 2), pair "/x/r" (pair ["a", "b", "a"] 2), pair "/x/r" (pair ["a"] 0), pair "x/r" (pair ["a"] 1)]) [inr (pair ["/usr/bin/xargs", "-n", "1", "-P", "2", "/bin/a", "b c"] "a\nb-2\n"), inl "there is no job", inl "a job name has a letter that is not permitted: b c", inl "a job name has a letter that is not permitted: a\"b", inl "a job name has a letter that is not permitted: a'", inl "a job name has a letter that is not permitted: -n", inl "two jobs have the same name", inl "the number of agents at the same time is below 1", inl "the run folder has no real path that is permitted: x/r"] := refl
+
+-- The agent gets the limit for its child as last argument, and it always has more time than its child.
+def lawJob : Path (List (Option JobPlan)) (map (fun (c : Prod JobName Seconds) => jobPlan (first c) (second c) ["/bin/a", "b c"]) [pair "a" 600, pair "a" 1, pair "a" 0, pair "a" (intSub 0 5), pair "a/b" 600]) [some (pair ["/bin/a", "b c", "600"] 1200), some (pair ["/bin/a", "b c", "1"] 601), none, none, none] := refl
+
+-- Places, jobs, and the seconds of the caller. In each place each job can start two agents, and each agent has its reserve.
+def lawPoolSeconds : Path (List Seconds) (map (fun (c : Prod (Prod Int Int) Seconds) => poolSeconds (first (first c)) (second (first c)) (second c)) [pair (pair 4 1) 255, pair (pair 4 7) 885, pair (pair 1 2) 1170, pair (pair 9 2) 630]) [1455, 3285, 3570, 1830] := refl
+
+-- Only 0, 1 and 2 are answers of a stop. langc ends with 126 when it cannot start a program.
+def lawAnswer : Path (List (Option (Prod Bytes Nat))) (map answerOf [procExited 0 b"gone\n" b"", procExited 1 b"left\n" b"", procExited 2 b"no run\n" b"", procExited 3 b"other\n" b"", procExited 126 b"" b"no program\n", procSignaled 9 b"gone\n" b"", procSpawnFailed fsIo, procTimedOut b"gone\n" b"", procOver]) [some (pair b"gone\n" 0), some (pair b"left\n" 1), some (pair b"no run\n" 2), none, none, none, none, none, none] := refl
+
+-- SCRIPTS
+
+def langcPath : Text := "/Users/oobi/.local/bin/langc"
+
+-- The path of the program that has the entries stop, guard0 and guard: this file.
+def Program : Type 0 := Text
+
+-- The usual place of this file, for a stop by hand. A copy at another place gets its own path as PROGRAM.
+def usualProgram : Program := "/Users/oobi/Documents/errand-workflow/runner/stop.lang"
+
+
+def idle : Script Unit := scriptPure Unit unit
+
+def textOr : Bytes -> Text := fun (b : Bytes) => option "" (fun (t : Text) => t) (bytesToText b)
+
+def onUnit : (A : Type 0) -> Script Unit -> Script A -> Script A := fun (A : Type 0) (a : Script Unit) (b : Script A) => scriptBind Unit A a (fun (_ : Unit) => b)
+
+-- Milliseconds as a duration.
+def lasting : Int -> Duration := fun (ms : Int) => option (durationOfNanos 0) (fun (n : Nat) => durationOfNanos n) (intToNat (intMul ms 1000000))
+
+def specAt : Folder -> Duration -> Nat -> Argv -> Option CmdSpec := fun (dir : Folder) (d : Duration) (cap : Nat) (av : Argv) => bind (cmdSpec (map textToBytes av) d cap 65536) (fun (c : CmdSpec) => bind (fsPath (textToBytes dir)) (fun (p : FsPath) => cmdWithCwd p c))
+
+def runAt : Folder -> Duration -> Nat -> Argv -> Script ProcResult := fun (dir : Folder) (d : Duration) (cap : Nat) (av : Argv) => option (scriptPure ProcResult (procSpawnFailed fsIo)) (fun (c : CmdSpec) => procRun c b"") (specAt dir d cap av)
+
+def onPath : (FsPath -> Script (Result FsErr Unit)) -> Text -> Script Unit := fun (f : FsPath -> Script (Result FsErr Unit)) (p : Text) => option idle (fun (q : FsPath) => scriptBind (Result FsErr Unit) Unit (f q) (fun (_ : Result FsErr Unit) => idle)) (fsPath (textToBytes p))
+
+def makeDir : Text -> Script Unit := onPath (fun (q : FsPath) => fsMkdir q true)
+
+def outputOf : ProcResult -> Option Bytes := fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => some out) (fun (_ : Nat) (_ _ : Bytes) => none) (fun (_ : FsErr) => none) (fun (_ _ : Bytes) => none) none r
+
+def readOf : ProcResult -> Table := fun (r : ProcResult) => lean Table (fun (_ : Unit) => option nil tableOf (outputOf r)) nil
+
+-- lsof writes ASCII only with LC_ALL=C. Its exit code is 1 when one number of a list is gone, so the code does not count.
+def lookFrom : Folder -> Argv -> Script Table := fun (dir : Folder) (more : Argv) => scriptMap ProcResult Table readOf (runAt dir (lasting 3000) 8388608 (listAppend ["/usr/bin/env", "LC_ALL=C", "/usr/sbin/lsof", "-w", "-n", "-P", "-d", "cwd", "-F", "pgRcn"] more))
+
+def codeOf : ProcResult -> Nat := fun (r : ProcResult) => fold (fun (c : Nat) (_ _ : Bytes) => c) (fun (_ : Nat) (_ _ : Bytes) => 1) (fun (_ : FsErr) => 1) (fun (_ _ : Bytes) => 1) 1 r
+
+-- A folder for the own looks. /bin/mkdir fails if another process made it before, and fsMkdir does not.
+def claim : RunDir -> Script (Option Folder) := fun (run : RunDir) => scriptBind UtcTime (Option Folder) utcNow (fun (u : UtcTime) => (fun (f : Folder) => scriptMap ProcResult (Option Folder) (fun (r : ProcResult) => boolIf (sameNat (codeOf r) 0) (some f) none) (runAt "/" (lasting 3000) 65536 ["/bin/mkdir", f])) "{run}/guard/{intToText (natToInt (utcTimeMicros u))}")
+
+-- Without an own folder, for example on a full disk, the looks start in RUNDIR/guard. Then a tool that also looks there spares its agent.
+def ownSpot : RunDir -> Script Spot := fun (run : RunDir) => scriptMap (Option Folder) Spot (fun (o : Option Folder) => pair run (option "{run}/guard" (fun (f : Folder) => f) o)) (fold (fun (s : Script (Option Folder)) => scriptBind (Option Folder) (Option Folder) s (fun (o : Option Folder) => option (claim run) (fun (f : Folder) => scriptPure (Option Folder) (some f)) o)) (scriptPure (Option Folder) none) 5)
+
+def lookWith : Spot -> Argv -> Script Table := fun (me : Spot) (more : Argv) => scriptMap Table Table (mineOf me) (lookFrom (second me) more)
+
+def look : Spot -> Script Table := fun (me : Spot) => lookWith me nil
+
+-- Do a script again and again until it gives a value: at most 2 to the power 20 times.
+def until : (A : Type 0) -> Script (Option A) -> Script (Option A) := fun (A : Type 0) (once : Script (Option A)) => fold (fun (s : Script (Option A)) => scriptBind (Option A) (Option A) s (fun (r : Option A) => option s (fun (a : A) => scriptPure (Option A) (some a)) r)) once 20
+
+def isLate : Int -> Instant -> Instant -> Bool := fun (ms : Int) (from to : Instant) => intLt (intMul ms 1000000) (natToInt (durationNanos (instantSince to from)))
+
+-- The table at the time when all these processes are gone, or when the wait is over. `none`: also 10 s after that no table was good.
+def lookOnce : Spot -> Stand -> List Pid -> Int -> Instant -> Stand -> Script Waited := fun (me : Spot) (start : Stand) (ps : List Pid) (ms : Int) (a : Instant) (x : Stand) => scriptBind Table Waited (look me) (fun (fresh : Table) => scriptBind Instant Waited monotonicNow (fun (b : Instant) => (fun (w : Waited) => onUnit Waited (option (sleepBounded (lasting 50)) (fun (_ : Option Table) => idle) (second w)) (scriptPure Waited w)) (judged (first me) start ps (pair (isLate ms a b) (isLate (intAdd ms 10000) a b)) x fresh)))
+
+-- Each good look goes into the memory. So the wait ends early only after two looks without all these processes.
+def untilGone : Spot -> Stand -> List Pid -> Int -> Script Waited := fun (me : Spot) (start : Stand) (ps : List Pid) (ms : Int) => scriptBind Instant Waited monotonicNow (fun (a : Instant) => (fun (go : Stand -> Script Waited) => go start) (fold (fun (g : Stand -> Script Waited) => fun (x : Stand) => scriptBind Waited Waited (g x) (fun (w : Waited) => option (g (first w)) (fun (_ : Option Table) => scriptPure Waited w) (second w))) (lookOnce me start ps ms a) 20))
+
+-- The longest wait after each step, in milliseconds. All together it is below the 4.5 s of the handler.
+def waits : List (Prod Nat Int) := [pair 0 300, pair 1 1000, pair 2 500, pair 3 500]
+
+-- Each step takes its numbers from the plan of the last table: who is still the same process, and who is new below them. Without a good table no more signals are sent.
+def doPhases : Spot -> Stand -> Script Pass := fun (me : Spot) (start : Stand) => fold (fun (w : Prod Nat Int) (rest : Stand -> Script Pass) => fun (x : Stand) => (fun (s : Phase) => option (rest x) (fun (_ : Pid) => onUnit Pass (option idle (fun (av : Argv) => scriptMap ProcResult Unit (fun (_ : ProcResult) => unit) (runAt "/" (lasting 2000) 65536 av)) (killArgs (first s) (shownIn x (second s)))) (scriptBind Waited Pass (untilGone me x (second s) (second w)) (fun (e : Waited) => (fun (unknown : Script Pass) => option unknown (option unknown (fun (_ : Table) => rest (first e))) (second e)) (scriptPure Pass (passOf (first me) (first e) none))))) (listGet (second s) 0)) (stepAt (first (second x)) (first w))) (fun (x : Stand) => scriptPure Pass (endOf x)) waits start
+
+
+-- At most 5 looks until a table has the row of the look itself.
+def firstLook : Spot -> Script (Option Table) := fun (me : Spot) => fold (fun (s : Script (Option Table)) => scriptBind (Option Table) (Option Table) s (fun (r : Option Table) => option (scriptMap Table (Option Table) (fun (t : Table) => boolIf (known (first me) t) (some t) none) (look me)) (fun (t : Table) => scriptPure (Option Table) (some t)) r)) (scriptPure (Option Table) none) 5
+
+-- One pass over the run. Without a first table the rows of the pass before go on to the next pass.
+def onePass : Spot -> Owed -> Script Pass := fun (me : Spot) (owed : Owed) => scriptBind (Option Table) Pass (firstLook me) (fun (a : Option Table) => scriptBind (Option Table) Pass (option (scriptPure (Option Table) none) (fun (_ : Table) => firstLook me) a) (fun (b : Option Table) => either (fun (p : Pass) => scriptPure Pass p) (doPhases me) (opening (first me) owed a b)))
+
+-- A failed write still permits cleanup, but cannot prevent later starts.
+def StopWrite : Type 0 := Result FsErr Unit
+def shut : RunDir -> Script StopWrite := fun (run : RunDir) => option (scriptPure StopWrite (resErr FsErr Unit fsIo)) (fun (q : FsPath) => fsWrite q b"stop\n") (fsPath (textToBytes "{run}/stop"))
+
+def writtenVerdict : RunDir -> StopWrite -> Verdict -> Verdict := fun (run : RunDir) (w : StopWrite) (v : Verdict) => resultCase FsErr Unit Verdict (fun (_ : FsErr) => pair "cannot write {run}/stop, so more jobs may start\n{first v}" 1) (fun (_ : Unit) => v) w
+
+def put : Bytes -> Script Unit := fun (b : Bytes) => scriptBind (Result StdioErr Unit) Unit (writeStdout b) (fun (_ : Result StdioErr Unit) => idle)
+
+def say : Text -> Script Unit := fun (t : Text) => put (textToBytes "{t}\n")
+
+def markPath : Spot -> Text := fun (me : Spot) => "{first me}/guard/{markOf me}"
+
+-- A tool without its claude is known only to the stop that saw both. If this stop dies or ends with something left, its mark stays,
+-- and no later stop says that nothing is left.
+def setMark : Spot -> Script Unit := fun (me : Spot) => (fun (bad : Script Unit) => option bad (fun (q : FsPath) => scriptBind (Result FsErr Unit) Unit (fsWrite q b"open\n") (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Script Unit) (fun (_ : FsErr) => bad) (fun (_ : Unit) => idle) r)) (fsPath (textToBytes (markPath me)))) (say "the mark {markPath me} cannot be written: if this stop ends with something left, a later stop does not know it")
+
+def dropMark : Spot -> Script Unit := fun (me : Spot) => onPath fsRemove (markPath me)
+
+-- At most 5 passes, until nothing is left.
+def passes : Spot -> Owed -> Script Pass := fun (me : Spot) (owed : Owed) => fold (fun (s : Script Pass) => scriptBind Pass Pass s (fun (x : Pass) => boolIf (isEmpty (first x)) (scriptPure Pass x) (onePass me (second x)))) (onePass me owed) 4
+
+def stopAll : Spot -> Script Left := fun (me : Spot) => onUnit Left (setMark me) (scriptBind Pass Left (passes me noDebt) (fun (x : Pass) => onUnit Left (boolIf (isEmpty (first x)) (dropMark me) idle) (scriptPure Left (first x))))
+
+-- A job starts nothing when the file `stop` is there, and also when nobody can say if it is there.
+def stopped : RunDir -> Script Bool := fun (run : RunDir) => option (scriptPure Bool true) (fun (p : FsPath) => scriptMap (Capped FsErr (List Bytes)) Bool (fun (r : Capped FsErr (List Bytes)) => fold (fun (bs : List Bytes) => intLt 0 (natToInt (listLen (filter (fun (b : Bytes) => textEndsWith "/stop" "/{textOr b}") bs)))) true (fun (_ : FsErr) => true) r) (fsList p 100000)) (fsPath (textToBytes run))
+
+-- Before the first pass of a start. Only this takes the file `stop` away.
+def openRun : RunDir -> Script Unit := fun (run : RunDir) => onUnit Unit (makeDir "{run}/guard") (onUnit Unit (makeDir "{run}/live") (onPath fsRemove "{run}/stop"))
+
+-- lsof shows real paths, so a run is always named by its real path.
+def realRun : Text -> Script (Sum Reason RunDir) := fun (dir : Text) => scriptMap ProcResult (Sum Reason RunDir) (fun (r : ProcResult) => option (inl "the run folder has no real path that is permitted: {dir}") (fun (d : RunDir) => inr d) (bind (bind (outputOf r) (fun (b : Bytes) => bytesToText b)) realOf)) (runAt dir (lasting 10000) 65536 ["/bin/pwd", "-P"])
+
+-- For the entry `one`: start the agent of a job in RUNDIR/live/JOB. `none`: nothing was started.
+-- SECONDS is the time for claude, all tries of this agent together. The agent gets it as last argument and must use it as the limit of claude.
+def startJob : RunDir -> JobName -> Seconds -> Argv -> Script (Option ProcResult) := fun (run : RunDir) (job : JobName) (seconds : Seconds) (av : Argv) => option (scriptPure (Option ProcResult) none) (fun (p : JobPlan) => onUnit (Option ProcResult) (makeDir "{run}/live/{job}") (scriptBind Bool (Option ProcResult) (stopped run) (fun (s : Bool) => boolIf s (scriptPure (Option ProcResult) none) (scriptMap ProcResult (Option ProcResult) (fun (r : ProcResult) => some r) (runAt "{run}/live/{job}" (lasting (intMul (second p) 1000)) 1048576 (first p)))))) (jobPlan job seconds av)
+
+def selfOf : Program -> Argv -> Argv := fun (program : Program) (more : Argv) => listAppend [langcPath, "run", program] more
+
+-- The stop as a process in its own group. A second signal or the time limit ends only stop0, and the stop goes on with its first table.
+def stopBeside : Program -> RunDir -> Duration -> Script ProcResult := fun (program : Program) (run : RunDir) (d : Duration) => runAt "/" d 65536 (selfOf program ["stop0", run, program])
+
+def report : Bytes -> Script Unit := fun (b : Bytes) => scriptBind (Result StdioErr Unit) Unit (writeStderr b) (fun (_ : Result StdioErr Unit) => idle)
+
+-- The handler of main. 4.5 s is below its 5 s, and the stop goes on by itself after that.
+def onStop : Program -> Text -> Interrupt -> Script ExitCode := fun (program : Program) (run : Text) (i : Interrupt) => scriptBind ProcResult ExitCode (stopBeside program run (lasting 4500)) (fun (r : ProcResult) => onUnit ExitCode (report (option b"the stop did not end in 4.5 s: it goes on by itself\n" (fun (b : Bytes) => b) (outputOf r))) (exit ExitCode (exitCodeClamp (fold 130 143 i))))
+
+-- Short looks at guard0 and xargs only, as long as both are there and main is alive.
+def stayQuiet : Spot -> Watch -> Script Unit := fun (me : Spot) (w : Watch) => scriptBind (Option Unit) Unit (until Unit (onUnit (Option Unit) (sleepBounded (lasting 500)) (scriptMap Table (Option Unit) (fun (t : Table) => boolIf (quiet w t) none (some unit)) (lookWith me ["-a", "-p", "{intToText (first w)},{intToText (second (second w))}"])))) (fun (_ : Option Unit) => idle)
+
+-- A round: at most 5 passes, then a pause if something is left or nothing is known. `seen`: the file `stop` was there after the guard wrote it.
+def guardRound : Spot -> Bool -> Owed -> Script Round := fun (me : Spot) (seen : Bool) (owed : Owed) => scriptBind Pass Round (passes me owed) (fun (x : Pass) => onUnit Round (boolIf (isEmpty (first x)) idle (sleepBounded (lasting 1000))) (scriptMap Bool Round (fun (there : Bool) => roundOf (boolAnd seen (boolNot there)) x) (stopped (first me))))
+
+-- The guard is the last net: it goes on, round after round with the rows of the round before, until nothing is left.
+-- It gives up only when a new start of the run took the file `stop` away: a guard of the old run must not end the new agents.
+def endRounds : Spot -> Script Nat := fun (me : Spot) => scriptBind Bool Nat (stopped (first me)) (fun (seen : Bool) => scriptMap Round Nat (fun (r : Round) => either (fun (_ : Owed) => 1) (fun (n : Nat) => n) r) ((fun (go : Owed -> Script Round) => go noDebt) (fold (fun (g : Owed -> Script Round) => fun (owed : Owed) => scriptBind Round Round (g owed) (fun (r : Round) => either g (fun (n : Nat) => scriptPure Round (inr n)) r)) (guardRound me seen) 20)))
+
+-- The mark of the guard stands as long as it works. It stays when the guard gives up.
+def endAll : Spot -> Script Nat := fun (me : Spot) => onUnit Nat (setMark me) (scriptBind StopWrite Nat (shut (first me)) (fun (w : StopWrite) => scriptBind Nat Nat (endRounds me) (fun (n : Nat) => onUnit Nat (boolIf (sameNat n 0) (dropMark me) idle) (scriptPure Nat (resultCase FsErr Unit Nat (fun (_ : FsErr) => 1) (fun (_ : Unit) => n) w)))))
+
+-- `inr`: the exit code of the guard. 0: the pool ended, or nothing is left. `inl`: one more full look, with this count.
+def guardStep : Spot -> Doubts -> Script Vigil := fun (me : Spot) (n : Doubts) => scriptBind Table Vigil (look me) (fun (t : Table) => (fun (w : Weighed) => option (onUnit Vigil (option (sleepBounded (lasting 500)) (stayQuiet me) (watchOf (first me) t)) (scriptPure Vigil (inl (second w)))) (fun (c : Option Unit) => option (scriptPure Vigil (inr 0)) (fun (_ : Unit) => scriptMap Nat Vigil (fun (k : Nat) => inr k) (endAll me)) c) (first w)) (weigh n (choose (first me) t)))
+
+-- At most 2 to the power 20 full looks, as in `until`. The count goes from look to look.
+def guardLoop : Spot -> Script Nat := fun (me : Spot) => scriptMap Vigil Nat (fun (r : Vigil) => either (fun (_ : Doubts) => 1) (fun (k : Nat) => k) r) ((fun (go : Doubts -> Script Vigil) => go 0) (fold (fun (g : Doubts -> Script Vigil) => fun (n : Doubts) => scriptBind Vigil Vigil (g n) (fun (r : Vigil) => either g (fun (k : Nat) => scriptPure Vigil (inr k)) r)) (guardStep me) 20))
+
+def pipeAt : Folder -> Duration -> Argv -> Bytes -> Duration -> Argv -> Script (Prod ProcResult ProcResult) := fun (dir : Folder) (d1 : Duration) (a1 : Argv) (input : Bytes) (d2 : Duration) (a2 : Argv) => option (scriptPure (Prod ProcResult ProcResult) (pair (procSpawnFailed fsIo) (procSpawnFailed fsIo))) (fun (c1 : CmdSpec) => option (scriptPure (Prod ProcResult ProcResult) (pair (procSpawnFailed fsIo) (procSpawnFailed fsIo))) (fun (c2 : CmdSpec) => procPipe c1 input c2) (specAt dir d2 65536 a2)) (specAt dir d1 1048576 a1)
+
+def endedItself : ProcResult -> Bool := fun (r : ProcResult) => fold (fun (_ : Nat) (_ _ : Bytes) => true) (fun (_ : Nat) (_ _ : Bytes) => false) (fun (_ : FsErr) => false) (fun (_ _ : Bytes) => false) false r
+
+def poolResult : Prod ProcResult ProcResult -> Sum Reason ProcResult := fun (rs : Prod ProcResult ProcResult) => boolIf (boolAnd (endedItself (first rs)) (boolNot (sameNat (codeOf (second rs)) 0))) (inl "the guard failed") (inr (first rs))
+
+-- Preserve a job exit or a cut pool. A normal pool still needs a successful guard.
+def lawGuardResult : Path (List (Sum Reason ProcResult)) ((fun (ok failed cut : ProcResult) => map poolResult [pair ok ok, pair failed ok, pair ok failed, pair ok (procSpawnFailed fsIo), pair ok (procTimedOut b"" b""), pair cut failed]) (procExited 0 b"" b"") (procExited 125 b"" b"") (procSignaled 9 b"" b"")) [inr (procExited 0 b"" b""), inr (procExited 125 b"" b""), inl "the guard failed", inl "the guard failed", inl "the guard failed", inr (procSignaled 9 b"" b"")] := refl
+
+-- One pass: xargs starts `one` with each job name, at most N at the same time, and the guard stands beside it.
+-- After a normal end there is no stop here: it would write the file `stop`, and the next pass would start nothing.
+-- SECONDS is the exact limit of xargs.
+def poolWithin : Program -> RunDir -> Argv -> List JobName -> Int -> Int -> Script (Sum Reason ProcResult) := fun (program : Program) (run : RunDir) (one : Argv) (js : List JobName) (n seconds : Int) => either (fun (e : Reason) => scriptPure (Sum Reason ProcResult) (inl e)) (fun (p : PoolPlan) => scriptBind (Prod ProcResult ProcResult) (Sum Reason ProcResult) (pipeAt "{run}/guard" (lasting (intMul seconds 1000)) (first p) (textToBytes (second p)) (lasting (intMul (intAdd seconds 120) 1000)) (selfOf program ["guard0", run, program, intToText (intAdd seconds 3600)])) (fun (rs : Prod ProcResult ProcResult) => onUnit (Sum Reason ProcResult) (boolIf (endedItself (first rs)) idle (scriptBind ProcResult Unit (stopBeside program run (lasting 300000)) (fun (r : ProcResult) => report (option b"the stop after the time limit gave no result\n" (fun (b : Bytes) => b) (outputOf r))))) (scriptPure (Sum Reason ProcResult) (poolResult rs)))) (poolPlan run one js n)
+
+-- The pool of a run: SECONDS counts only the time of claude, and the reserves come on top. guard0 has 120 s more than xargs, and the guard 3600 s more.
+def pool : Program -> RunDir -> Argv -> List JobName -> Int -> Int -> Script (Sum Reason ProcResult) := fun (program : Program) (run : RunDir) (one : Argv) (js : List JobName) (n seconds : Int) => poolWithin program run one js n (poolSeconds n (natToInt (listLen js)) seconds)
+
+-- ENTRIES
+
+def argAt : List Bytes -> Nat -> Text := fun (bs : List Bytes) (n : Nat) => option "" textOr (listGet bs n)
+
+def withArgs : ((Nat -> Text) -> Script ExitCode) -> Script ExitCode := fun (f : (Nat -> Text) -> Script ExitCode) => scriptBind (List Bytes) ExitCode argv (fun (bs : List Bytes) => f (argAt bs))
+
+def endsWith : Nat -> Script ExitCode := fun (code : Nat) => scriptPure ExitCode (exitCodeClamp code)
+
+
+
+
+
+def leftText : Left -> Text := fun (l : Left) => option "the table of the processes could not be read, so nothing is known" (fun (ps : List Pid) => boolIf (sameNat (listLen ps) 0) "no process of the run is left" "still there: {textJoin " " (map (fun (p : Pid) => intToText p) ps)}") l
+
+def verdictOf : RunDir -> Left -> List MarkName -> Verdict := fun (run : RunDir) (l : Left) (ms : List MarkName) => boolIf (isEmpty l) (boolIf (sameNat (listLen ms) 0) (pair (leftText l) 0) (pair "another stop or guard of this run still works, or it ended with something left. Start the stop again. If this text comes again, look for tools of the run yourself. When none is alive, delete {textJoin " " (map (fun (m : MarkName) => "{run}/guard/{m}") ms)}" 1)) (pair (leftText l) 1)
+
+def lawStopWrite : Path (List Verdict) (map (fun (w : StopWrite) => writtenVerdict "/r" w (verdictOf "/r" (some nil) noMarks)) [resOk FsErr Unit unit, resErr FsErr Unit fsPermission]) [pair "no process of the run is left" 0, pair "cannot write /r/stop, so more jobs may start\nno process of the run is left" 1] := refl
+
+-- Exit code 0 only without a process and without a mark.
+def lawVerdict : Path (List Nat) (map (fun (c : Prod Left (List MarkName)) => second (verdictOf "/x/run1" (first c) (second c))) [pair (some nil) noMarks, pair (some nil) ["open-7"], pair (some [90]) noMarks, pair (some [90]) ["open-7"], pair notKnown noMarks, pair notKnown ["open-7"]]) [0, 1, 1, 1, 1, 1] := refl
+
+def bare : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeClamp 130)
+
+def hasGuard : RunDir -> Script Bool := fun (run : RunDir) => option (scriptPure Bool false) (fun (p : FsPath) => scriptMap (Capped FsErr (List Bytes)) Bool (fun (r : Capped FsErr (List Bytes)) => fold (fun (_ : List Bytes) => true) true (fun (_ : FsErr) => false) r) (fsList p 1000)) (fsPath (textToBytes "{run}/guard"))
+
+-- If nobody can read the folder, this counts as a mark.
+def marksOn : RunDir -> Script (List MarkName) := fun (run : RunDir) => (fun (unknown : List MarkName) => option (scriptPure (List MarkName) unknown) (fun (p : FsPath) => scriptMap (Capped FsErr (List Bytes)) (List MarkName) (fun (r : Capped FsErr (List Bytes)) => fold (fun (bs : List Bytes) => marksIn (map textOr bs)) unknown (fun (_ : FsErr) => unknown) r) (fsList p 100000)) (fsPath (textToBytes "{run}/guard"))) ["open-"]
+
+-- Another stop or the guard gets up to 5 s to end its work.
+def marksLeft : RunDir -> Script (List MarkName) := fun (run : RunDir) => scriptBind Instant (List MarkName) monotonicNow (fun (a : Instant) => scriptMap (Option (List MarkName)) (List MarkName) (option ["open-"] (fun (ms : List MarkName) => ms)) (until (List MarkName) (scriptBind (List MarkName) (Option (List MarkName)) (marksOn run) (fun (ms : List MarkName) => scriptBind Instant (Option (List MarkName)) monotonicNow (fun (b : Instant) => boolIf (boolOr (sameNat (listLen ms) 0) (isLate 5000 a b)) (scriptPure (Option (List MarkName)) (some ms)) (onUnit (Option (List MarkName)) (sleepBounded (lasting 100)) (scriptPure (Option (List MarkName)) none)))))))
+
+def stopReport : RunDir -> StopWrite -> Script Verdict := fun (run : RunDir) (w : StopWrite) => scriptBind Left Verdict (scriptBind Spot Left (ownSpot run) stopAll) (fun (l : Left) => scriptMap (List MarkName) Verdict (fun (ms : List MarkName) => writtenVerdict run w (verdictOf run l ms)) (boolIf (isEmpty l) (marksLeft run) (scriptPure (List MarkName) noMarks)))
+
+def stopRun : RunDir -> Script ExitCode := fun (run : RunDir) => scriptBind Bool ExitCode (hasGuard run) (fun (g : Bool) => boolIf g (scriptBind Verdict ExitCode (scriptBind StopWrite Verdict (shut run) (stopReport run)) (fun (v : Verdict) => onUnit ExitCode (say (first v)) (endsWith (second v)))) (onUnit ExitCode (say "there is no run in this folder: {run}") (endsWith 2)))
+
+-- The stop by hand is cut. The stop beside it has its own group, so it goes on.
+def stopCut : Interrupt -> Script ExitCode := fun (_ : Interrupt) => onUnit ExitCode (say "the stop was cut, but what it started goes on. Start it again: exit 0 says that nothing is left.") (exit ExitCode (exitCodeClamp 130))
+
+def withRun : (RunDir -> Script ExitCode) -> Text -> Script ExitCode := fun (f : RunDir -> Script ExitCode) (dir : Text) => scriptBind (Sum Reason RunDir) ExitCode (realRun dir) (fun (r : Sum Reason RunDir) => either (fun (e : Reason) => onUnit ExitCode (say e) (endsWith 2)) f r)
+
+-- stopNow RUNDIR: the work itself. Exit 0 only if no process of the run is left. A spared process counts as left, and so does the mark of another stop.
+def stopNow : Entry := entryOf 1073741824 0 (withArgs (fun (at : Nat -> Text) => withRun stopRun (at 0))) bare
+
+-- stop0 RUNDIR PROGRAM: only the parent of `stopNow`. That one has its own group and survives.
+def stop0 : Entry := entryOf 16777216 0 (withArgs (fun (at : Nat -> Text) => scriptBind ProcResult ExitCode (runAt "/" (lasting 300000) 65536 (selfOf (at 1) ["stopNow", at 0])) (fun (r : ProcResult) => onUnit ExitCode (put (option b"the stop gave no result\n" (fun (b : Bytes) => b) (outputOf r))) (endsWith (codeOf r))))) bare
+
+-- stop RUNDIR PROGRAM: the stop by hand. PROGRAM is the full path of this file, and it can be left out at the usual place.
+-- Exit 0 means the stop file was written and nothing is left. Exit 1 means the write failed, cleanup is incomplete or the result is unknown.
+-- Exit 2 means there is no such run. Exit 130 means the caller was interrupted and the stop goes on.
+def stop : Entry := entryOf 1073741824 256 (withArgs (fun (at : Nat -> Text) => withRun (fun (run : RunDir) => scriptBind ProcResult ExitCode (stopBeside (boolIf (textEq (at 1) "") usualProgram (at 1)) run (lasting 310000)) (fun (r : ProcResult) => option (onUnit ExitCode (say "no stop could start beside this program, so it does the work itself: do not cut it") (stopRun run)) (fun (a : Prod Bytes Nat) => onUnit ExitCode (put (first a)) (endsWith (second a))) (answerOf r))) (at 0))) stopCut
+
+-- guard RUNDIR starts in RUNDIR/guard. Exit 0 means the pool ended or cleanup succeeded.
+-- Exit 1 means the guard could not write the stop file or gave up, for example when a new start took the run.
+def guard : Entry := entryOf 1073741824 0 (withArgs (fun (at : Nat -> Text) => scriptBind Spot ExitCode (ownSpot (at 0)) (fun (me : Spot) => scriptBind Nat ExitCode (guardLoop me) endsWith))) bare
+
+-- guard0 RUNDIR PROGRAM SECONDS: only the parent of the guard. The guard has its own group and survives.
+def guard0 : Entry := entryOf 16777216 0 (withArgs (fun (at : Nat -> Text) => scriptBind ProcResult ExitCode (runAt "{at 0}/guard" (lasting (intMul 1000 (option 60 (fun (n : Int) => n) (textToInt (at 2))))) 65536 (selfOf (at 1) ["guard", at 0])) (fun (r : ProcResult) => endsWith (codeOf r)))) bare

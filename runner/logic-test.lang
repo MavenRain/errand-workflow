@@ -1,0 +1,187 @@
+-- Test of logic.lang. Entries:
+-- main: compares logic.lang with the logic of the first runner on the same inputs, and checks wrong copies.
+-- api: compares LOGIC-API.md with the source.
+-- tell: prints the results that main compares. This file runs beside both logic programs without a change.
+import "logic.lang" (Ending, Final, Fit, Halt, Job, JobName, Kept, Ledger, Micros, Problem, Record, Schema, Span, Unsupported, admitAll, answerLine, askJob, charge, checkReply, costing, crashNote, decodeRecord, encodeRecord, endingText, errorLine, failedLine, finalLine, halted, haltedByTime, hookLine, isUnknownShape, jobK, jobKey, jobL, jobName, joined, kind,ledger, mayRetry, namesOf, nestedReply, nestedSchema, neverRan, newRecord, newsLine, obj, orEmpty, overBudgetSubtype, overlap, planPass, recCalls, recCost, recEnding, recModel, recModels, recSpan, recordOfRun, replyFits, resumeOf, retryLine, rowSchema, runEvents, saidLine, sampleJob, sentMisfitSubtype, settle, spentOf, storedIn, textsJson, total, usdText, usdToMicros)
+
+def LawName : Type 0 := Text
+
+-- (exit code, stdout): the code is -1 if the program did not end by itself.
+def Ran : Type 0 := Prod Int Text
+
+-- (name of the copy, (old text, new text))
+def Wrong : Type 0 := Prod Text (Prod Text Text)
+
+def Problems : Type 0 := List Text
+
+def Names : Type 0 := Map Text Unit
+
+def runnerDir : Text := "/Users/oobi/Documents/errand-workflow/runner"
+
+def firstDir : Text := "/Users/oobi/Documents/no-js-work/trial"
+
+def langc : Text := "/Users/oobi/.local/bin/langc"
+
+def noTexts : List Text := nil
+
+def noNames : Names := mapEmpty
+
+def size : List Text -> Int := fun (ts : List Text) => natToInt (listLen ts)
+
+def nth : List Text -> Nat -> Text := fun (ts : List Text) (n : Nat) => orEmpty (listGet ts n)
+
+def namesIn : List Text -> Names := fun (ts : List Text) => fold (fun (t : Text) (m : Names) => mapInsert m t unit) noNames ts
+
+def isKnown : Names -> Text -> Bool := fun (m : Names) (t : Text) => option false (fun (_ : Unit) => true) (mapLookup m t)
+
+-- The law that refused a program. None for each other end of the check.
+def caughtBy : Ran -> Option LawName := fun (r : Ran) => boolIf (intEq (first r) 1) (listGet (filter (textStartsWith "law") [nth (textSplit "\"" (nth (textSplit "\"code\":\"PATH_END\",\"def\":\"" (second r)) 1)) 0]) 0) none
+
+-- The text with the change. None if the old text is not there exactly one time.
+def changed : Wrong -> Text -> Option Text := fun (w : Wrong) (t : Text) => (fun (parts : List Text) => boolIf (intEq (size parts) 2) (some (textJoin (second (second w)) parts)) none) (textSplit (first (second w)) t)
+
+-- What the source must have for one code span of the API file. None if the span makes no claim.
+def wanted : Text -> Option Text := fun (span : Text) => (fun (ws : List Text) => boolIf (textEq (nth ws 1) ":") (some "def {span}") (boolIf (textEq (nth ws 1) "=") (some "def {textJoin " : Type 0 := " (textSplit " = " span)}") (boolIf (boolAnd (textStartsWith "law" span) (intEq (size ws) 1)) (some "def {span}") none))) (textSplit " " span)
+
+-- What one definition line of the source can answer: its signature, its name and, for an alias, the full line.
+def headsOf : Text -> List Text := fun (line : Text) => listAppend [nth (textSplit " :=" line) 0, "def {nth (textSplit " " line) 1}"] (boolIf (intEq (size (textSplit " : Type 0 := " line)) 2) [line] nil)
+
+def isKeyLine : Text -> Bool := fun (t : Text) => textStartsWith "key " t
+
+-- Each line starts with its own name. The key lines must all differ, all other lines must be equal.
+def differing : List Text -> List Text -> Problems := fun (old new : List Text) => (fun (inOld inNew : Names) => listAppend (map (fun (t : Text) => "same key: {t}") (filter (fun (t : Text) => boolAnd (isKeyLine t) (isKnown inNew t)) old)) (listAppend (map (fun (t : Text) => "only old: {t}") (filter (fun (t : Text) => boolNot (boolOr (isKeyLine t) (isKnown inNew t))) old)) (map (fun (t : Text) => "only new: {t}") (filter (fun (t : Text) => boolNot (boolOr (isKeyLine t) (isKnown inOld t))) new)))) (namesIn old) (namesIn new)
+
+def lawTools : Path (Prod (List (Option LawName)) (Prod (List (Option Text)) (Prod (List (Option Text)) (Prod (List Text) Problems)))) (pair (map caughtBy [pair 1 "\{\"code\":\"PATH_END\",\"def\":\"lawA\",\"line\":1}", pair 0 "\{\"code\":\"PATH_END\",\"def\":\"lawA\"}", pair 1 "\{\"code\":\"PATH_END\",\"def\":\"total\"}", pair 1 "\{\"code\":\"TYPE\",\"def\":\"lawA\"}"]) (pair (map (changed (pair "x" (pair "b" "c"))) ["abd", "add", "abb"]) (pair (map wanted ["a : T -> U", "X = T", "lawA", "a b", "replied"]) (pair (headsOf "def X : Type 0 := T") (differing ["key a: 1", "key b: 1", "r: 1", "s: 2"] ["key a: 1", "key b: 2", "r: 1", "s: 3"]))))) (pair [some "lawA", none, none, none] (pair [some "acd", none, none] (pair [some "def a : T -> U", some "def X : Type 0 := T", some "def lawA", none, none] (pair ["def X : Type 0", "def X", "def X : Type 0 := T"] ["same key: key a: 1", "only old: s: 2", "only new: s: 3"])))) := refl
+
+-- The inputs. The streams are those of the laws about endings.
+
+def streams : List (List Json) := [[errorLine "rate_limit", failedLine "success" jsonNull], [errorLine "server_error", failedLine "success" (jsonInt 529)], [failedLine "success" (jsonInt 401)], [errorLine "zebra", failedLine "success" jsonNull], [newsLine "rejected", failedLine "success" jsonNull], [newsLine "rejected", errorLine "billing_error", newsLine "allowed_warning", failedLine "success" jsonNull], [errorLine "authentication_failed"], [errorLine "overloaded", failedLine "error_during_execution" jsonNull], [newsLine "rejected", saidLine "<synthetic>" nil, failedLine "success" jsonNull], [failedLine "error_max_turns" (jsonInt 529)], [saidLine "<synthetic>" nil, failedLine "success" jsonNull], [answerLine], [answerLine, failedLine "success" jsonNull], [errorLine "overloaded", answerLine], [newsLine "allowed", newsLine "allowed_warning"], [newsLine "rejected", answerLine], [newsLine "rejected", newsLine "allowed"], [retryLine], [errorLine "max_output_tokens", finalLine "success" false "0.02" (jsonText "yes")], [answerLine, failedLine "zebra" jsonNull], [retryLine, finalLine "error_max_turns" false "0.02" jsonNull], [retryLine, failedLine overBudgetSubtype jsonNull], [retryLine, answerLine, failedLine sentMisfitSubtype jsonNull], [retryLine, newsLine "allowed", newsLine "rejected"], [finalLine "success" false "0.02" (jsonText "yes"), errorLine "billing_error"], [retryLine, hookLine], nil, runEvents, [finalLine "success" false "0.01" (jsonInt 3)], [finalLine "success" false "0.0060726800000000004" (jsonText "yes")]]
+
+def halts : List (Prod Text Halt) := [pair "exit 0" (halted 0), pair "exit 1" (halted 1), pair "exit 143" (halted 143), pair "time limit" haltedByTime, pair "no start" (neverRan "not found")]
+
+def schemas : List Schema := [kind "string", kind "integer", kind "number", kind "boolean", kind "null", kind "array", kind "object", kind "zebra", rowSchema, nestedSchema, obj [pair "type" (jsonText "string"), pair "enum" (textsJson ["a", "b"])], obj [pair "type" (jsonText "string"), pair "zebra" (jsonInt 1)], jsonNull]
+
+def orNull : Option Json -> Json := fun (o : Option Json) => option jsonNull (fun (j : Json) => j) o
+
+def values : List Json :=[jsonText "a", jsonText "zebra", jsonInt 1, orNull (jsonDecode "1.5"), jsonBool true, jsonNull, jsonArray [jsonInt 1], obj nil, nestedReply, obj [pair "n" (jsonInt 1)], obj [pair "n" (jsonText "x")], obj [pair "n" (jsonInt 1), pair "m" (jsonInt 2)]]
+
+def storedFiles : List Text := ["results/edit", "results/opus", "results/refusal", "results/sonnet", "results/tools", "failed/budget", "failed/misfit"]
+
+-- What tell prints.
+
+def yesNo : Bool -> Text := fun (b : Bool) => boolIf b "yes" "no"
+
+def micros : Option Micros -> Text := fun (o : Option Micros) => option "none" (fun (m : Micros) => intToText m) o
+
+def listed : List Text -> Text := fun (ts : List Text) => textJoin "," ts
+
+def ledgerText : Ledger -> Text := fun (l : Ledger) => "{intToText (first l)}/{intToText (first (second l))}/{intToText (second (second l))}"
+
+-- The stored form with a fixed key, because the key is a wanted difference.
+def shown : Record -> Text := fun (r : Record) => orEmpty (bytesToText (encodeRecord (newRecord (pair "k" (recModel r)) (recEnding r) (recCost r) (recSpan r) (pair (recCalls r) (recModels r)))))
+
+def again : Job -> Option Bytes -> Text := fun (j : Job) (o : Option Bytes) => either (fun (w : Text) => "run, {w}") (fun (r : Record) => "keep, {endingText (recEnding r)}") (resumeOf j o)
+
+def facts : Record -> Text := fun (r : Record) => "{endingText (recEnding r)} | shape {yesNo (isUnknownShape (recEnding r))} | {intToText (recCost r)} | retry {yesNo (mayRetry sampleJob 1 (recEnding r))} {yesNo (mayRetry sampleJob 2 (recEnding r))} | {again sampleJob (some (encodeRecord r))} | {shown r}"
+
+def rawOf : List Json -> Text -> Bytes := fun (es : List Json) (tail : Text) => textToBytes "{textJoin "" (map (fun (e : Json) => "{jsonPrint e}\n") es)}{tail}"
+
+def streamRow : Text -> Halt -> Bytes -> Text := fun (name : Text) (h : Halt) (out : Bytes) => (fun (r : Record) => "stream {name}: {facts r} | {option "no note" (fun (b : Bytes) => orEmpty (bytesToText b)) (crashNote r (procExited 1 out b"why"))}") (recordOfRun sampleJob (pair 3 9) h out)
+
+def noneNumbered : (A : Type 0) -> List (Prod Text A) := fun (A : Type 0) => nil
+
+def numbered : (A : Type 0) -> List A -> List (Prod Text A) := fun (A : Type 0) (xs : List A) => second (fold (fun (x : A) (s : Prod Int (List (Prod Text A))) => pair (intAdd (first s) 1) (cons (pair (intToText (first s)) x) (second s))) (pair 1 (noneNumbered A)) xs)
+
+def streamRows : List Text := bind (numbered (List Json) streams) (fun (s : Prod Text (List Json)) => bind halts (fun (h : Prod Text Halt) => map (fun (c : Prod Text Text) => streamRow "{first s}, {first h}, {first c}" (second h) (rawOf (second s) (second c))) [pair "whole" "", pair "cut" "\{\"type\":"]))
+
+def fitText : Fit -> Text := fun (f : Fit) => "{yesNo (replyFits f)}, {either (fun (u : Unsupported) => "cannot check: {textJoin "; " u}") (fun (ps : List Problem) => textJoin "; " ps) f}"
+
+def replyRows : List Text := bind (numbered Schema schemas) (fun (s : Prod Text Schema) => map (fun (v : Prod Text Json) => "reply {first s} {first v}: {fitText (checkReply (second s) (second v))}") (numbered Json values))
+
+def recordOf : Job -> Bytes := fun (j : Job) => encodeRecord (recordOfRun j (pair 3 9) (halted 0) (rawOf [finalLine "success" false "0.02" (jsonText "yes")] ""))
+
+def kept : List Kept := [pair sampleJob (some (recordOf sampleJob)), pair jobK none, pair jobL (some b"{")]
+
+def planText : Prod Ledger (Prod (List Job) (Prod (List JobName) (List JobName))) -> Text := fun (p : Prod Ledger (Prod (List Job) (Prod (List JobName) (List JobName)))) => "{ledgerText (first p)} start {listed (map jobName (first (second p)))} pool {listed (first (second (second p)))} held {listed (second (second (second p)))}"
+
+def moneyRows : List Text := listAppend (map (fun (t : Text) => "usd {t}: {micros (usdToMicros t)}") ["0.0060726800000000004", "0", "0.05", "0.0000001", "1e-7", "1.5e1", "0.1234560000000000000000000001", "1E+1", "0.10", "-0.1", "null", "1e-500", "", "12.", ".5", "1e3"]) (listAppend (map (fun (f : Prod Text (Option Final)) => "charge {first f}: {intToText (charge 50000 (second f))}") (numbered (Option Final) [some (finalLine "success" false "0.02" jsonNull), some (finalLine "success" false "null" jsonNull), some (obj [pair "total_cost_usd" (jsonText "0.02")]), none])) (listAppend (map (fun (m : Micros) => "text {intToText m}: {usdText m}") [0, 1, 6073, 1500000, 25000000]) (map (fun (s : Prod Text (Prod Int (List Text))) => "spent {first s}: {intToText (spentOf 50000 (first (second s)) (second (second s)))}") (numbered (Prod Int (List Text)) [pair 0 nil, pair 2 ["20000"], pair 3 ["20000", "x", "5"], pair 2 ["20000", "30000"], pair 1 nil]))))
+
+def runRows : List Text := listAppend (map (fun (l : Prod Text Ledger) => "admit {first l}: {(fun (p : Prod Ledger (Prod (List JobName) (List JobName))) => "{ledgerText (first p)} start {listed (first (second p))} held {listed (second (second p))}") (namesOf (admitAll (second l) [costing "a" 5 2, costing "b" 7 1, costing "c" 1 1]))}") (numbered Ledger [ledger 20 0, ledger 16 0, ledger 30 13, ledger 9 0])) (listAppend (map (fun (l : Prod Text Ledger) => "plan {first l}: {planText (planPass (second l) kept)}") (numbered Ledger [ledger 150000 0, ledger 8 7, ledger 200000 0])) (listAppend (map (fun (w : Prod Text (List Span)) => "overlap {first w}: {intToText (overlap (second w))}") (numbered (List Span) [nil, [pair 0 10], [pair 0 10, pair 10 20], [pair 0 10, pair 5 20, pair 6 7, pair 8 9], [pair 3 9, pair 0 10, pair 1 4, pair 2 5]])) (listAppend (map (fun (o : Prod Text (Option Bytes)) => "resume {first o}: {again sampleJob (second o)}") (numbered (Option Bytes) [none, some b"{", some b"", some (recordOf jobK), some (recordOf sampleJob)])) ["settle: {ledgerText (settle (costing "a" 5 2) 7 (pair 20 (pair 1 14)))}", "names stored: {listed (storedIn kept)}", "total: {intToText (total [1, 2, 3])}"])))
+
+def keyRows : List Text := map (fun (j : Prod Text Job) => "key {first j}: {jobKey (second j)}") (numbered Job [sampleJob, jobK, jobL, costing "a" 5 2, askJob "ab" "c" "d" "m" ["-a", "b"], askJob "ab" "c" "d" "m" nil, askJob "" "" "" "" nil])
+
+def storedRow : Text -> Bytes -> Text := fun (name : Text) (b : Bytes) => option "damaged file: {name}" (fun (r : Record) => "stored {name}: same bytes {yesNo (bytesEq (encodeRecord r) b)} | {facts r}") (decodeRecord b)
+
+-- Files, processes and the entries.
+
+def textOr : Bytes -> Text := fun (b : Bytes) => orEmpty (bytesToText b)
+
+def readBytes : Text -> Script Bytes := fun (p : Text) => option (scriptPure Bytes b"") (fun (q : FsPath) => scriptMap (Capped FsErr Bytes) Bytes (fun (r : Capped FsErr Bytes) => fold (fun (b : Bytes) => b) b"" (fun (_ : FsErr) => b"") r) (fsRead q 2097152)) (fsPath (textToBytes p))
+
+def readText : Text -> Script Text := fun (p : Text) => scriptMap Bytes Text textOr (readBytes p)
+
+def FixturePath : Type 0 := Text
+def FixtureWrite : Type 0 := Result FsErr Unit
+def fixtureProblems : FixturePath -> FixtureWrite -> Problems := fun (p : FixturePath) (r : FixtureWrite) => resultCase FsErr Unit Problems (fun (_ : FsErr) => cons "cannot prepare {p}" nil) (fun (_ : Unit) => nil) r
+
+def lawFixtureWrite : Path (List Problems) (map (fixtureProblems "build/old/logic.lang") [resOk FsErr Unit unit, resErr FsErr Unit fsPermission, resErr FsErr Unit fsIo]) [nil, ["cannot prepare build/old/logic.lang"], ["cannot prepare build/old/logic.lang"]] := refl
+
+def say : Text -> Script Unit := fun (t : Text) => scriptMap (Result StdioErr Unit) Unit (fun (_ : Result StdioErr Unit) => unit) (writeStdout (textToBytes "{t}\n"))
+
+-- Never check a stale copy after a failed directory or file write.
+def prepare : FixturePath -> (FsPath -> Script FixtureWrite) -> Script Unit := fun (p : FixturePath) (write : FsPath -> Script FixtureWrite) => scriptBind FixtureWrite Unit (option (scriptPure FixtureWrite (resErr FsErr Unit fsIo)) write (fsPath (textToBytes p))) (fun (r : FixtureWrite) => option (scriptPure Unit unit) (fun (why : Text) => scriptBind Unit Unit (say why) (fun (_ : Unit) => exit Unit (exitCodeClamp 1))) (listGet (fixtureProblems p r) 0))
+
+def writeText : FixturePath -> Text -> Script Unit := fun (p : FixturePath) (t : Text) => prepare p (fun (q : FsPath) => fsWrite q (textToBytes t))
+
+def makeDir : FixturePath -> Script Unit := fun (p : FixturePath) => prepare p (fun (q : FsPath) => fsMkdir q true)
+
+def noRun : Text -> Ran := fun (t : Text) => pair (intSub 0 1) t
+
+def ended : Nat -> Bytes -> Bytes -> Ran := fun (c : Nat) (out err : Bytes) => pair (natToInt c) (boolIf (bytesEq out b"") (textOr err) (textOr out))
+
+def ranOf : ProcResult -> Ran := fun (r : ProcResult) => fold ended (fun (_ : Nat) (_ _ : Bytes) => noRun "a signal") (fun (_ : FsErr) => noRun "no start") (fun (_ _ : Bytes) => noRun "the time limit") (noRun "too much output") r
+
+def runLangc : List Text -> Script Ran := fun (args : List Text) => option (scriptPure Ran (noRun "no command")) (fun (c : CmdSpec) => scriptMap ProcResult Ran ranOf (procRun c b"")) (cmdSpec (map textToBytes (cons langc args)) (durationOfNanos 200000000000) 8388608 1048576)
+
+def noProblems : Problems := nil
+
+def allOf : List (Script Problems) -> Script Problems := fun (ss : List (Script Problems)) => fold (fun (a b : Script Problems) => scriptBind Problems Problems a (fun (x : Problems) => scriptMap Problems Problems (fun (y : Problems) => listAppend x y) b)) (scriptPure Problems noProblems) ss
+
+def told : Text -> Problems -> Script Problems := fun (t : Text) (ps : Problems) => scriptMap Unit Problems (fun (_ : Unit) => ps) (say t)
+
+def unless : Bool -> Text -> Problems := fun (ok : Bool) (t : Text) => boolIf ok nil [t]
+
+def howMany : (Text -> Bool) -> List Text -> Int := fun (p : Text -> Bool) (ts : List Text) => size (filter p ts)
+
+def isFirstHalt : Text -> Bool := fun (t : Text) => boolAnd (textStartsWith "stream " t) (intEq (size (textSplit ", exit 0, whole: " t)) 2)
+
+def judged : Ran -> Ran -> Script Problems := fun (old new : Ran) => (fun (os ns : List Text) => (fun (streamCount storedCount keyCount : Int) => told "compared: {intToText (size os)} old lines, {intToText (size ns)} new lines, {intToText streamCount} streams, {intToText storedCount} stored records, {intToText keyCount} keys" (joined [differing os ns, unless (boolAnd (intEq (first old) 0) (intEq (first new) 0)) "tell did not end with 0: old {intToText (first old)}, new {intToText (first new)}", unless (intEq (size os) (size ns)) "the numbers of lines differ", unless (intLe 20 streamCount) "fewer than 20 streams", unless (intEq storedCount 7) "not 7 stored records", unless (intLe 5 keyCount) "fewer than 5 keys"])) (howMany isFirstHalt ns) (howMany (textStartsWith "stored ") ns) (howMany isKeyLine ns)) (textSplit "\n" (second old)) (textSplit "\n" (second new))
+
+def tellBoth : Script Problems := scriptBind Ran Problems (runLangc ["run", "{runnerDir}/build/old/logic-test.lang", "tell"]) (fun (old : Ran) => scriptBind Ran Problems (runLangc ["run", "{runnerDir}/logic-test.lang", "tell"]) (judged old))
+
+def wrongCopies : List Wrong := [pair "money-round" (pair "(intAdd d (intSub p 1)) by" "d by"), pair "money-unknown-cost" (pair "option cap (fun (m : Micros) => m)" "option 0 (fun (m : Micros) => m)"), pair "key-type" (pair "cons (first w) (cons (first (second w))" "(fun (x : List Text) => x) (cons (first (second w))"), pair "key-effort" (pair "(cons (effortWord (second (second w))) nil)" "nil"), pair "key-folder" (pair "cons (hexEncode (fsPathBytes (second l))) (" "(fun (x : List Text) => x) ("), pair "ending-cut" (pair "(endCut (eventsDamage e))" "(endCrashed code)"), pair "stop-record" (pair "(fun (_ : Stopped) => outStopped) s" "(fun (_ : Stopped) => outEnded (recordOfRun j w h out)) s"), pair "stop-cost" (pair "(fun (_ : Stopped) => stopLines)" "(fun (_ : Stopped) => cons \"0\" nil)")]
+
+def checkCopy : Text -> Text -> (Ran -> Script Problems) -> Script Problems := fun (name source : Text) (judge : Ran -> Script Problems) => (fun (dir : Text) => scriptBind Unit Problems (makeDir dir) (fun (_ : Unit) => scriptBind Unit Problems (writeText "{dir}/logic.lang" source) (fun (_ : Unit) => scriptBind Ran Problems (runLangc ["check", "--json", "{dir}/logic.lang"]) judge))) "{runnerDir}/build/wrong/{name}"
+
+def judgeWrong : Text -> Ran -> Script Problems := fun (name : Text) (r : Ran) => option (told "wrong copy {name}: NOT caught by a law, exit {intToText (first r)}" [" {name}: {textSlice (second r) 0 600}"]) (fun (l : LawName) => told "wrong copy {name}: caught by {l}" noProblems) (caughtBy r)
+
+def tryWrong : Text -> Wrong -> Script Problems := fun (source : Text) (w : Wrong) => option (told "wrong copy {first w}: the old text is not there exactly one time" ["{first w}: no copy"]) (fun (t : Text) => checkCopy (first w) t (judgeWrong (first w))) (changed w source)
+
+def judgeSame : Ran -> Script Problems := fun (r : Ran) => told "unchanged copy: exit {intToText (first r)}" (unless (intEq (first r) 0) "the unchanged copy has exit {intToText (first r)}")
+
+def codeOf : Problems -> Script ExitCode := fun (ps : Problems) => scriptMap Unit ExitCode (fun (_ : Unit) => exitCodeClamp (boolIf (intEq (size ps) 0) 0 1)) (say (boolIf (intEq (size ps) 0) "result: passed" "result: FAILED, {intToText (size ps)} problems\n{textSlice (textJoin "\n" ps) 0 6000}"))
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeClamp 130)
+
+def main : Entry := entryOf 1073741824 0 (scriptBind Text ExitCode (readText "{runnerDir}/logic.lang") (fun (source : Text) => scriptBind Text ExitCode (readText "{firstDir}/logic.lang") (fun (old : Text) => scriptBind Text ExitCode (readText "{runnerDir}/logic-test.lang") (fun (own : Text) => scriptBind Unit ExitCode (makeDir "{runnerDir}/build/old") (fun (_ : Unit) => scriptBind Unit ExitCode (writeText "{runnerDir}/build/old/logic.lang" old) (fun (_ : Unit) => scriptBind Unit ExitCode (writeText "{runnerDir}/build/old/logic-test.lang" own) (fun (_ : Unit) => scriptBind Problems ExitCode (allOf (cons tellBoth (cons (checkCopy "unchanged" source judgeSame) (map (tryWrong source) wrongCopies)))) codeOf))))))) onInt
+
+def tell : Entry := entryOf 1073741824 0 (scriptBind (List Text) ExitCode (fold (fun (f : Text) (rest : Script (List Text)) => scriptBind Bytes (List Text) (readBytes "{firstDir}/run1/{f}.json") (fun (b : Bytes) => scriptMap (List Text) (List Text) (fun (ts : List Text) => cons (storedRow f b) ts) rest)) (scriptPure (List Text) noTexts) storedFiles) (fun (stored : List Text) => scriptMap Unit ExitCode (fun (_ : Unit) => exitCodeClamp 0) (say (textJoin "\n" (map (fun (t : Text) => textJoin " " (textSplit "\n" t)) (joined [keyRows, moneyRows, runRows, replyRows, stored, streamRows])))))) onInt
+
+-- The spans between two back quotes. The last piece of the file is outside of them.
+def spansIn : Text -> List Text := fun (doc : Text) => second (fold (fun (t : Text) (s : Prod Bool (List Text)) => pair (boolNot (first s)) (boolIf (first s) (cons t (second s)) (second s))) (pair false noTexts) (textSplit "`" doc))
+
+def claimsIn : Text -> List Text := fun (doc : Text) => bind (spansIn doc) (fun (t : Text) => option noTexts (fun (c : Text) => cons c noTexts) (wanted t))
+
+def apiProblems : Text -> Text -> Script Problems := fun (source doc : Text) => (fun (inSource : Names) (claims : List Text) (lines : Int) => told "api: {intToText (size claims)} claims, {intToText lines} lines" (joined [map (fun (c : Text) => "not in the source: {c}") (filter (fun (c : Text) => boolNot (isKnown inSource c)) claims), unless (intLe 100 (size claims)) "fewer than 100 claims", unless (intLe lines 150) "more than 150 lines"])) (namesIn (bind (filter (textStartsWith "def ") (textSplit "\n" source)) headsOf)) (claimsIn doc) (intSub (size (textSplit "\n" doc)) 1)
+
+def api : Entry := entryOf 67108864 0 (scriptBind Text ExitCode (readText "{runnerDir}/logic.lang") (fun (source : Text) => scriptBind Text ExitCode (readText "{runnerDir}/LOGIC-API.md") (fun (doc : Text) => scriptBind Problems ExitCode (apiProblems source doc) codeOf))) onInt

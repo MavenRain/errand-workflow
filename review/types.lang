@@ -1,0 +1,197 @@
+-- types.lang: the types of a review, their words and their JSON forms. Pure. Slice 1: from a finding to a report.
+-- A name for one Text or Int helps only the reader (rule R1). Each of them has one function that makes it.
+import "/Users/oobi/Documents/gpt10/ctxcat-parley/host.lang" (Review, cleanReview, hasFindings, incomplete)
+
+def Status : Type 0 := Review
+def FileName : Type 0 := Text
+def HunkHeader : Type 0 := Text
+def Title : Type 0 := Text
+def Detail : Type 0 := Text
+def Snippet : Type 0 := Text
+def Suggestion : Type 0 := Text
+def Quote : Type 0 := Text
+def Label : Type 0 := Text
+def FieldName : Type 0 := Text
+def SourceLine : Type 0 := Int
+def BundleLine : Type 0 := Int
+def FindingId : Type 0 := Int
+def Count : Type 0 := Int
+
+-- Three words, then the rest with single blanks.
+def CheckedText : Type 0 := Prod Text (Prod Text (Prod Text Text))
+
+-- critical, high, medium, low, nit
+def Severity : Type 0 := Sum Unit (Sum Unit (Sum Unit (Sum Unit Unit)))
+
+-- N or N-M
+def Span : Type 0 := Prod SourceLine (Option SourceLine)
+
+-- Pinned to one line, or as reported.
+def Lines : Type 0 := Sum SourceLine Span
+def Words : Type 0 := Prod Title (Prod Detail (Prod Snippet (Option Suggestion)))
+
+-- A finder with its hunk header, the sweep, a tripwire.
+def Origin : Type 0 := Sum HunkHeader (Sum Unit Unit)
+def Finding : Type 0 := Prod FindingId (Prod Origin (Prod (Prod FileName Lines) (Prod Severity Words)))
+
+-- Dismissed, or upheld, maybe with a corrected severity.
+def Verdict : Type 0 := Prod FindingId (Prod CheckedText (Sum Unit (Option Severity)))
+
+-- Refuted, or stands.
+def Refutation : Type 0 := Prod FindingId (Prod CheckedText (Sum Unit Unit))
+
+-- The file, where the Read starts, the first and the last line of the window.
+def ReadWindow : Type 0 := Prod FileName (Prod BundleLine (Prod BundleLine BundleLine))
+def Witness : Type 0 := Prod ReadWindow (Prod BundleLine (Prod Quote CheckedText))
+
+-- A gap that came in with the input: where and why, both as text. Slice 4 gives it a closed sum.
+def Told : Type 0 := Prod Text Text
+def HoldIds : Type 0 := Prod FindingId (List FindingId)
+
+-- A gap from before, or the gap that the held findings make.
+def Gap : Type 0 := Sum Told HoldIds
+
+-- Agents, or one reviewer.
+def Reviewer : Type 0 := Sum Unit Unit
+
+-- Calls and expected windows, then the good evidence.
+def Audit : Type 0 := Prod Reviewer (Prod (Prod Count Count) (List (Prod Label Witness)))
+
+-- No verdict, or no critic for this severity. Slice 4 adds: over the cap.
+def HoldWhy : Type 0 := Sum Unit Severity
+
+-- Dismissed by Verify, or refuted by Escalate.
+def DropWhy : Type 0 := Sum CheckedText CheckedText
+
+-- Kept with the last severity, dropped, held.
+def Judged : Type 0 := Sum (Prod Finding Severity) (Sum (Prod Finding DropWhy) (Prod Finding HoldWhy))
+
+-- No field for status, counts, survivors or the hold gap: judge.lang computes them.
+def Report : Type 0 := Prod (List Told) (Prod (List Judged) (Prod Audit (Prod (List Verdict) (List Refutation))))
+
+def critical : Severity := inl unit
+def high : Severity := inr (inl unit)
+def medium : Severity := inr (inr (inl unit))
+def low : Severity := inr (inr (inr (inl unit)))
+def nit : Severity := inr (inr (inr (inr unit)))
+def severities : List Severity := [critical, high, medium, low, nit]
+
+-- One value for each severity, in the order critical to nit.
+def perSeverity : (A : Type 0) -> A -> A -> A -> A -> A -> Severity -> A := fun (A : Type 0) (c h m l n : A) (s : Severity) => either (fun (_ : Unit) => c) (fun (a : Sum Unit (Sum Unit (Sum Unit Unit))) => either (fun (_ : Unit) => h) (fun (b : Sum Unit (Sum Unit Unit)) => either (fun (_ : Unit) => m) (fun (d : Sum Unit Unit) => either (fun (_ : Unit) => l) (fun (_ : Unit) => n) d) b) a) s
+
+def severityWord : Severity -> Text := perSeverity Text "critical" "high" "medium" "low" "nit"
+def severityRank : Severity -> Int := perSeverity Int 0 1 2 3 4
+def noSeverity : Option Severity := none
+def readSeverity : Text -> Option Severity := fun (t : Text) => fold (fun (s : Severity) (r : Option Severity) => boolIf (textEq t (severityWord s)) (some s) r) noSeverity severities
+
+def lawSeverity : Path (Prod (List (Option Severity)) (List Int)) (pair (map readSeverity ["critical", "high", "medium", "low", "nit", "High", ""]) (map severityRank severities)) (pair [some critical, some high, some medium, some low, some nit, none, none] [0, 1, 2, 3, 4]) := refl
+
+def statusWord : Status -> Text := fun (s : Status) => either (fun (_ : Unit) => "Clean") (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => "Findings") (fun (_ : Unit) => "Incomplete") r) s
+
+def lawStatusWord : Path (List Text) (map statusWord [cleanReview, hasFindings, incomplete]) ["Clean", "Findings", "Incomplete"] := refl
+
+-- Collapse a whole run of whitespace to one blank.
+def oneBlank : Text -> Text := fun (t : Text) => textTrim (patReplaceAll (oneOrMore (oneOf " \t\r\n")) (fun (_ : List Unit) => " ") t)
+
+def orEmpty : Option Text -> Text := fun (t : Option Text) => option "" (fun (s : Text) => s) t
+def part : List Text -> Nat -> Text := fun (ws : List Text) (n : Nat) => orEmpty (listGet ws n)
+def noChecked : Option CheckedText := none
+
+def readChecked : Text -> Option CheckedText := fun (t : Text) => (fun (s : Text) => (fun (ws : List Text) => boolIf (intLt (natToInt (listLen ws)) 3) noChecked (some (pair (part ws 0) (pair (part ws 1) (pair (part ws 2) (textSlice s (textLen "{part ws 0} {part ws 1} {part ws 2} ") (textLen s))))))) (textSplit " " s)) (oneBlank t)
+
+def checkedText : CheckedText -> Text := fun (c : CheckedText) => textTrim "{first c} {first (second c)} {first (second (second c))} {second (second (second c))}"
+
+def lawChecked : Path (Prod (List (Option CheckedText)) (List Text)) (pair (map readChecked ["one two", " a  b\nc ", "a b c d  e"]) (map checkedText [pair "a" (pair "b" (pair "c" "")), pair "a" (pair "b" (pair "c" "d e"))])) (pair [none, some (pair "a" (pair "b" (pair "c" ""))), some (pair "a" (pair "b" (pair "c" "d e")))] ["a b c", "a b c d e"]) := refl
+
+-- A run of blanks cannot supply the third word of evidence.
+def lawLongBlanks : Path (Prod Text (Option CheckedText)) ((fun (t : Text) => pair (oneBlank t) (readChecked t)) "first{fold (fun (s : Text) => "{s}{s}") " " 11}second") (pair "first second" noChecked) := refl
+
+def pinnedAt : SourceLine -> Lines := fun (n : SourceLine) => inl n
+def reported : SourceLine -> Option SourceLine -> Lines := fun (a : SourceLine) (b : Option SourceLine) => inr (pair a b)
+def noLine : Option SourceLine := none
+def noLines : Option Lines := none
+def readLine : Text -> Option SourceLine := fun (t : Text) => bind (textToInt t) (fun (n : Int) => boolIf (intLt 0 n) (some n) noLine)
+
+-- The mark of a pinned finding, and its text N or N-M. A pinned one has no M.
+def readLines : Bool -> Text -> Option Lines := fun (pinned : Bool) (t : Text) => (fun (ps : List Text) => bind (readLine (part ps 0)) (fun (a : SourceLine) => boolIf (intEq (natToInt (listLen ps)) 1) (some (boolIf pinned (pinnedAt a) (reported a noLine))) (boolIf (boolAnd (boolNot pinned) (intEq (natToInt (listLen ps)) 2)) (bind (readLine (part ps 1)) (fun (b : SourceLine) => some (reported a (some b)))) noLines))) (textSplit "-" t)
+
+def linesText : Lines -> Text := fun (l : Lines) => either intToText (fun (s : Span) => option (intToText (first s)) (fun (b : SourceLine) => "{intToText (first s)}-{intToText b}") (second s)) l
+
+def lawLines : Path (List (Option Text)) (map (fun (p : Prod Bool Text) => map linesText (readLines (first p) (second p))) [pair true "12", pair false "12", pair false "12-15", pair true "12-15", pair false "0", pair false "1-2-3", pair false "x"]) [some "12", some "12", some "12-15", none, none, none, none] := refl
+
+def finderAt : HunkHeader -> Origin := fun (h : HunkHeader) => inl h
+def sweep : Origin := inr (inl unit)
+def tripwire : Origin := inr (inr unit)
+def dismissal : Sum Unit (Option Severity) := inl unit
+def upheldAs : Option Severity -> Sum Unit (Option Severity) := fun (s : Option Severity) => inr s
+def refutes : Sum Unit Unit := inl unit
+def stands : Sum Unit Unit := inr unit
+def agents : Reviewer := inl unit
+def oneReviewer : Reviewer := inr unit
+
+def idOf : Finding -> FindingId := fun (f : Finding) => first f
+def originOf : Finding -> Origin := fun (f : Finding) => first (second f)
+def placeOf : Finding -> Text := fun (f : Finding) => (fun (p : Prod FileName Lines) => "{first p}:{linesText (second p)}") (first (second (second f)))
+def severityOf : Finding -> Severity := fun (f : Finding) => first (second (second (second f)))
+def wordsOf : Finding -> Words := fun (f : Finding) => second (second (second (second f)))
+def titleOf : Finding -> Title := fun (f : Finding) => first (wordsOf f)
+def detailOf : Finding -> Detail := fun (f : Finding) => first (second (wordsOf f))
+def suggestionOf : Finding -> Option Suggestion := fun (f : Finding) => second (second (second (wordsOf f)))
+
+-- JSON, out.
+def JsonPair : Type 0 := Prod Text Json
+def noPairs : Map Text Json := mapEmpty
+def object : List JsonPair -> Json := fun (ps : List JsonPair) => jsonObject (fold (fun (p : JsonPair) (m : Map Text Json) => mapInsert m (first p) (second p)) noPairs ps)
+def textPair : Text -> Text -> JsonPair := fun (k t : Text) => pair k (jsonText t)
+def intPair : Text -> Int -> JsonPair := fun (k : Text) (n : Int) => pair k (jsonInt n)
+def noPair : List JsonPair := nil
+def markPair : Text -> List JsonPair := fun (k : Text) => cons (pair k (jsonBool true)) noPair
+
+def originPairs : Origin -> List JsonPair := fun (o : Origin) => either (fun (h : HunkHeader) => cons (textPair "hunkHeader" h) noPair) (fun (r : Sum Unit Unit) => cons (textPair "hunkHeader" "") (either (fun (_ : Unit) => markPair "_offBundle") (fun (_ : Unit) => markPair "_deterministic") r)) o
+
+def linePairs : Lines -> List JsonPair := fun (l : Lines) => cons (textPair "lines" (linesText l)) (either (fun (_ : SourceLine) => markPair "_pinned") (fun (_ : Span) => noPair) l)
+
+def findingJson : Finding -> Json := fun (f : Finding) => object (listAppend [intPair "id" (idOf f), textPair "file" (first (first (second (second f)))), textPair "severity" (severityWord (severityOf f)), textPair "title" (titleOf f), textPair "detail" (detailOf f), textPair "snippet" (first (second (second (wordsOf f))))] (listAppend (originPairs (originOf f)) (listAppend (linePairs (second (first (second (second f))))) (option noPair (fun (s : Suggestion) => cons (textPair "suggestion" s) noPair) (suggestionOf f)))))
+
+def verdictJson : Verdict -> Json := fun (v : Verdict) => object (listAppend [intPair "id" (first v), textPair "evidence" (checkedText (first (second v)))] (either (fun (_ : Unit) => cons (pair "upheld" (jsonBool false)) noPair) (fun (c : Option Severity) => cons (pair "upheld" (jsonBool true)) (option noPair (fun (s : Severity) => cons (textPair "correctedSeverity" (severityWord s)) noPair) c)) (second (second v))))
+
+def refutationJson : Refutation -> Json := fun (r : Refutation) => object [intPair "id" (first r), textPair "evidence" (checkedText (first (second r))), pair "refuted" (jsonBool (either (fun (_ : Unit) => true) (fun (_ : Unit) => false) (second (second r))))]
+
+def witnessJson : Prod Label Witness -> Json := fun (p : Prod Label Witness) => (fun (w : ReadWindow) (e : Prod BundleLine (Prod Quote CheckedText)) => object [textPair "label" (first p), textPair "file" (first w), intPair "offset" (first (second w)), intPair "start" (first (second (second w))), intPair "end" (second (second (second w))), intPair "line" (first e), textPair "quote" (first (second e)), textPair "checked" (checkedText (second (second e)))]) (first (second p)) (second (second p))
+
+def toldJson : Told -> Json := fun (t : Told) => object [textPair "where" (first t), textPair "reason" (second t)]
+
+-- JSON, in. None = this row has not the form of today.
+def textAt : Text -> Json -> Option Text := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsText
+def intAt : Text -> Json -> Option Int := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsInt
+def boolAt : Text -> Json -> Option Bool := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsBool
+def rowsAt : Text -> Json -> Option (List Json) := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsArray
+def marked : Text -> Json -> Bool := fun (k : Text) (j : Json) => option false (fun (b : Bool) => b) (boolAt k j)
+
+def allSome : (A : Type 0) -> List (Option A) -> Option (List A) := fun (A : Type 0) (xs : List (Option A)) => fold (fun (x : Option A) (r : Option (List A)) => bind x (fun (a : A) => bind r (fun (rest : List A) => some (cons a rest)))) (some nil) xs
+
+def readOrigin : Json -> Origin := fun (j : Json) => boolIf (marked "_deterministic" j) tripwire (boolIf (marked "_offBundle" j) sweep (finderAt (orEmpty (textAt "hunkHeader" j))))
+
+def readFinding : Json -> Option Finding := fun (j : Json) => bind (intAt "id" j) (fun (n : FindingId) => bind (textAt "file" j) (fun (file : FileName) => bind (bind (textAt "lines" j) (readLines (marked "_pinned" j))) (fun (ls : Lines) => bind (bind (textAt "severity" j) readSeverity) (fun (s : Severity) => bind (textAt "title" j) (fun (title : Title) => bind (textAt "detail" j) (fun (detail : Detail) => bind (textAt "snippet" j) (fun (snippet : Snippet) => some (pair n (pair (readOrigin j) (pair (pair file ls) (pair s (pair title (pair detail (pair snippet (textAt "suggestion" j)))))))))))))))
+
+-- A severity that is there must be one of the five.
+def readCorrected : Json -> Option (Option Severity) := fun (j : Json) => option (some noSeverity) (fun (v : Json) => bind (bind (jsonAsText v) readSeverity) (fun (s : Severity) => some (some s))) (jsonField j "correctedSeverity")
+
+def readVerdict : Json -> Option Verdict := fun (j : Json) => bind (intAt "id" j) (fun (n : FindingId) => bind (bind (textAt "evidence" j) readChecked) (fun (e : CheckedText) => bind (boolAt "upheld" j) (fun (yes : Bool) => bind (readCorrected j) (fun (c : Option Severity) => some (pair n (pair e (boolIf yes (upheldAs c) dismissal)))))))
+
+def readRefutation : Json -> Option Refutation := fun (j : Json) => bind (intAt "id" j) (fun (n : FindingId) => bind (bind (textAt "evidence" j) readChecked) (fun (e : CheckedText) => bind (boolAt "refuted" j) (fun (yes : Bool) => some (pair n (pair e (boolIf yes refutes stands))))))
+
+def readWitness : Json -> Option (Prod Label Witness) := fun (j : Json) => bind (textAt "label" j) (fun (l : Label) => bind (textAt "file" j) (fun (file : FileName) => bind (intAt "offset" j) (fun (o : BundleLine) => bind (intAt "start" j) (fun (a : BundleLine) => bind (intAt "end" j) (fun (b : BundleLine) => bind (intAt "line" j) (fun (n : BundleLine) => bind (textAt "quote" j) (fun (q : Quote) => bind (bind (textAt "checked" j) readChecked) (fun (c : CheckedText) => some (pair l (pair (pair file (pair o (pair a b))) (pair n (pair q c))))))))))))
+
+def readTold : Json -> Option Told := fun (j : Json) => bind (textAt "where" j) (fun (w : Text) => bind (textAt "reason" j) (fun (r : Text) => some (pair w r)))
+
+def sampleText : CheckedText := pair "a" (pair "b" (pair "c" "d"))
+def sampleFindings : List Finding := [pair 0 (pair (finderAt "@@ -1 +1 @@") (pair (pair "a.rs" (pinnedAt 7)) (pair high (pair "T" (pair "D" (pair "+x" (some "S"))))))), pair 1 (pair sweep (pair (pair "b.rs" (reported 3 (some 9))) (pair nit (pair "T" (pair "D" (pair "x" none)))))), pair 2 (pair tripwire (pair (pair "c.rs" (reported 1 none)) (pair medium (pair "T" (pair "D" (pair "x" none))))))]
+def sampleVerdicts : List Verdict := [pair 0 (pair sampleText (upheldAs (some low))), pair 1 (pair sampleText (upheldAs none)), pair 2 (pair sampleText dismissal)]
+def sampleRefutations : List Refutation := [pair 0 (pair sampleText refutes), pair 1 (pair sampleText stands)]
+def sampleWitnesses : List (Prod Label Witness) := [pair "find:x" (pair (pair "a.rs" (pair 10 (pair 11 20))) (pair 12 (pair "+x" sampleText)))]
+
+def Rows : Type 0 := Prod (Option (List Finding)) (Prod (Option (List Verdict)) (Prod (Option (List Refutation)) (Option (List (Prod Label Witness)))))
+
+-- Each row that our writer makes is read back as the same row.
+def lawReadBack : Path Rows (pair (allSome Finding (map (fun (f : Finding) => readFinding (findingJson f)) sampleFindings)) (pair (allSome Verdict (map (fun (v : Verdict) => readVerdict (verdictJson v)) sampleVerdicts)) (pair (allSome Refutation (map (fun (r : Refutation) => readRefutation (refutationJson r)) sampleRefutations)) (allSome (Prod Label Witness) (map (fun (w : Prod Label Witness) => readWitness (witnessJson w)) sampleWitnesses))))) (pair (some sampleFindings) (pair (some sampleVerdicts) (pair (some sampleRefutations) (some sampleWitnesses)))) := refl

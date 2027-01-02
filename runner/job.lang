@@ -1,0 +1,379 @@
+-- The rules between the plan and the files of a run: paths, job files, the command, the money on disk, the report.
+-- Every definition here is pure: it reads no file and starts no process. JOB-API.md has the public names.
+import "logic.lang" (AgentType, Effort, Ending, Flags, Job, JobKey, JobName, Launch, Micros, Model, Prompt, Record, Reply, Schema, Schemas, Span, StartFolder, Tries, Worker, effortHigh, effortLow, effortMax, effortMedium, effortOf, effortWord, effortXhigh, endApi, endCrashed, endCut, endMisfit, endOther, endOverBudget, endReplied, endTimedOut, endingWord, jobCap, jobChecked, jobEffort, jobFlags, jobFolder, jobKey, jobModel, jobName, jobPrompt, jobSent, jobTries, jobType, newJob, newRecord, recEnding, recSpan, replyOf, spentOf, total, usdText)
+import "plan.lang" (AtOnce, CostLines, Limits, Past, Reason, Reasons, Seconds, StageName, limitMoney, moneyNow, usualLimits)
+
+def noReasons : Reasons := nil
+
+def noTexts : List Text := nil
+
+def amount : (A : Type 0) -> List A -> Int := fun (A : Type 0) (xs : List A) => natToInt (listLen xs)
+
+def isNone : (A : Type 0) -> List A -> Bool := fun (A : Type 0) (xs : List A) => intEq (amount A xs) 0
+
+def isSome : (A : Type 0) -> Option A -> Bool := fun (A : Type 0) (o : Option A) => option false (fun (_ : A) => true) o
+
+def isIn : Text -> List Text -> Bool := fun (x : Text) (ys : List Text) => fold (fun (y : Text) (r : Bool) => boolOr (textEq x y) r) false ys
+
+def larger : Int -> Int -> Int := fun (a b : Int) => boolIf (intLt a b) b a
+
+def unless : Bool -> Reason -> Reasons := fun (ok : Bool) (r : Reason) => boolIf ok noReasons [r]
+
+-- A field of a JSON file: its name and its value.
+def FieldName : Type 0 := Text
+
+def Field : Type 0 := Prod FieldName Json
+
+def fieldsJson : List Field -> Json := fun (fs : List Field) => jsonObject (fold (fun (f : Field) (m : Map Text Json) => mapInsert m (first f) (second f)) mapEmpty fs)
+
+def fieldsBytes : List Field -> Bytes := fun (fs : List Field) => textToBytes (jsonPrint (fieldsJson fs))
+
+def textsJson : List Text -> Json := fun (ts : List Text) => jsonArray (map (fun (t : Text) => jsonText t) ts)
+
+def jsonOf : Bytes -> Option Json := fun (b : Bytes) => bind (bytesToText b) jsonDecode
+
+def textIn : Json -> FieldName -> Option Text := fun (j : Json) (k : FieldName) => bind (jsonField j k) (fun (v : Json) => jsonAsText v)
+
+def intIn : Json -> FieldName -> Option Int := fun (j : Json) (k : FieldName) => bind (jsonField j k) (fun (v : Json) => jsonAsInt v)
+
+-- None if one of the values is not a text.
+def allTexts : List Json -> Option (List Text) := fun (vs : List Json) => (fun (ts : List Text) => boolIf (intEq (amount Text ts) (amount Json vs)) (some ts) none) (bind vs (fun (v : Json) => option noTexts (fun (t : Text) => cons t noTexts) (jsonAsText v)))
+
+def textsIn : Json -> FieldName -> Option (List Text) := fun (j : Json) (k : FieldName) => bind (bind (jsonField j k) (fun (v : Json) => jsonAsArray v)) allTexts
+
+-- The files of a run.
+
+-- The real path of the folder of a run, the same type as in stop.lang.
+def RunDir : Type 0 := Text
+
+def FilePath : Type 0 := Text
+
+-- The name of a file in starts/NAME or spent/NAME: the cap in micro-dollars, then .log.
+def LogName : Type 0 := Text
+
+def logName : Micros -> LogName := fun (cap : Micros) => "{intToText cap}.log"
+
+def setupPath : RunDir -> FilePath := fun (run : RunDir) => "{run}/run.json"
+
+def jobPath : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/jobs/{n}.json"
+
+def goodPath : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/results/{n}.json"
+
+def failedPath : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/failed/{n}.json"
+
+def startsDir : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/starts/{n}"
+
+def spentDir : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/spent/{n}"
+
+def startsPath : RunDir -> JobName -> Micros -> FilePath := fun (run : RunDir) (n : JobName) (cap : Micros) => "{startsDir run n}/{logName cap}"
+
+def spentPath : RunDir -> JobName -> Micros -> FilePath := fun (run : RunDir) (n : JobName) (cap : Micros) => "{spentDir run n}/{logName cap}"
+
+def stderrPath : RunDir -> JobName -> FilePath := fun (run : RunDir) (n : JobName) => "{run}/stderr/{n}.log"
+
+def reportPath : RunDir -> FilePath := fun (run : RunDir) => "{run}/report.json"
+
+def runDirs : RunDir -> List FilePath := fun (run : RunDir) => map (fun (d : Text) => "{run}/{d}") ["jobs", "results", "failed", "starts", "spent", "stderr"]
+
+def jobDirs : RunDir -> JobName -> List FilePath := fun (run : RunDir) (n : JobName) => ([startsDir run n, spentDir run n])
+
+def lawPaths : Path (List FilePath) (listAppend [setupPath "/r", jobPath "/r" "a-1", goodPath "/r" "a-1", failedPath "/r" "a-1", startsPath "/r" "a-1" 500000, spentPath "/r" "a-1" 7, stderrPath "/r" "a-1", reportPath "/r"] (listAppend (runDirs "/r") (jobDirs "/r" "a-1"))) ["/r/run.json", "/r/jobs/a-1.json", "/r/results/a-1.json", "/r/failed/a-1.json", "/r/starts/a-1/500000.log", "/r/spent/a-1/7.log", "/r/stderr/a-1.log", "/r/report.json", "/r/jobs", "/r/results", "/r/failed", "/r/starts", "/r/spent", "/r/stderr", "/r/starts/a-1", "/r/spent/a-1"] := refl
+
+-- The file of a job.
+
+-- The start folder is in hex, because a path can have bytes that are not text.
+def jobFields : Job -> List Field := fun (j : Job) => ([pair "name" (jsonText (jobName j)), pair "prompt" (jsonText (jobPrompt j)), pair "sent" (jobSent j), pair "checked" (jobChecked j), pair "type" (jsonText (jobType j)), pair "model" (jsonText (jobModel j)), pair "effort" (jsonText (effortWord (jobEffort j))), pair "flags" (textsJson (jobFlags j)), pair "folder_hex" (jsonText (hexEncode (fsPathBytes (jobFolder j)))), pair "cap_micros" (jsonInt (jobCap j)), pair "tries" (jsonInt (jobTries j))])
+
+def jobBytes : Job -> Bytes := fun (j : Job) => fieldsBytes (jobFields j)
+
+def schemasIn : Json -> Option Schemas := fun (f : Json) => bind (jsonField f "sent") (fun (s : Json) => bind (jsonField f "checked") (fun (c : Json) => some (pair s c)))
+
+def effortIn : Json -> Option Effort := fun (f : Json) => bind (textIn f "effort") effortOf
+
+def workerIn : Json -> Option Worker := fun (f : Json) => bind (textIn f "type") (fun (t : AgentType) => bind (textIn f "model") (fun (m : Model) => bind (effortIn f) (fun (e : Effort) => some (pair t (pair m e)))))
+
+def folderIn : Json -> Option StartFolder := fun (f : Json) => bind (bind (textIn f "folder_hex") (fun (h : Text) => hexDecode h)) (fun (b : Bytes) => fsPath b)
+
+def launchIn : Json -> Option Launch := fun (f : Json) => bind (textsIn f "flags") (fun (fs : Flags) => bind (folderIn f) (fun (d : StartFolder) => some (pair fs d)))
+
+def jobIn : Json -> Option Job := fun (f : Json) => bind (textIn f "name") (fun (n : JobName) => bind (textIn f "prompt") (fun (p : Prompt) => bind (schemasIn f) (fun (s : Schemas) => bind (workerIn f) (fun (w : Worker) => bind (launchIn f) (fun (l : Launch) => bind (intIn f "cap_micros") (fun (cap : Micros) => bind (intIn f "tries") (fun (tries : Tries) => some (newJob n p s w l (pair cap tries)))))))))
+
+def jobOfBytes : Bytes -> Option Job := fun (b : Bytes) => bind (jsonOf b) jobIn
+
+-- Quotes, a backslash, line breaks, braces and letters outside ASCII.
+def strangeText : Text := "Say \"hi\" \\ to 'all':\n\t\{\"a\": [1, null]}\r\n}\{ żółw 漢字"
+
+def sampleSchema : Text -> Schema := fun (more : Text) => option jsonNull (fun (j : Json) => j) (jsonDecode "\{\"type\":\"object\",\"x\":[1.50,null,\"\\u00e9\"]{more}}")
+
+def jobWith : Prompt -> Effort -> Flags -> Job := fun (p : Prompt) (e : Effort) (fs : Flags) => newJob "a-1" p (pair (sampleSchema ",\"maxItems\":7") (sampleSchema "")) (pair "wf-builder" (pair "opus" e)) (pair fs (fsPathOf b"/w/\xff \"x\"")) (pair 500000 2)
+
+def noFlags : Flags := nil
+
+def sampleJobs : List Job := bind [effortLow, effortMedium, effortHigh, effortXhigh, effortMax] (fun (e : Effort) => ([jobWith strangeText e noFlags, jobWith strangeText e ["--tools", "", strangeText]]))
+
+def someKeyed : Job -> Option (Prod Job JobKey) := fun (j : Job) => some (pair j (jobKey j))
+
+def lawJobFile : Path (List (Option (Prod Job JobKey))) (map (fun (j : Job) => bind (jobOfBytes (jobBytes j)) someKeyed) sampleJobs) (map someKeyed sampleJobs) := refl
+
+def plainJob : Job := jobWith "Do it." effortHigh ["--tools", "Read"]
+
+def without : FieldName -> List Field -> List Field := fun (k : FieldName) (fs : List Field) => filter (fun (f : Field) => boolNot (textEq k (first f))) fs
+
+def jobFileWith : FieldName -> Json -> Bytes := fun (k : FieldName) (v : Json) => fieldsBytes (cons (pair k v) (without k (jobFields plainJob)))
+
+def isJobFile : Bytes -> Bool := fun (b : Bytes) => isSome Job (jobOfBytes b)
+
+def cutLast : Bytes -> Bytes := fun (b : Bytes) => option b"" (fun (n : Nat) => bytesSlice b 0 n) (intToNat (intSub (natToInt (bytesLen b)) 1))
+
+def jobFieldNames : List FieldName := map (fun (f : Field) => first f) (jobFields plainJob)
+
+-- (the fields that may not be missing, (the fields that may not be null, is each of these files a job)). A schema can be any JSON.
+def BadFiles : Type 0 := Prod (List FieldName) (Prod (List FieldName) (List Bool))
+
+def lawBadJobFile : Path BadFiles (pair (filter (fun (k : FieldName) => boolNot (isJobFile (fieldsBytes (without k (jobFields plainJob))))) jobFieldNames) (pair (filter (fun (k : FieldName) => boolNot (isJobFile (jobFileWith k jsonNull))) jobFieldNames) (map isJobFile [jobBytes plainJob, cutLast (jobBytes plainJob), bytesSlice (jobBytes plainJob) 0 40, b"", b"[]", b"\xff", jobFileWith "effort" (jsonText "High"), jobFileWith "effort" (jsonText ""), jobFileWith "cap_micros" (jsonText "5"), jobFileWith "tries" (jsonBool true), jobFileWith "flags" (jsonArray [jsonText "--tools", jsonInt 1]), jobFileWith "folder_hex" (jsonText "/w"), jobFileWith "folder_hex" (jsonText "")]))) (pair ["name", "prompt", "sent", "checked", "type", "model", "effort", "flags", "folder_hex", "cap_micros", "tries"] (pair ["name", "prompt", "type", "model", "effort", "flags", "folder_hex", "cap_micros", "tries"] [true, false, false, false, false, false, false, false, false, false, false, false, false])) := refl
+
+-- The setup of a run.
+
+-- The path of the claude program.
+def ClaudePath : Type 0 := Text
+
+def Setup : Type 0 := Prod ClaudePath Seconds
+
+def newSetup : ClaudePath -> Seconds -> Setup := fun (c : ClaudePath) (s : Seconds) => pair c s
+
+def setupClaude : Setup -> ClaudePath := fun (u : Setup) => first u
+
+def setupSeconds : Setup -> Seconds := fun (u : Setup) => second u
+
+def setupBytes : Setup -> Bytes := fun (u : Setup) => fieldsBytes [pair "claude" (jsonText (setupClaude u)), pair "seconds" (jsonInt (setupSeconds u))]
+
+def setupOfBytes : Bytes -> Option Setup := fun (b : Bytes) => bind (jsonOf b) (fun (f : Json) => bind (textIn f "claude") (fun (c : ClaudePath) => bind (intIn f "seconds") (fun (s : Seconds) => some (newSetup c s))))
+
+def lawSetup : Path (List (Option Setup)) (map setupOfBytes [setupBytes (newSetup "/c \"d\"/żółw\n" 900), setupBytes (newSetup "" 0), cutLast (setupBytes (newSetup "/c" 900)), b"", b"{\"seconds\":900}", b"{\"claude\":\"/c\"}", b"{\"claude\":\"/c\",\"seconds\":\"900\"}", b"{\"claude\":7,\"seconds\":900}"]) [some (pair "/c \"d\"/żółw\n" 900), some (pair "" 0), none, none, none, none, none, none] := refl
+
+-- The command of an agent.
+
+-- The program and its arguments, the same type as Argv in stop.lang.
+def Command : Type 0 := List Text
+
+def agentWords : AgentType -> List Text := fun (t : AgentType) => boolIf (textEq t "") noTexts ["--agent", t]
+
+-- The three words after env change three hooks of the USER, as in the trial.
+def claudeArgv : ClaudePath -> RunDir -> Job -> Command := fun (claude : ClaudePath) (run : RunDir) (j : Job) => listAppend ["/usr/bin/env", "CLAUDE_HEAT_FOLD=0", "HERDR_ENV=0", "MCP_SCOPE_GUARD_CONFIG={run}/no-such-file", claude, "-p", jobPrompt j] (listAppend (jobFlags j) (listAppend (agentWords (jobType j)) ["--effort", effortWord (jobEffort j), "--model", jobModel j, "--max-budget-usd", usdText (jobCap j), "--output-format", "stream-json", "--verbose", "--include-hook-events", "--json-schema", jsonPrint (jobSent j)]))
+
+def forbidden : List Text := ["--safe-mode", "--bare", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "bypassPermissions", "acceptEdits", "auto"]
+
+-- The parts of a word that are forbidden. It is cut at = and at a quote, so it also finds --permission-mode=auto and a mode in JSON settings.
+def looseParts : Text -> List Text := fun (w : Text) => filter (fun (p : Text) => isIn p forbidden) (bind (textSplit "=" w) (fun (p : Text) => textSplit "\"" p))
+
+-- The words that the runner sets itself. A second one could change the cap, and all words after -- are no options.
+def ownWords : List Text := ["-p", "--print", "--agent", "--effort", "--model", "--max-budget-usd", "--output-format", "--input-format", "--verbose", "--include-hook-events", "--json-schema", "--"]
+
+-- A job is a new agent on the model that was checked: no old session and no other model.
+def strayWords : List Text := ["-c", "--continue", "-r", "--resume", "--fork-session", "--session-id", "--fallback-model"]
+
+def optionOf : Text -> Text := fun (w : Text) => option w (fun (t : Text) => t) (listGet (textSplit "=" w) 0)
+
+def commandReasons : Job -> Reasons := fun (j : Job) => map (fun (r : Reason) => "job \"{jobName j}\": {r}") (listAppend (map (fun (w : Text) => "the flag {w} is not permitted") (listAppend (bind (jobFlags j) looseParts) (filter (fun (w : Text) => isIn w strayWords) (map optionOf (jobFlags j))))) (listAppend (map (fun (w : Text) => "the runner sets {w} itself") (filter (fun (w : Text) => isIn w ownWords) (map optionOf (jobFlags j)))) (unless (boolNot (textStartsWith "-" (jobPrompt j))) "the prompt starts with -, so claude reads it as an option")))
+
+def smallJob : AgentType -> Job := fun (t : AgentType) => newJob "a" "p" (pair (jsonText "sent") (jsonText "checked")) (pair t (pair "m" effortXhigh)) (pair ["--f"] (fsPathOf b"/w")) (pair 5 1)
+
+def lawClaudeArgv : Path (List Command) (map (fun (t : AgentType) => claudeArgv "/c" "/r" (smallJob t)) ["wf-builder", ""]) [["/usr/bin/env", "CLAUDE_HEAT_FOLD=0", "HERDR_ENV=0", "MCP_SCOPE_GUARD_CONFIG=/r/no-such-file", "/c", "-p", "p", "--f", "--agent", "wf-builder", "--effort", "xhigh", "--model", "m", "--max-budget-usd", "0.000005", "--output-format", "stream-json", "--verbose", "--include-hook-events", "--json-schema", "\"sent\""], ["/usr/bin/env", "CLAUDE_HEAT_FOLD=0", "HERDR_ENV=0", "MCP_SCOPE_GUARD_CONFIG=/r/no-such-file", "/c", "-p", "p", "--f", "--effort", "xhigh", "--model", "m", "--max-budget-usd", "0.000005", "--output-format", "stream-json", "--verbose", "--include-hook-events", "--json-schema", "\"sent\""]] := refl
+
+-- The runner itself adds no loose word, for each effort.
+def lawNoLooseFlag : Path (List Text) (bind sampleJobs (fun (j : Job) => bind (claudeArgv "/c" "/r" j) looseParts)) nil := refl
+
+def flagged : Flags -> Job := fun (fs : Flags) => jobWith "Do it." effortHigh fs
+
+def lawCommandReasons : Path (List Reasons) (map commandReasons [plainJob, flagged ["--permission-mode", "auto"], flagged ["--permission-mode=acceptEdits"], flagged ["--settings", "\{\"defaultMode\":\"bypassPermissions\"}"], flagged ["--dangerously-skip-permissions"], flagged ["--max-budget-usd=9", "--", "-p"], flagged ["--fallback-model=haiku", "--resume", "x", "-c"], jobWith "-x" effortHigh noFlags]) [nil, ["job \"a-1\": the flag auto is not permitted"], ["job \"a-1\": the flag acceptEdits is not permitted"], ["job \"a-1\": the flag bypassPermissions is not permitted"], ["job \"a-1\": the flag --dangerously-skip-permissions is not permitted"], ["job \"a-1\": the runner sets --max-budget-usd itself", "job \"a-1\": the runner sets -- itself", "job \"a-1\": the runner sets -p itself"], ["job \"a-1\": the flag --fallback-model is not permitted", "job \"a-1\": the flag --resume is not permitted", "job \"a-1\": the flag -c is not permitted"], ["job \"a-1\": the prompt starts with -, so claude reads it as an option"]] := refl
+
+-- The money on disk.
+
+-- The whole bytes of a file in starts/NAME or spent/NAME.
+def LogBytes : Type 0 := Bytes
+
+def LogFile : Type 0 := Prod LogName LogBytes
+
+-- (all files of starts/NAME, all files of spent/NAME)
+def Logs : Type 0 := Prod (List LogFile) (List LogFile)
+
+-- Left: why the money of the run is not known.
+def PastRead : Type 0 := Sum Reasons (List Past)
+
+def badPast : Reasons -> PastRead := fun (why : Reasons) => inl why
+
+def goodPast : List Past -> PastRead := fun (ps : List Past) => inr ps
+
+def noPasts : List Past := nil
+
+-- The bytes to append for these lines.
+def logBytes : List Text -> LogBytes := fun (ts : List Text) => textToBytes (textJoin "" (map (fun (t : Text) => "{t}\n") ts))
+
+-- None if the last line has no line break, because a cut 123456 reads as 12.
+def linesOf : LogBytes -> Option (List Text) := fun (b : LogBytes) => bind (bytesToText b) (fun (t : Text) => boolIf (textEq t "") (some noTexts) (boolIf (textEndsWith "\n" t) (bind (intToNat (intSub (natToInt (textLen t)) 1)) (fun (n : Nat) => some (textSplit "\n" (textSlice t 0 n)))) none))
+
+-- Only the exact name that logName gives, with a cap of 1 or more.
+def capOfLog : LogName -> Option Micros := fun (f : LogName) => bind (bind (listGet (textSplit ".log" f) 0) (fun (t : Text) => textToInt t)) (fun (m : Micros) => boolIf (boolAnd (intLt 0 m) (textEq f (logName m))) (some m) none)
+
+def isCost : Text -> Bool := fun (t : Text) => option false (fun (m : Micros) => boolAnd (intLe 0 m) (textEq t (intToText m))) (textToInt t)
+
+def allPast : List PastRead -> PastRead := fun (rs : List PastRead) => (fun (why : Reasons) => boolIf (isNone Reason why) (goodPast (bind rs (fun (r : PastRead) => either (fun (_ : Reasons) => noPasts) (fun (ps : List Past) => ps) r))) (badPast why)) (bind rs (fun (r : PastRead) => either (fun (why : Reasons) => why) (fun (_ : List Past) => noReasons) r))
+
+def hasName : LogName -> LogFile -> Bool := fun (n : LogName) (f : LogFile) => textEq n (first f)
+
+def bytesNamed : LogName -> List LogFile -> LogBytes := fun (n : LogName) (fs : List LogFile) => option b"" (fun (f : LogFile) => second f) (listGet (filter (hasName n) fs) 0)
+
+def notWhole : Text := "the last line is cut or the file is not text"
+
+def costReasons : LogName -> List Text -> CostLines -> Reasons := fun (at : LogName) (starts : List Text) (costs : CostLines) => listAppend (map (fun (t : Text) => "spent/{at}: not a cost: {textSlice t 0 40}") (filter (fun (t : Text) => boolNot (isCost t)) costs)) (unless (intLe (amount Text costs) (amount Text starts)) "spent/{at}: more costs than starts")
+
+def capPast : JobName -> List LogFile -> LogFile -> PastRead := fun (n : JobName) (spent : List LogFile) (f : LogFile) => (fun (at : LogName) => option (badPast ["starts/{at}: the file name is not a cap"]) (fun (cap : Micros) => option (badPast ["starts/{at}: {notWhole}"]) (fun (starts : List Text) => option (badPast ["spent/{at}: {notWhole}"]) (fun (costs : CostLines) => (fun (why : Reasons) => boolIf (isNone Reason why) (goodPast [pair n (pair cap (pair (amount Text starts) costs))]) (badPast why)) (costReasons at starts costs)) (linesOf (bytesNamed (first f) spent))) (linesOf (second f))) (capOfLog (first f))) "{n}/{first f}"
+
+-- A file in spent/NAME without its file in starts/NAME: the starts are lost.
+def lostStarts : JobName -> Logs -> List PastRead := fun (n : JobName) (l : Logs) => map (fun (f : LogFile) => badPast ["spent/{n}/{first f}: there is no such file in starts/{n}"]) (filter (fun (f : LogFile) => isNone LogFile (filter (hasName (first f)) (first l))) (second l))
+
+def pastOf : JobName -> Logs -> PastRead := fun (n : JobName) (l : Logs) => allPast (listAppend (map (capPast n (second l)) (first l)) (lostStarts n l))
+
+-- (the limit, the sum that was spent). None if a log cannot be read.
+def Bill : Type 0 := Prod Micros (Option Micros)
+
+def noSum : Option Micros := none
+
+def billOf : Limits -> PastRead -> Bill := fun (l : Limits) (r : PastRead) => pair (limitMoney l) (either (fun (_ : Reasons) => noSum) (fun (ps : List Past) => some (first (second (moneyNow l ps)))) r)
+
+def lawLogs : Path (Prod (List (Option (List Text))) (List (Option Micros))) (pair (map linesOf [logBytes ["17 try 1", "", "żółw"], logBytes nil, b"12\n34", b"12", b"\xff\n", b"\n"]) (map capOfLog [logName 500000, "1.log", "0.log", "-5.log", "05.log", "5.txt", "5.log.log", "5", ".DS_Store", ""])) (pair [some ["17 try 1", "", "żółw"], some nil, none, none, none, some [""]] [some 500000, some 1, none, none, none, none, none, none, none, none]) := refl
+
+def logsGood : Logs := pair [pair "5.log" b"t1\nt2\n", pair "9.log" b"t3\n"] [pair "5.log" b"3\n"]
+
+def logsBadName : Logs := pair [pair "5.log" b"t1\n", pair ".DS_Store" b"\x00", pair "05.log" b"t1\n"] nil
+
+def logsBadCost : Logs := pair [pair "5.log" b"t1\nt2\nt3\n"] [pair "5.log" b"x\n-3\n03\n"]
+
+def logsCut : Logs := pair [pair "5.log" b"t1", pair "9.log" b"t1\n"] [pair "9.log" b"3"]
+
+def logsLost : Logs := pair [pair "5.log" b"t1\n"] [pair "5.log" b"3\n4\n", pair "9.log" b"3\n"]
+
+def lawPast : Path (List PastRead) (map (pastOf "a") [logsGood, logsBadName, logsBadCost, logsCut, logsLost, pair nil nil]) [goodPast [pair "a" (pair 5 (pair 2 ["3"])), pair "a" (pair 9 (pair 1 nil))], badPast ["starts/a/.DS_Store: the file name is not a cap", "starts/a/05.log: the file name is not a cap"], badPast ["spent/a/5.log: not a cost: x", "spent/a/5.log: not a cost: -3", "spent/a/5.log: not a cost: 03"], badPast ["starts/a/5.log: the last line is cut or the file is not text", "spent/a/9.log: the last line is cut or the file is not text"], badPast ["spent/a/5.log: more costs than starts", "spent/a/9.log: there is no such file in starts/a"], goodPast nil] := refl
+
+def hundred : Limits := usualLimits 100 4 900
+
+-- A start without a cost line costs its full cap: 3 + 5 + 9. With a reason the sum is not known, never smaller.
+def lawBill : Path (List Bill) (map (billOf hundred) [pastOf "a" logsGood, allPast [pastOf "a" logsGood, pastOf "b" (pair [pair "20.log" b"t1\nt2\n"] nil)], allPast [pastOf "a" logsGood, pastOf "b" logsBadCost], pastOf "a" logsBadName, allPast nil]) [pair 100 (some 17), pair 100 (some 57), pair 100 none, pair 100 none, pair 100 (some 0)] := refl
+
+-- The time limit of a pool.
+
+-- How many jobs run one after the other in the fullest place: jobs / places, rounded up. Less than one place counts as one.
+def inOnePlace : AtOnce -> Int -> Int := fun (places : AtOnce) (jobs : Int) => (fun (n : Int) => option jobs (fun (by : NonZero Int) => first (intDivMod (intAdd jobs (intSub n 1)) by)) (nonZero n)) (larger 1 places)
+
+-- Each job needs at most tries x SECONDS. The margin is 60 s, and 15 s for each job for the start and the check of the program.
+def poolTime : AtOnce -> Seconds -> List Job -> Seconds := fun (places : AtOnce) (secs : Seconds) (js : List Job) => (fun (jobs : Int) => intAdd (intMul (inOnePlace places jobs) (intMul (fold (fun (j : Job) (r : Tries) => larger (jobTries j) r) 1 js) secs)) (intAdd 60 (intMul 15 jobs))) (amount Job js)
+
+def triedJobs : List Tries -> List Job := fun (ts : List Tries) => map (fun (t : Tries) => newJob "a" "p" (pair jsonNull jsonNull) (pair "t" (pair "m" effortLow)) (pair noFlags (fsPathOf b"/w")) (pair 5 t)) ts
+
+-- The first five are the numbers of the trial.
+def lawPoolTime : Path (List Seconds) [poolTime 4 180 (triedJobs [2, 2, 2, 1, 1, 1, 2]), poolTime 4 180 (triedJobs [2, 2, 2, 1, 1]), poolTime 4 600 (triedJobs [2, 2, 2, 1, 1, 1, 2]), poolTime 4 600 (triedJobs [2, 2, 2, 1, 1]), poolTime 4 180 (triedJobs [1, 1]), poolTime 1 180 (triedJobs [1, 3]), poolTime 0 180 (triedJobs [1, 3]), poolTime 9 180 (triedJobs [1, 3]), poolTime 4 180 nil] [885, 855, 2565, 2535, 270, 1170, 1170, 630, 60] := refl
+
+-- The report.
+
+-- How the run ended: finished, or stopped, held, refused or cut with the reasons.
+def RunEnd : Type 0 := Sum Unit (Sum Reasons (Sum Reasons (Sum Reasons Reasons)))
+
+def runFinished : RunEnd := inl unit
+
+def runStopped : Reasons -> RunEnd := fun (why : Reasons) => inr (inl why)
+
+def runHeld : Reasons -> RunEnd := fun (why : Reasons) => inr (inr (inl why))
+
+def runRefused : Reasons -> RunEnd := fun (why : Reasons) => inr (inr (inr (inl why)))
+
+def runCut : Reasons -> RunEnd := fun (why : Reasons) => inr (inr (inr (inr why)))
+
+def onRunEnd : (A : Type 0) -> A -> (Reasons -> A) -> (Reasons -> A) -> (Reasons -> A) -> (Reasons -> A) -> RunEnd -> A := fun (A : Type 0) (finished : A) (stopped held refused cut : Reasons -> A) (e : RunEnd) => either (fun (_ : Unit) => finished) (fun (a : Sum Reasons (Sum Reasons (Sum Reasons Reasons))) => either stopped (fun (b : Sum Reasons (Sum Reasons Reasons)) => either held (fun (c : Sum Reasons Reasons) => either refused cut c) b) a) e
+
+def runEndWord : RunEnd -> Text := onRunEnd Text "finished" (fun (_ : Reasons) => "stopped") (fun (_ : Reasons) => "held") (fun (_ : Reasons) => "refused") (fun (_ : Reasons) => "cut")
+
+def runEndReasons : RunEnd -> Reasons := onRunEnd Reasons noReasons (fun (why : Reasons) => why) (fun (why : Reasons) => why) (fun (why : Reasons) => why) (fun (why : Reasons) => why)
+
+-- What happened to a job: an ending, started but no ending, or never started.
+def Fate : Type 0 := Sum Ending (Sum Unit Unit)
+
+def fateEnded : Ending -> Fate := fun (e : Ending) => inl e
+
+def fateStopped : Fate := inr (inl unit)
+
+def fateNotStarted : Fate := inr (inr unit)
+
+def fateWord : Fate -> Text := fun (f : Fate) => either (fun (e : Ending) => endingWord e) (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => "stopped") (fun (_ : Unit) => "not-started") r) f
+
+def isGood : Fate -> Bool := fun (f : Fate) => either (fun (e : Ending) => isSome Reply (replyOf e)) (fun (_ : Sum Unit Unit) => false) f
+
+def JobRow : Type 0 := Prod (Prod StageName JobName) (Prod Fate (Prod Micros Seconds))
+
+-- A span is in micro-seconds. Rounded up.
+def secondsOf : Span -> Seconds := fun (s : Span) => option 0 (fun (by : NonZero Int) => larger 0 (first (intDivMod (intAdd (intSub (second s) (first s)) 999999) by))) (nonZero 1000000)
+
+def pastsOf : JobName -> List Past -> List Past := fun (n : JobName) (ps : List Past) => filter (fun (p : Past) => textEq n (first p)) ps
+
+def costOfPast : Past -> Micros := fun (p : Past) => spentOf (first (second p)) (first (second (second p))) (second (second (second p)))
+
+def startsOfPast : Past -> Int := fun (p : Past) => first (second (second p))
+
+def jobRow : List Past -> StageName -> JobName -> Option Record -> JobRow := fun (past : List Past) (s : StageName) (n : JobName) (r : Option Record) => (fun (own : List Past) => pair (pair s n) (pair (option (boolIf (intLt 0 (total (map startsOfPast own))) fateStopped fateNotStarted) (fun (x : Record) => fateEnded (recEnding x)) r) (pair (total (map costOfPast own)) (option 0 (fun (x : Record) => secondsOf (recSpan x)) r)))) (pastsOf n past)
+
+def Report : Type 0 := Prod RunEnd (Prod (List JobRow) Bill)
+
+def newReport : RunEnd -> List JobRow -> Bill -> Report := fun (e : RunEnd) (rs : List JobRow) (b : Bill) => pair e (pair rs b)
+
+-- Control characters: below the space, U+007F to U+009F, and the line and direction signs U+2028 to U+202E.
+def isControl : Text -> Bool := fun (c : Text) => boolOr (textLt c " ") (boolOr (boolAnd (textLt "~" c) (textLt c "\u{a0}")) (boolAnd (textLt "\u{2027}" c) (textLt c "\u{202f}")))
+
+-- One short line: each control character becomes a space.
+def shortLine : Text -> Text := fun (t : Text) => textJoin "" (map (fun (c : Text) => boolIf (isControl c) " " c) (textSplit "" (textSlice t 0 300)))
+
+def rowJson : JobRow -> Json := fun (r : JobRow) => fieldsJson [pair "stage" (jsonText (shortLine (first (first r)))), pair "name" (jsonText (second (first r))), pair "ending" (jsonText (fateWord (first (second r)))), pair "cost_micros" (jsonInt (first (second (second r)))), pair "seconds" (jsonInt (second (second (second r))))]
+
+def reportBytes : Report -> Bytes := fun (r : Report) => (fun (b : Bill) => fieldsBytes [pair "end" (jsonText (runEndWord (first r))), pair "reasons" (textsJson (map shortLine (runEndReasons (first r)))), pair "jobs" (jsonArray (map rowJson (first (second r)))), pair "spent_micros" (option jsonNull (fun (m : Micros) => jsonInt m) (second b)), pair "limit_micros" (jsonInt (first b))]) (second (second r))
+
+def rowLine : JobRow -> Text := fun (r : JobRow) => "{shortLine (first (first r))}/{second (first r)}: {fateWord (first (second r))}, {usdText (first (second (second r)))} dollars, {intToText (second (second (second r)))} s"
+
+def billLine : Bill -> Text := fun (b : Bill) => option "spent: not known, the limit is {usdText (first b)} dollars" (fun (m : Micros) => "spent: {usdText m} of {usdText (first b)} dollars") (second b)
+
+def reportLines : Report -> List Text := fun (r : Report) => cons "run: {runEndWord (first r)}" (listAppend (map (fun (t : Reason) => "reason: {shortLine t}") (runEndReasons (first r))) (listAppend (map rowLine (first (second r))) [billLine (second (second r))]))
+
+def allGood : List JobRow -> Bool := fun (rs : List JobRow) => fold (fun (r : JobRow) (ok : Bool) => boolAnd (isGood (first (second r))) ok) true rs
+
+-- 0: finished with only good replies. 3: a check refused a start. 1: each other end.
+def exitOf : Report -> ExitCode := fun (r : Report) => exitCodeClamp (onRunEnd Nat (boolIf (allGood (first (second r))) 0 1) (fun (_ : Reasons) => 1) (fun (_ : Reasons) => 1) (fun (_ : Reasons) => 3) (fun (_ : Reasons) => 1) (first r))
+
+-- Each text in this record is a word that the report must not have.
+def zebraRecord : Ending -> Record := fun (e : Ending) => newRecord (pair "zebra" "zebra") e 7 (pair 1 2500001) (pair nil ["zebra"])
+
+def goodRecord : Option Record := some (zebraRecord (endReplied (jsonText "zebra")))
+
+def noRecord : Option Record := none
+
+def samplePast : List Past := [pair "find" (pair 5 (pair 2 ["3"])), pair "fix" (pair 10 (pair 1 nil)), pair "find" (pair 9 (pair 1 nil)), pair "last" (pair 9 (pair 0 nil))]
+
+def goodRow : JobRow := jobRow samplePast "s 1" "find" goodRecord
+
+def sampleRows : List JobRow := [goodRow, jobRow samplePast "s 1" "fix" noRecord, jobRow samplePast "s\n2" "last" noRecord]
+
+def knownBill : Bill := billOf hundred (goodPast samplePast)
+
+def shownReport : Report -> Prod Text (List Text) := fun (r : Report) => pair (option "" (fun (t : Text) => t) (bytesToText (reportBytes r))) (reportLines r)
+
+-- A line break, ESC, DEL, the control sequence U+009B and the line separator U+2028.
+def controlReason : Reason := option "" (fun (t : Text) => t) (bytesToText b"a\nb\x1b\x7f\xc2\x9b\xe2\x80\xa8c")
+
+def lawReport : Path (List (Prod Text (List Text))) (map shownReport [newReport (runStopped [controlReason]) sampleRows knownBill, newReport (runRefused ["x \"y\""]) nil (billOf hundred (badPast ["z"]))]) [pair "\{\"end\":\"stopped\",\"jobs\":[\{\"cost_micros\":17,\"ending\":\"replied\",\"name\":\"find\",\"seconds\":3,\"stage\":\"s 1\"},\{\"cost_micros\":10,\"ending\":\"stopped\",\"name\":\"fix\",\"seconds\":0,\"stage\":\"s 1\"},\{\"cost_micros\":0,\"ending\":\"not-started\",\"name\":\"last\",\"seconds\":0,\"stage\":\"s 2\"}],\"limit_micros\":100,\"reasons\":[\"a b    c\"],\"spent_micros\":27}" ["run: stopped", "reason: a b    c", "s 1/find: replied, 0.000017 dollars, 3 s", "s 1/fix: stopped, 0.000010 dollars, 0 s", "s 2/last: not-started, 0.000000 dollars, 0 s", "spent: 0.000027 of 0.000100 dollars"], pair "\{\"end\":\"refused\",\"jobs\":[],\"limit_micros\":100,\"reasons\":[\"x \\\"y\\\"\"],\"spent_micros\":null}" ["run: refused", "reason: x \"y\"", "spent: not known, the limit is 0.000100 dollars"]] := refl
+
+def zebraEndings : List Ending := [endReplied (jsonText "zebra"), endOverBudget, endMisfit ["zebra"], endCrashed 7, endTimedOut 7, endCut ["zebra"], endApi "zebra", endOther "zebra"]
+
+def zebraReport : Ending -> Prod Text (List Text) := fun (e : Ending) => shownReport (newReport runFinished [jobRow samplePast "s" "find" (some (zebraRecord e))] knownBill)
+
+-- The line of each ending, and the place of a text from a reply, a key, a model or an error in the whole report: none.
+def lawNoReplyText : Path (List (Prod Text (Option Nat))) (map (fun (e : Ending) => (fun (r : Prod Text (List Text)) => pair (option "" (fun (t : Text) => t) (listGet (second r) 1)) (textFind "zebra" "{first r}{textJoin "" (second r)}")) (zebraReport e)) zebraEndings) [pair "s/find: replied, 0.000017 dollars, 3 s" none, pair "s/find: over-budget, 0.000017 dollars, 3 s" none, pair "s/find: misfit, 0.000017 dollars, 3 s" none, pair "s/find: crashed, 0.000017 dollars, 3 s" none, pair "s/find: timed-out, 0.000017 dollars, 3 s" none, pair "s/find: cut-stream, 0.000017 dollars, 3 s" none, pair "s/find: api-error, 0.000017 dollars, 3 s" none, pair "s/find: other-error, 0.000017 dollars, 3 s" none] := refl
+
+def endedWith : RunEnd -> List JobRow -> Prod Text ExitCode := fun (e : RunEnd) (rs : List JobRow) => pair (runEndWord e) (exitOf (newReport e rs knownBill))
+
+def lawExit : Path (List (Prod Text ExitCode)) [endedWith runFinished nil, endedWith runFinished [goodRow, goodRow], endedWith runFinished [goodRow, jobRow samplePast "s" "find" (some (zebraRecord (endCrashed 0)))], endedWith runFinished sampleRows, endedWith (runStopped ["x"]) [goodRow], endedWith (runHeld ["x"]) [goodRow], endedWith (runCut ["x"]) [goodRow], endedWith (runRefused ["x"]) [goodRow]] [pair "finished" (exitCodeClamp 0), pair "finished" (exitCodeClamp 0), pair "finished" (exitCodeClamp 1), pair "finished" (exitCodeClamp 1), pair "stopped" (exitCodeClamp 1), pair "held" (exitCodeClamp 1), pair "cut" (exitCodeClamp 1), pair "refused" (exitCodeClamp 3)] := refl

@@ -1,0 +1,504 @@
+-- The stages of a run, its limits and the checks before a start. Every definition is pure: nothing here reads a file or starts a process.
+-- PLAN-API.md has the public names. A name that is not there is an inner name.
+import "../sets.lang" (agentTypes, efforts, models)
+import "../tier.lang" (tierFaults)
+import "logic.lang" (Allowance, Ending, Flags, Job, JobName, Kept, Ledger, Micros, PassPlan, Problem, Prompt, Reply, Schema, Schemas, Tries, Unsupported, Worker, checkReply, cutLines, effortHigh, effortMax, effortWord, effortXhigh, encodeRecord, endCrashed, endReplied, endingText, jobCap, jobChecked, jobEffort, jobFlags, jobFolder, jobKey, jobModel, jobName, jobPrompt, jobSent, jobTries, jobType, ledger, linePattern, newJob, newRecord, planPass, replyOf, spentOf, storedIn, total, usdText)
+
+-- How many agents run at the same time.
+def AtOnce : Type 0 := Int
+
+-- A number of agent starts. Each try is one start.
+def Starts : Type 0 := Int
+
+def MaxFindings : Type 0 := Int
+
+-- The time limit of one agent.
+def Seconds : Type 0 := Int
+
+def Limits : Type 0 := Prod Micros (Prod AtOnce (Prod Starts (Prod MaxFindings Seconds)))
+
+def Reason : Type 0 := Text
+
+def Reasons : Type 0 := List Reason
+
+def StageName : Type 0 := Text
+
+-- A job that ended. The ending is the reply that fits the checked schema, or the way in which the job failed.
+def Finished : Type 0 := Prod JobName Ending
+
+-- A stage that had its step, with its finished jobs. A held or stopped job is not in the list.
+def StageReplies : Type 0 := Prod StageName (List Finished)
+
+def Replies : Type 0 := List StageReplies
+
+-- What a stage wants: stop the run with these reasons, or run these jobs.
+def Chosen : Type 0 := Sum Reasons (List Job)
+
+def Stage : Type 0 := Prod StageName (Replies -> Chosen)
+
+def Plan : Type 0 := Prod Limits (List Stage)
+
+def Step : Type 0 := Prod StageName (List Job)
+
+-- Run this step, stop with reasons, or finished.
+def Next : Type 0 := Sum Step (Sum Reasons Unit)
+
+-- The lines of the cost file of a job.
+def CostLines : Type 0 := List Text
+
+-- What the starts of a job left on disk: its name, the cap of those starts, their number and the cost lines.
+def Past : Type 0 := Prod JobName (Prod Micros (Prod Starts CostLines))
+
+-- The largest number of rounds.
+def Rounds : Type 0 := Nat
+
+-- The number of a round. The first one is 1.
+def Round : Type 0 := Int
+
+-- The absolute path of a hand-off file.
+def HandOff : Type 0 := Text
+
+-- What a reply asks for: no more, or more. The file is there only if the reply names one.
+def Wish : Type 0 := Sum Unit (Option HandOff)
+
+-- How the rounds ended: finished with this reply, still asks for more, a round without a reply, or no round at all.
+def RoundsEnd : Type 0 := Sum Reply (Sum (Option HandOff) (Sum Ending Unit))
+
+-- The worst case of the run: of all its jobs, or the limit, because later stages are not known.
+def RunWorst : Type 0 := Sum Micros Micros
+
+-- The worst case of the stage, then of the run.
+def Worst : Type 0 := Prod Micros RunWorst
+
+-- Small tools.
+
+def noReasons : Reasons := nil
+
+def noNames : List Text := nil
+
+def noReplies : Replies := nil
+
+def noJobs : List Job := nil
+
+def noFinished : List Finished := nil
+
+def noEnding : Option Ending := none
+
+def noHandOff : Option HandOff := none
+
+def isNone : (A : Type 0) -> List A -> Bool := fun (A : Type 0) (xs : List A) => intEq (natToInt (listLen xs)) 0
+
+def isIn : Text -> List Text -> Bool := fun (x : Text) (ys : List Text) => fold (fun (y : Text) (r : Bool) => boolOr (textEq x y) r) false ys
+
+def unless : Bool -> Text -> Reasons := fun (ok : Bool) (t : Text) => boolIf ok noReasons [t]
+
+def allReasons : List Reasons -> Reasons := fun (rs : List Reasons) => bind rs (fun (r : Reasons) => r)
+
+def larger : Int -> Int -> Int := fun (a b : Int) => boolIf (intLt a b) b a
+
+def atLeastOne : Text -> Int -> Reasons := fun (what : Text) (n : Int) => unless (intLt 0 n) "{what} is {intToText n}, but it must be 1 or more"
+
+-- The limits.
+
+def newLimits : Micros -> AtOnce -> Starts -> MaxFindings -> Seconds -> Limits := fun (m : Micros) (a : AtOnce) (s : Starts) (f : MaxFindings) (t : Seconds) => pair m (pair a (pair s (pair f t)))
+
+def usualLimits : Micros -> AtOnce -> Seconds -> Limits := fun (m : Micros) (a : AtOnce) (t : Seconds) => newLimits m a 56 7 t
+
+def limitMoney : Limits -> Micros := fun (l : Limits) => first l
+
+def limitAtOnce : Limits -> AtOnce := fun (l : Limits) => first (second l)
+
+def limitStarts : Limits -> Starts := fun (l : Limits) => first (second (second l))
+
+def limitFindings : Limits -> MaxFindings := fun (l : Limits) => first (second (second (second l)))
+
+def limitSeconds : Limits -> Seconds := fun (l : Limits) => second (second (second (second l)))
+
+def limitReasons : Limits -> Reasons := fun (l : Limits) => allReasons [atLeastOne "the money of the run in micro-dollars" (limitMoney l), atLeastOne "the number of agents at the same time" (limitAtOnce l), atLeastOne "the number of agent starts" (limitStarts l), atLeastOne "the number of findings" (limitFindings l), atLeastOne "the number of seconds for one agent" (limitSeconds l)]
+
+def limitLine : Limits -> Text := fun (l : Limits) => "({intToText (limitFindings l)} findings max, {intToText (limitStarts l)} agents max)"
+
+def linesIn : Prompt -> List Text := fun (p : Prompt) => map (fun (f : Found Text) => foundValue f) (patFindAll linePattern p)
+
+def promptWith : Limits -> Prompt -> Prompt := fun (l : Limits) (p : Prompt) => boolIf (textEq (textJoin "|" (linesIn p)) (limitLine l)) p "{limitLine l}\n{cutLines p}"
+
+-- The same job with another name and another prompt.
+def renewed : JobName -> Prompt -> Job -> Job := fun (n : JobName) (p : Prompt) (j : Job) => newJob n p (pair (jobSent j) (jobChecked j)) (pair (jobType j) (pair (jobModel j) (jobEffort j))) (pair (jobFlags j) (jobFolder j)) (pair (jobCap j) (jobTries j))
+
+-- The right line is in the prompt exactly one time. Each other line of this form becomes a line break.
+def withLine : Limits -> Job -> Job := fun (l : Limits) (j : Job) => renewed (jobName j) (promptWith l (jobPrompt j)) j
+
+-- The replies.
+
+def runJobs : List Job -> Chosen := fun (js : List Job) => inr js
+
+def stopRun : Reasons -> Chosen := fun (why : Reasons) => inl why
+
+-- The new results of a stage take the place of older ones.
+def withResults : StageName -> List Finished -> Replies -> Replies := fun (n : StageName) (fs : List Finished) (rs : Replies) => listAppend (filter (fun (r : StageReplies) => boolNot (textEq (first r) n)) rs) [pair n fs]
+
+-- None if the stage had no step.
+def finishedOf : StageName -> Replies -> Option (List Finished) := fun (n : StageName) (rs : Replies) => fold (fun (r : StageReplies) (rest : Option (List Finished)) => boolIf (textEq (first r) n) (some (second r)) rest) none rs
+
+def resultsOf : StageName -> Replies -> List Finished := fun (n : StageName) (rs : Replies) => option noFinished (fun (fs : List Finished) => fs) (finishedOf n rs)
+
+def allFinished : Replies -> List Finished := fun (rs : Replies) => bind rs (fun (r : StageReplies) => second r)
+
+def endingIn : JobName -> List Finished -> Option Ending := fun (n : JobName) (fs : List Finished) => fold (fun (f : Finished) (rest : Option Ending) => boolIf (textEq (first f) n) (some (second f)) rest) noEnding fs
+
+def replyIn : JobName -> Replies -> Option Reply := fun (n : JobName) (rs : Replies) => bind (endingIn n (allFinished rs)) replyOf
+
+def repliesOf : StageName -> Replies -> List (Prod JobName Reply) := fun (n : StageName) (rs : Replies) => bind (resultsOf n rs) (fun (f : Finished) => option nil (fun (r : Reply) => ([pair (first f) r])) (replyOf (second f)))
+
+def failedOf : StageName -> Replies -> List Finished := fun (n : StageName) (rs : Replies) => filter (fun (f : Finished) => option true (fun (_ : Reply) => false) (replyOf (second f))) (resultsOf n rs)
+
+-- The names.
+
+-- The names in small letters that were seen, and the reasons.
+def NamesSeen : Type 0 := Prod (List Text) Reasons
+
+-- Each name that is there again later, or that is one of the names before.
+def twice : Text -> List Text -> List Text -> Reasons := fun (what : Text) (before names : List Text) => second (fold (fun (n : Text) (s : NamesSeen) => pair (cons (textLower n) (first s)) (boolIf (isIn (textLower n) (first s)) (cons "two {what} have the name \"{n}\" (capital letters do not count)" (second s)) (second s))) (pair (map (fun (n : Text) => textLower n) before) noReasons) names)
+
+def safeLetters : Text := "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_."
+
+def isSafeLetter : Text -> Bool := fun (c : Text) => option false (fun (_ : Nat) => true) (textFind c safeLetters)
+
+def safeName : JobName -> Bool := fun (n : JobName) => boolAnd (boolNot (isIn n ["", ".", ".."])) (boolAnd (intLe (natToInt (textByteLen n)) 80) (isNone Text (filter (fun (c : Text) => boolNot (isSafeLetter c)) (textSplit "" n))))
+
+-- The schemas.
+
+-- A property is some name. Only an array item is none.
+def PropertyName : Type 0 := Text
+def PlaceStep : Type 0 := Option PropertyName
+def Place : Type 0 := List PlaceStep
+
+def below : Place -> PlaceStep -> Place := fun (p : Place) (step : PlaceStep) => listAppend p (cons step nil)
+
+-- Compare a path as an array of strings and nulls. Dots are only for display.
+def placeKey : Place -> Text := fun (p : Place) => jsonPrint (jsonArray (map (fun (s : PlaceStep) => option jsonNull jsonText s) p))
+def propertyText : PropertyName -> Text := fun (k : PropertyName) => boolIf (boolOr (isIn k ["", "[]"]) (boolOr (isIn "." (textSplit "" k)) (isIn "\"" (textSplit "" k)))) (jsonPrint (jsonText k)) k
+def placeText : Place -> Text := fun (p : Place) => textJoin "." (map (fun (s : PlaceStep) => option "[]" propertyText s) p)
+
+-- A list findings with its maxItems.
+def Listed : Type 0 := Prod Place (Option Int)
+
+def Fields : Type 0 := Map Text Json
+
+def Walk : Type 0 := Place -> Schema -> List Listed
+
+def noFields : Fields := mapEmpty
+
+def noListed : List Listed := nil
+
+-- The reply check stops at the depth 12.
+def schemaDepth : Nat := 16
+
+def eachProperty : (Schema -> Schema) -> Json -> Json := fun (deep : Schema -> Schema) (ps : Json) => option ps (fun (m : Fields) => jsonObject (mapFold (fun (k : Text) (v : Json) (r : Fields) => mapInsert r k (deep v)) noFields m)) (jsonAsObject ps)
+
+def plainStep : (Schema -> Schema) -> Schema -> Schema := fun (deep : Schema -> Schema) (s : Schema) => option s (fun (m : Fields) => jsonObject (mapFold (fun (k : Text) (v : Json) (r : Fields) => boolIf (textEq k "maxItems") r (mapInsert r k (boolIf (textEq k "items") (deep v) (boolIf (textEq k "properties") (eachProperty deep v) v)))) noFields m)) (jsonAsObject s)
+
+-- The schema without the word maxItems. A property with that name stays.
+def withoutMaxItems : Schema -> Schema := fold (fun (deep : Schema -> Schema) => plainStep deep) (fun (s : Schema) => s) schemaDepth
+
+-- A schema without a type, or with a type that is not a text, counts as a list.
+def mayBeList : Schema -> Bool := fun (s : Schema) => option true (fun (t : Text) => textEq t "array") (bind (jsonField s "type") (fun (t : Json) => jsonAsText t))
+
+def maxItemsOf : Schema -> Option Int := fun (s : Schema) => bind (bind (jsonField s "maxItems") jsonAsInt) (fun (n : Int) => boolIf (intLt n 0) none (some n))
+
+def noMaxItems : Option Int := none
+
+def asksFindings : Schema -> Bool := fun (s : Schema) => option false (fun (names : List Json) => isIn "findings" (bind names (fun (n : Json) => option noNames (fun (t : Text) => ([t])) (jsonAsText n)))) (bind (jsonField s "required") jsonAsArray)
+
+def declaresFindings : Schema -> Bool := fun (s : Schema) => option false (fun (_ : Json) => true) (bind (jsonField s "properties") (fun (ps : Json) => jsonField ps "findings"))
+
+-- The word required has the name findings, but properties does not. Then each value is permitted, also a long list.
+def onlyRequired : Place -> Schema -> List Listed := fun (before : Place) (s : Schema) => boolIf (boolAnd (asksFindings s) (boolNot (declaresFindings s))) (cons (pair (below before (some "findings")) noMaxItems) noListed) noListed
+
+def findingsStep : Walk -> Walk := fun (deep : Walk) (before : Place) (s : Schema) => listAppend (onlyRequired before s) (listAppend (option noListed (fun (m : Fields) => mapFold (fun (k : PropertyName) (v : Json) (r : List Listed) => (fun (p : Place) => listAppend (boolIf (boolAnd (textEq k "findings") (mayBeList v)) (cons (pair p (maxItemsOf v)) noListed) noListed) (listAppend (deep p v) r)) (below before (some k))) noListed m) (bind (jsonField s "properties") jsonAsObject)) (option noListed (deep (below before none)) (jsonField s "items")))
+
+def findingsFrom : Walk := fold (fun (deep : Walk) => findingsStep deep) (fun (_ : Place) (_ : Schema) => noListed) schemaDepth
+
+def findingsIn : Schema -> List Listed := findingsFrom nil
+
+def overMax : MaxFindings -> Listed -> Reasons := fun (most : MaxFindings) (l : Listed) => (fun (name : Text) => option ["the list {name} in the sent schema has no maxItems"] (fun (n : Int) => unless (intLe n most) "the list {name} in the sent schema has maxItems {intToText n}, the limit is {intToText most}") (second l)) (placeText (first l))
+
+def notSent : Schemas -> Reasons := fun (s : Schemas) => (fun (sent : List Text) => bind (findingsIn (second s)) (fun (l : Listed) => unless (isIn (placeKey (first l)) sent) "the list {placeText (first l)} of the checked schema is not in the sent schema, so nothing limits it")) (map (fun (l : Listed) => placeKey (first l)) (findingsIn (first s)))
+
+def unusable : Text -> Schema -> Reasons := fun (which : Text) (s : Schema) => either (fun (u : Unsupported) => map (fun (t : Text) => "the reply check cannot use the {which} schema: {t}") u) (fun (_ : List Problem) => noReasons) (checkReply s jsonNull)
+
+-- The word maxItems is permitted only in the sent schema: claude obeys it, and our reply check does not know it.
+def schemaReasons : MaxFindings -> Schemas -> Reasons := fun (most : MaxFindings) (s : Schemas) => allReasons [unusable "sent" (withoutMaxItems (first s)), unusable "checked" (second s), bind (findingsIn (first s)) (overMax most), notSent s]
+
+-- The checks before a start.
+
+def notKnown : Text -> Text -> List Text -> Reasons := fun (what word : Text) (known : List Text) => unless (isIn word known) "the {what} \"{word}\" is not known, use one of {textJoin ", " known}"
+
+-- A job has no place for the remark of tier.lang that permits another pair, so the advice to add one goes away.
+def beforeRemark : Text -> Reason := fun (t : Text) => option t (fun (n : Nat) => textSlice t 0 n) (textFind ", or add remark " t)
+
+def workerReasons : Job -> Reasons := fun (j : Job) => (fun (strange : Reasons) => boolIf (isNone Reason strange) (map beforeRemark (tierFaults noNames (jobType j) (jobModel j) (effortWord (jobEffort j)) (textLower (jobName j)))) strange) (allReasons [notKnown "agent type" (jobType j) agentTypes, notKnown "model" (jobModel j) models, notKnown "effort" (effortWord (jobEffort j)) efforts])
+
+def jobReasons : Limits -> Job -> Reasons := fun (l : Limits) (j : Job) => map (fun (t : Reason) => "job \"{jobName j}\": {t}") (allReasons [unless (safeName (jobName j)) "the name is not safe as a file name (letters, digits, - _ . and at most 80 bytes)", schemaReasons (limitFindings l) (pair (jobSent j) (jobChecked j)), workerReasons j, atLeastOne "the cap in micro-dollars" (jobCap j), atLeastOne "the number of tries" (jobTries j)])
+
+-- The starts on disk, and each try of each job that has no stored reply.
+def startsOf : List Past -> List Kept -> Starts := fun (past : List Past) (kept : List Kept) => (fun (keeps : List JobName) => total (listAppend (map (fun (p : Past) => first (second (second p))) past) (map (fun (j : Job) => larger 1 (jobTries j)) (filter (fun (j : Job) => boolNot (isIn (jobName j) keeps)) (map (fun (k : Kept) => first k) kept))))) (storedIn kept)
+
+def tooManyStarts : Limits -> Starts -> Reasons := fun (l : Limits) (n : Starts) => unless (intLe n (limitStarts l)) "the run can need {intToText n} agent starts with all tries, the limit is {intToText (limitStarts l)}"
+
+def checkStage : Limits -> Replies -> List Past -> List Kept -> Reasons := fun (l : Limits) (rs : Replies) (past : List Past) (kept : List Kept) => (fun (js : List Job) => allReasons [limitReasons l, twice "jobs" (map (fun (f : Finished) => first f) (allFinished rs)) (map jobName js), bind js (jobReasons l), tooManyStarts l (startsOf past kept)]) (map (fun (k : Kept) => first k) kept)
+
+-- The money.
+
+def moneyNow : Limits -> List Past -> Ledger := fun (l : Limits) (past : List Past) => ledger (limitMoney l) (total (map (fun (p : Past) => spentOf (first (second p)) (first (second (second p))) (second (second (second p)))) past))
+
+-- Left: all reasons why nothing starts. Right: the jobs that start and the jobs that are held.
+def refusedPass : Reasons -> Sum Reasons PassPlan := fun (why : Reasons) => inl why
+def plannedPass : PassPlan -> Sum Reasons PassPlan := fun (q : PassPlan) => inr q
+def startStage : Limits -> Replies -> List Past -> List Kept -> Sum Reasons PassPlan := fun (l : Limits) (rs : Replies) (past : List Past) (kept : List Kept) => (fun (why : Reasons) => boolIf (isNone Reason why) (plannedPass (planPass (moneyNow l past) kept)) (refusedPass why)) (checkStage l rs past kept)
+
+def restOf : Ledger -> Micros := fun (l : Ledger) => larger 0 (intSub (first l) (intAdd (first (second l)) (second (second l))))
+
+def heldReasons : PassPlan -> Reasons := fun (q : PassPlan) => (fun (held : List JobName) => option noReasons (fun (top : JobName) => cons "job \"{top}\" is held: it does not fit in the rest of the money ({usdText (restOf (first q))} dollars)" (map (fun (n : JobName) => "job \"{n}\" is held, because job \"{top}\" before it does not fit") (filter (fun (n : JobName) => boolNot (textEq n top)) held))) (listGet held 0)) (second (second (second q)))
+
+-- The next stage.
+
+def nextRun : StageName -> List Job -> Next := fun (n : StageName) (js : List Job) => inl (pair n js)
+
+def nextStop : Reasons -> Next := fun (why : Reasons) => inr (inl why)
+
+def nextDone : Next := inr (inr unit)
+
+def onNext : (A : Type 0) -> (StageName -> List Job -> A) -> (Reasons -> A) -> A -> Next -> A := fun (A : Type 0) (run : StageName -> List Job -> A) (stop : Reasons -> A) (done : A) (x : Next) => either (fun (s : Step) => run (first s) (second s)) (fun (r : Sum Reasons Unit) => either stop (fun (_ : Unit) => done) r) x
+
+def LaterSeen : Type 0 := Prod (List StageName) (List StageName)
+
+-- The names of the stages after this one.
+def laterStages : StageName -> List Stage -> List StageName := fun (n : StageName) (ss : List Stage) => second (fold (fun (s : Stage) (r : LaterSeen) => pair (cons (first s) (first r)) (boolIf (textEq (first s) n) (first r) (second r))) (pair noNames noNames) ss)
+
+def missingIn : StageName -> List Finished -> List Job -> Reasons := fun (n : StageName) (fs : List Finished) (js : List Job) => bind js (fun (j : Job) => option ["job \"{jobName j}\" of stage \"{n}\" has no result"] (fun (_ : Ending) => noReasons) (endingIn (jobName j) fs))
+
+-- One stage: the answer is known, or go on with the next stage and these replies.
+def Passed : Type 0 := Sum Next Replies
+
+def known : Next -> Passed := fun (x : Next) => inl x
+
+def goOn : Replies -> Passed := fun (rs : Replies) => inr rs
+
+-- The stage had its step. Each of its jobs must have a result.
+def afterStep : Plan -> StageName -> List Job -> Replies -> List Finished -> Passed := fun (p : Plan) (n : StageName) (js : List Job) (before : Replies) (fs : List Finished) => (fun (missing : Reasons) => boolIf (isNone Reason missing) (goOn (withResults n fs before)) (known (nextStop (listAppend missing (map (fun (s : StageName) => "stage \"{s}\" did not start") (laterStages n (second p))))))) (missingIn n fs js)
+
+-- The stage had no step. Without jobs it needs none.
+def firstStep : Plan -> StageName -> List Job -> Replies -> Passed := fun (p : Plan) (n : StageName) (js : List Job) (before : Replies) => boolIf (isNone Job js) (goOn (withResults n noFinished before)) (known (nextRun n (map (withLine (first p)) js)))
+
+-- A stage sees only the replies of the stages before it.
+def oneStage : Plan -> Replies -> Stage -> Replies -> Passed := fun (p : Plan) (all : Replies) (s : Stage) (before : Replies) => either (fun (why : Reasons) => known (nextStop why)) (fun (js : List Job) => option (firstStep p (first s) js before) (afterStep p (first s) js before) (finishedOf (first s) all)) ((second s) before)
+
+def ToNext : Type 0 := Replies -> Next
+
+def planReasons : Plan -> Reasons := fun (p : Plan) => listAppend (limitReasons (first p)) (twice "stages" noNames (map (fun (s : Stage) => first s) (second p)))
+
+def nextStage : Plan -> Replies -> Next := fun (p : Plan) (all : Replies) => (fun (why : Reasons) => boolIf (isNone Reason why) ((fun (go : ToNext) => go noReplies) (fold (fun (s : Stage) (later : ToNext) => fun (before : Replies) => either (fun (x : Next) => x) later (oneStage p all s before)) (fun (_ : Replies) => nextDone) (second p))) (nextStop why)) (planReasons p)
+
+-- The rounds.
+
+def Counted : Type 0 := Prod Round (List Round)
+
+def noRounds : List Round := nil
+def countUp : Rounds -> List Round := fun (n : Rounds) => second (fold (fun (c : Counted) => pair (intAdd 1 (first c)) (listAppend (second c) [first c])) (pair 1 noRounds) n)
+
+def roundName : StageName -> Round -> StageName := fun (n : StageName) (k : Round) => "{n}-{intToText k}"
+
+def textAt : Text -> Json -> Text := fun (k : Text) (j : Json) => option "" (fun (t : Text) => t) (bind (jsonField j k) jsonAsText)
+
+-- A reply asks for more if its status is CONTINUE. Its hand-off file must have an absolute path.
+def wishOf : Reply -> Wish := fun (r : Reply) => boolIf (textEq (textAt "status" r) "CONTINUE") (inr ((fun (h : Text) => boolIf (textEq (textSlice h 0 1) "/") (some h) noHandOff) (textAt "handoff" r))) (inl unit)
+
+def roundEnding : StageName -> Round -> Replies -> Option Ending := fun (n : StageName) (k : Round) (rs : Replies) => endingIn (roundName n k) (resultsOf (roundName n k) rs)
+
+-- The reply must have a place for both words, or no round could ask for more.
+def noAnswerPlace : Job -> Reasons := fun (j : Job) => bind ["status", "handoff"] (fun (w : Text) => option ["job \"{jobName j}\": the checked schema has no {w}, so no round can ask for more"] (fun (_ : Json) => noReasons) (bind (jsonField (jobChecked j) "properties") (fun (ps : Json) => jsonField ps w)))
+
+def startRound : StageName -> Round -> Job -> Chosen := fun (n : StageName) (k : Round) (j : Job) => (fun (why : Reasons) => boolIf (isNone Reason why) (runJobs [renewed (roundName n k) (jobPrompt j) j]) (stopRun why)) (noAnswerPlace j)
+
+-- The round after a reply: none if it asks for no more.
+def roundAfter : StageName -> (Option HandOff -> Job) -> Round -> Reply -> Chosen := fun (n : StageName) (make : Option HandOff -> Job) (k : Round) (r : Reply) => either (fun (_ : Unit) => runJobs noJobs) (fun (h : Option HandOff) => option (stopRun ["round {intToText (intSub k 1)} of \"{n}\" asks for more but names no hand-off file"]) (fun (f : HandOff) => startRound n k (make (some f))) h) (wishOf r)
+
+def roundStage : StageName -> (Option HandOff -> Job) -> Round -> Stage := fun (n : StageName) (make : Option HandOff -> Job) (k : Round) => pair (roundName n k) (fun (rs : Replies) => boolIf (intEq k 1) (startRound n k (make noHandOff)) (option (runJobs noJobs) (roundAfter n make k) (bind (roundEnding n (intSub k 1) rs) replyOf)))
+
+def rounds : Rounds -> StageName -> (Option HandOff -> Job) -> List Stage := fun (r : Rounds) (n : StageName) (make : Option HandOff -> Job) => map (roundStage n make) (countUp r)
+
+def roundsDone : Reply -> RoundsEnd := fun (r : Reply) => inl r
+
+def roundsMore : Option HandOff -> RoundsEnd := fun (h : Option HandOff) => inr (inl h)
+
+def roundsBroken : Ending -> RoundsEnd := fun (e : Ending) => inr (inr (inl e))
+
+def roundsNone : RoundsEnd := inr (inr (inr unit))
+
+def onRoundsEnd : (A : Type 0) -> (Reply -> A) -> (Option HandOff -> A) -> (Ending -> A) -> A -> RoundsEnd -> A := fun (A : Type 0) (done : Reply -> A) (more : Option HandOff -> A) (broken : Ending -> A) (never : A) (x : RoundsEnd) => either done (fun (a : Sum (Option HandOff) (Sum Ending Unit)) => either more (fun (b : Sum Ending Unit) => either broken (fun (_ : Unit) => never) b) a) x
+
+def lastRound : Rounds -> StageName -> Replies -> Option Ending := fun (r : Rounds) (n : StageName) (rs : Replies) => fold (fun (k : Round) (later : Option Ending) => option (roundEnding n k rs) (fun (e : Ending) => some e) later) noEnding (countUp r)
+
+def roundsEnd : Rounds -> StageName -> Replies -> RoundsEnd := fun (r : Rounds) (n : StageName) (rs : Replies) => option roundsNone (fun (e : Ending) => option (roundsBroken e) (fun (x : Reply) => either (fun (_ : Unit) => roundsDone x) roundsMore (wishOf x)) (replyOf e)) (lastRound r n rs)
+
+-- A stage without jobs after the rounds. It stops the run if they are not finished.
+def roundsGate : Rounds -> StageName -> Stage := fun (r : Rounds) (n : StageName) => pair "{n}-end" (fun (rs : Replies) => onRoundsEnd Chosen (fun (_ : Reply) => runJobs noJobs) (fun (h : Option HandOff) => stopRun [option "\"{n}\" still asks for more after its last round, and there is no hand-off file" (fun (f : HandOff) => "\"{n}\" still asks for more after its last round, hand-off file: {f}") h]) (fun (e : Ending) => stopRun ["a round of \"{n}\" ended without a reply: {endingText e}"]) (stopRun ["no round of \"{n}\" has a result"]) (roundsEnd r n rs))
+
+-- The worst case.
+
+def lastWorst : Micros -> RunWorst := fun (m : Micros) => inl m
+def openWorst : Micros -> RunWorst := fun (m : Micros) => inr m
+def worstOf : Plan -> StageName -> PassPlan -> Worst := fun (p : Plan) (n : StageName) (q : PassPlan) => (fun (l : Ledger) => (fun (sure : Micros) => pair (second (second l)) (boolIf (isNone StageName (laterStages n (second p))) (lastWorst sure) (openWorst (larger sure (limitMoney (first p)))))) (intAdd (first (second l)) (second (second l)))) (first q)
+
+def runText : Micros -> Ledger -> RunWorst -> Text := fun (limit : Micros) (l : Ledger) (w : RunWorst) => either (fun (m : Micros) => "{usdText m} dollars, with {usdText (first (second l))} dollars that are already spent. No stage comes later.") (fun (m : Micros) => "{usdText m} dollars. {boolIf (intLe m limit) "That is the limit of the run, because later stages are not known before the run." "That is above the limit of the run, so no more jobs can start."}") w
+
+def worstText : Plan -> StageName -> PassPlan -> Text := fun (p : Plan) (n : StageName) (q : PassPlan) => (fun (w : Worst) => "stage \"{n}\": jobs that can start: {intToText (natToInt (listLen (first (second q))))}, worst case: {usdText (first w)} dollars. The run: worst case: {runText (limitMoney (first p)) (first q) (second w)} One agent can cost more than its cap, because claude stops only after the cap is passed.") (worstOf p n q)
+
+-- The inputs of the laws.
+
+def parsed : Text -> Json := fun (t : Text) => option jsonNull (fun (j : Json) => j) (jsonDecode t)
+
+def times : Nat -> Text -> Text := fun (n : Nat) (t : Text) => fold (fun (r : Text) => "{r}{t}") "" n
+
+def listing : Text -> Schema := fun (more : Text) => parsed "\{\"type\":\"object\",\"properties\":\{\"findings\":\{\"type\":\"array\"{more}}}}"
+
+def deepListing : Text -> Schema := fun (more : Text) => parsed "\{\"type\":\"object\",\"properties\":\{\"reports\":\{\"type\":\"array\",\"items\":\{\"type\":\"object\",\"properties\":\{\"findings\":\{\"type\":\"array\"{more}}}}}}}"
+
+def wrapped : Nat -> Schema -> Schema := fun (n : Nat) (s : Schema) => parsed (fold (fun (t : Text) => "\{\"type\":\"array\",\"items\":{t}}") (jsonPrint s) n)
+
+def bothOf : Schema -> Schemas := fun (s : Schema) => pair s s
+
+def limitedList : Schemas := pair (listing ",\"maxItems\":7") (listing "")
+
+def builder : Worker := pair "wf-builder" (pair "opus" effortXhigh)
+
+def noFlags : Flags := nil
+
+def trying : JobName -> Prompt -> Schemas -> Worker -> Allowance -> Job := fun (n : JobName) (p : Prompt) (s : Schemas) (w : Worker) (a : Allowance) => newJob n p s w (pair noFlags (fsPathOf b"/w")) a
+
+def costed : JobName -> Micros -> Tries -> Job := fun (n : JobName) (cap : Micros) (tries : Tries) => trying n "Do it." limitedList builder (pair cap tries)
+
+def fresh : Job -> Kept := fun (j : Job) => pair j none
+
+def stored : Job -> Kept := fun (j : Job) => pair j (some (encodeRecord (newRecord (pair (jobKey j) (jobModel j)) (endReplied (parsed "\{\"findings\":[]}")) 7 (pair 0 1) (pair nil nil))))
+
+def yes : JobName -> Finished := fun (n : JobName) => pair n (endReplied (jsonText "yes"))
+
+def crashed : JobName -> Finished := fun (n : JobName) => pair n (endCrashed 1)
+
+def usual : Limits := usualLimits 5000000 4 900
+
+def lookFix : Plan := pair usual [pair "look" (fun (_ : Replies) => runJobs [costed "look" 10 1]), pair "fix" (fun (rs : Replies) => option (stopRun ["the job look gave no reply"]) (fun (_ : Reply) => runJobs [costed "fix-a" 10 1, costed "fix-b" 10 1]) (replyIn "look" rs)), pair "none" (fun (_ : Replies) => runJobs noJobs), pair "close" (fun (_ : Replies) => runJobs [costed "close" 10 1])]
+
+def sameStage : Plan := pair usual [pair "look" (fun (_ : Replies) => runJobs [costed "a" 10 1]), pair "Look" (fun (_ : Replies) => runJobs [costed "b" 10 1])]
+
+-- Its stage stops the run if it sees its own reply.
+def selfish : Plan := pair usual [pair "only" (fun (rs : Replies) => option (runJobs [costed "only" 10 1]) (fun (_ : Reply) => stopRun ["it saw its own reply"]) (replyIn "only" rs))]
+
+def StepBrief : Type 0 := Prod StageName (List JobName)
+
+def Brief : Type 0 := Sum StepBrief (Sum Reasons Unit)
+
+def briefRun : StageName -> List Job -> Brief := fun (n : StageName) (js : List Job) => inl (pair n (map jobName js))
+
+def briefStop : Reasons -> Brief := fun (why : Reasons) => inr (inl why)
+
+def briefDone : Brief := inr (inr unit)
+
+def brief : Next -> Brief := onNext Brief briefRun briefStop briefDone
+
+def Driven : Type 0 := Prod (List Step) Replies
+
+-- The loop of a run: ask for the next step, answer each job, go on. It asks more often than a plan has stages.
+def drive : (Job -> List Finished) -> Plan -> Driven := fun (answer : Job -> List Finished) (p : Plan) => fold (fun (d : Driven) => onNext Driven (fun (n : StageName) (js : List Job) => pair (listAppend (first d) [pair n js]) (withResults n (bind js answer) (second d))) (fun (_ : Reasons) => d) d (nextStage p (second d))) (pair nil noReplies) 9
+
+def stepsOf : Driven -> List StepBrief := fun (d : Driven) => map (fun (s : Step) => pair (first s) (map jobName (second s))) (first d)
+
+def talk : Schema := parsed "\{\"type\":\"object\",\"properties\":\{\"status\":\{\"type\":\"string\"},\"handoff\":\{\"type\":\"string\"}}}"
+
+def makeRound : Option HandOff -> Job := fun (h : Option HandOff) => trying "fix" (option "Start." (fun (f : HandOff) => "Go on from {f}.") h) (bothOf talk) builder (pair 10 1)
+
+def threeRounds : Plan := pair usual (rounds 3 "fix" makeRound)
+
+def saying : Text -> Text -> Ending := fun (status file : Text) => endReplied (parsed "\{\"status\":\"{status}\",\"handoff\":\"{file}\"}")
+
+-- Rounds and the stage after them, and an agent that asks for more in each round.
+def gated : Rounds -> Plan := fun (r : Rounds) => pair usual (listAppend (rounds r "fix" makeRound) [roundsGate r "fix"])
+
+def alwaysMore : Job -> List Finished := fun (j : Job) => ([pair (jobName j) (saying "CONTINUE" "/h/{jobName j}.md")])
+
+-- The first and the last stage give no job.
+def emptyEnds : Plan := pair usual [pair "e1" (fun (_ : Replies) => runJobs noJobs), pair "w" (fun (_ : Replies) => runJobs [costed "w" 10 1]), pair "e2" (fun (_ : Replies) => runJobs noJobs)]
+
+def answers : List Finished -> Job -> List Finished := fun (fs : List Finished) (j : Job) => filter (fun (f : Finished) => textEq (first f) (jobName j)) fs
+
+def RoundsBrief : Type 0 := Prod (List (Prod JobName Prompt)) (Prod Brief RoundsEnd)
+
+def roundsBrief : List Finished -> RoundsBrief := fun (fs : List Finished) => (fun (d : Driven) => pair (bind (first d) (fun (s : Step) => map (fun (j : Job) => pair (jobName j) (jobPrompt j)) (second s))) (pair (brief (nextStage threeRounds (second d))) (roundsEnd 3 "fix" (second d)))) (drive (answers fs) threeRounds)
+
+def MoneyBrief : Type 0 := Prod Ledger (Prod (List JobName) (List JobName))
+
+def moneyBrief : Sum Reasons PassPlan -> Prod (Sum Reasons MoneyBrief) Reasons := fun (r : Sum Reasons PassPlan) => either (fun (why : Reasons) => pair (inl why) nil) (fun (q : PassPlan) => pair (inr (pair (first q) (second (second q)))) (heldReasons q)) r
+
+def hundred : Limits := newLimits 100 4 56 7 900
+
+-- Two starts with a cap of 60, one of them with a cost line of 30: 90 are spent.
+def ninety : List Past := [pair "a" (pair 60 (pair 2 ["30"]))]
+
+def badJob : Job := trying "b/c" "Do it." (bothOf (listing "")) (pair "x" (pair "opus" effortXhigh)) (pair 0 0)
+
+def worker : JobName -> Worker -> Job := fun (n : JobName) (w : Worker) => trying n "Do it." limitedList w (pair 10 1)
+
+def asked : Prompt -> Job := fun (p : Prompt) => trying "a" p limitedList builder (pair 10 1)
+
+-- The laws.
+
+def lawLimits : Path (Prod Limits (Prod (List Int) (Prod Text (List Reasons)))) (pair (usualLimits 5000000 4 900) (pair ((fun (l : Limits) => ([limitMoney l, limitAtOnce l, limitStarts l, limitFindings l, limitSeconds l])) (newLimits 1 2 3 4 5)) (pair (limitLine (newLimits 1 2 3 4 5)) (map limitReasons [usualLimits 1 1 1, newLimits 0 0 0 0 0])))) (pair (pair 5000000 (pair 4 (pair 56 (pair 7 900)))) (pair [1, 2, 3, 4, 5] (pair "(4 findings max, 3 agents max)" [nil, ["the money of the run in micro-dollars is 0, but it must be 1 or more", "the number of agents at the same time is 0, but it must be 1 or more", "the number of agent starts is 0, but it must be 1 or more", "the number of findings is 0, but it must be 1 or more", "the number of seconds for one agent is 0, but it must be 1 or more"]]))) := refl
+
+def lawNames : Path (Prod (List Bool) Reasons) (pair (map safeName ["a-B_c.9", "...", "", ".", "..", "a/b", "a b", "é", "a\n", times 80 "x", times 81 "x"]) (twice "jobs" ["a"] ["b", "B", "c", "A"])) (pair [true, true, false, false, false, false, false, false, false, true, false] ["two jobs have the name \"b\" (capital letters do not count)", "two jobs have the name \"A\" (capital letters do not count)"]) := refl
+
+-- The word required names findings, but properties does not.
+def onlyNamed : Schema := parsed "\{\"type\":\"object\",\"required\":[\"findings\"]}"
+
+def underKey : Text -> Schema -> Schema := fun (k : Text) (s : Schema) => parsed "\{\"type\":\"object\",\"properties\":\{{jsonPrint (jsonText k)}:{jsonPrint s}}}"
+
+-- A property name can contain dots or be the literal text [].
+def lawFindingPlaces : Path (List Reasons) ((fun (sent checked : Schema) => map (schemaReasons 7) [pair (underKey "a.b" sent) (underKey "a" (underKey "b" checked)), pair (underKey "a" (underKey "b" sent)) (underKey "a.b" checked), pair (underKey "[]" sent) (wrapped 1 checked), pair (wrapped 1 sent) (underKey "[]" checked), pair (underKey "a.b" sent) (underKey "a.b" checked), pair (underKey "[]" sent) (underKey "[]" checked)]) (first limitedList) (second limitedList)) [["the list a.b.findings of the checked schema is not in the sent schema, so nothing limits it"], ["the list \"a.b\".findings of the checked schema is not in the sent schema, so nothing limits it"], ["the list [].findings of the checked schema is not in the sent schema, so nothing limits it"], ["the list \"[]\".findings of the checked schema is not in the sent schema, so nothing limits it"], nil, nil] := refl
+
+-- The limit is 7. The rows with wrapped: a list at the deepest place that the reply check permits, and a schema that is too deep. The last five: a limit that is not a whole number, a list in the items of a limited list, and findings in the word required.
+def lawSchemas : Path (List Reasons) (map (schemaReasons 7) [limitedList, bothOf (listing ""), pair (listing ",\"maxItems\":8") (listing ""), pair (listing ",\"maxItems\":\"7\"") (listing ""), pair (listing ",\"maxItems\":-1") (listing ""), bothOf (listing ",\"maxItems\":7"), bothOf (deepListing ""), pair (deepListing ",\"maxItems\":7") (deepListing ""), pair (parsed "\{\"type\":\"object\"}") (listing ""), pair (listing ",\"maxItems\":7,\"minItems\":1") (listing ""), bothOf (parsed "\{\"type\":\"object\",\"properties\":\{\"maxItems\":\{\"type\":\"integer\"},\"findings\":\{\"type\":\"string\"}}}"), bothOf (parsed "\{\"type\":\"object\",\"properties\":\{\"findings\":\{\"enum\":[[1,2]]}}}"), bothOf (wrapped 10 (listing "")), bothOf (wrapped 20 (listing "")), pair (listing ",\"maxItems\":7.5") (listing ""), pair (listing ",\"maxItems\":7,\"items\":\{\"type\":\"object\",\"properties\":\{\"findings\":\{\"type\":\"array\"}}}") (listing ""), bothOf onlyNamed, pair (listing ",\"maxItems\":7") onlyNamed, bothOf (parsed "\{\"type\":\"object\",\"required\":[\"findings\"],\"properties\":\{\"findings\":\{\"type\":\"string\"}}}")]) [nil, ["the list findings in the sent schema has no maxItems"], ["the list findings in the sent schema has maxItems 8, the limit is 7"], ["the list findings in the sent schema has no maxItems"], ["the list findings in the sent schema has no maxItems"], ["the reply check cannot use the checked schema: findings: keyword maxItems"], ["the list reports.[].findings in the sent schema has no maxItems"], nil, ["the list findings of the checked schema is not in the sent schema, so nothing limits it"], ["the reply check cannot use the sent schema: findings: keyword minItems"], nil, ["the list findings in the sent schema has no maxItems"], ["the list {times 10 "[]."}findings in the sent schema has no maxItems"], ["the reply check cannot use the sent schema: the schema is too deep", "the reply check cannot use the checked schema: the schema is too deep"], ["the list findings in the sent schema has no maxItems"], ["the list findings.[].findings in the sent schema has no maxItems"], ["the list findings in the sent schema has no maxItems"], nil, nil] := refl
+
+def lawMayBeList : Path (List Bool) (map mayBeList (map parsed ["\{\"type\":\"array\"}", "\{}", "\{\"type\":[\"array\",\"null\"]}", "\{\"type\":\"object\"}"])) [true, true, true, false] := refl
+
+def lawWorkers :Path (List Reasons) (map workerReasons [worker "a" builder, worker "a" (pair "x" (pair "haiku" effortMax)), worker "a" (pair "wf-builder" (pair "sonnet" effortHigh)), worker "Find-leaks" (pair "wf-reviewer" (pair "opus" effortXhigh)), worker "Find-leaks" (pair "wf-reviewer" (pair "sonnet" effortHigh))]) [nil, ["the agent type \"x\" is not known, use one of wf-builder, wf-reviewer, wf-verifier, wf-closer, wf-mechanical", "the model \"haiku\" is not known, use one of opus, sonnet", "the effort \"max\" is not known, use one of low, medium, high, xhigh"], ["a builder call never runs on sonnet; no marker permits it; use crew \"wf-builder\" \"opus\" \"xhigh\""], ["this call is a finder call because of find; use crew \"wf-reviewer\" \"sonnet\" \"high\""], nil] := refl
+
+-- One stage with every fault, then the starts: a stored reply does not start again, and each try counts. Last, very large numbers of tries and of starts on disk.
+def lawCheck : Path (List Reasons) [checkStage (newLimits 1000 1 4 7 60) [pair "s1" [yes "a"]] [pair "a" (pair 10 (pair 1 ["4"]))] [fresh (costed "A" 10 3), fresh badJob], checkStage (newLimits 1000 1 3 7 60) noReplies [pair "a" (pair 10 (pair 2 ["4", "3"]))] [stored (costed "a" 10 2), fresh (costed "b" 10 1)], checkStage (newLimits 1000 1 3 7 60) noReplies [pair "a" (pair 10 (pair 2 ["4", "3"]))] [stored (costed "a" 10 2), fresh (costed "b" 10 2)], checkStage hundred noReplies nil [fresh (costed "a" (intSub 0 5) 1)], checkStage hundred noReplies nil [fresh (costed "a" 1 9223372036854775807), fresh (costed "b" 1 9223372036854775807)], checkStage hundred noReplies [pair "p" (pair 1 (pair 9223372036854775807 ["1"]))] [fresh (costed "a" 1 1)]] [["two jobs have the name \"A\" (capital letters do not count)", "job \"b/c\": the name is not safe as a file name (letters, digits, - _ . and at most 80 bytes)", "job \"b/c\": the list findings in the sent schema has no maxItems", "job \"b/c\": the agent type \"x\" is not known, use one of wf-builder, wf-reviewer, wf-verifier, wf-closer, wf-mechanical", "job \"b/c\": the cap in micro-dollars is 0, but it must be 1 or more", "job \"b/c\": the number of tries is 0, but it must be 1 or more", "the run can need 5 agent starts with all tries, the limit is 4"], nil, ["the run can need 4 agent starts with all tries, the limit is 3"], ["job \"a\": the cap in micro-dollars is -5, but it must be 1 or more"], ["the run can need 18446744073709551614 agent starts with all tries, the limit is 56"], ["the run can need 9223372036854775808 agent starts with all tries, the limit is 56"]] := refl
+
+-- The limit is 100. A new run, a resume after a stop (the stopped start of b costs its cap), the next stage (c does not fit, so d is held too), more spent than the limit, cost lines that are no cost (each one costs the cap), a cap of 2^62 with 4 tries, 90 spent and a job of 10 (it fits, the next one of 1 does not), 90 spent and a job of 11 (one too large), and a job of 101 (a stored job after it stays in the pool).
+def lawMoney : Path (List (Prod (Sum Reasons MoneyBrief) Reasons)) (map moneyBrief [startStage hundred noReplies nil [fresh (costed "a" 10 2), fresh (costed "b" 15 1)], startStage hundred noReplies [pair "a" (pair 10 (pair 2 ["4", "3"])), pair "b" (pair 15 (pair 1 nil))] [stored (costed "a" 10 2), fresh (costed "b" 15 1)], startStage hundred [pair "s1" [yes "a", yes "b"]] [pair "a" (pair 10 (pair 2 ["4", "3"])), pair "b" (pair 15 (pair 2 ["9"]))] [fresh (costed "c" 30 3), fresh (costed "d" 1 1)], startStage hundred noReplies [pair "a" (pair 130 (pair 1 nil))] [fresh (costed "d" 1 1)], startStage hundred noReplies [pair "a" (pair 10 (pair 3 ["-5", "x", "4"]))] [fresh (costed "b" 76 1)], startStage hundred noReplies nil [fresh (costed "a" 4611686018427387904 4)], startStage hundred noReplies ninety [fresh (costed "b" 10 1), fresh (costed "c" 1 1)], startStage hundred noReplies ninety [fresh (costed "b" 11 1), fresh (costed "c" 1 1)], startStage hundred noReplies nil [fresh (costed "a" 101 1), fresh (costed "b" 1 1), stored (costed "c" 1 1)]]) [pair (inr (pair (pair 100 (pair 0 35)) (pair ["a", "b"] nil))) nil, pair (inr (pair (pair 100 (pair 22 15)) (pair ["a", "b"] nil))) nil, pair (inr (pair (pair 100 (pair 31 0)) (pair nil ["c", "d"]))) ["job \"c\" is held: it does not fit in the rest of the money (0.000069 dollars)", "job \"d\" is held, because job \"c\" before it does not fit"], pair (inr (pair (pair 100 (pair 130 0)) (pair nil ["d"]))) ["job \"d\" is held: it does not fit in the rest of the money (0.000000 dollars)"], pair (inr (pair (pair 100 (pair 24 76)) (pair ["b"] nil))) nil, pair (inr (pair (pair 100 (pair 0 0)) (pair nil ["a"]))) ["job \"a\" is held: it does not fit in the rest of the money (0.000100 dollars)"], pair (inr (pair (pair 100 (pair 90 10)) (pair ["b"] ["c"]))) ["job \"c\" is held: it does not fit in the rest of the money (0.000000 dollars)"], pair (inr (pair (pair 100 (pair 90 0)) (pair nil ["b", "c"]))) ["job \"b\" is held: it does not fit in the rest of the money (0.000010 dollars)", "job \"c\" is held, because job \"b\" before it does not fit"], pair (inr (pair (pair 100 (pair 0 0)) (pair ["c"] ["a", "b"]))) ["job \"a\" is held: it does not fit in the rest of the money (0.000100 dollars)", "job \"b\" is held, because job \"a\" before it does not fit"]] := refl
+
+-- A job, and each line of the limits in its prompt.
+def lined : Job -> Prod Job (List Text) := fun (j : Job) => pair j (linesIn (jobPrompt j))
+
+-- No line, the right line, two lines with one wrong, a second pass over the result, and a line inside a line (one time and two times). Then each prompt has one line, the right one.
+def lawLine : Path (List (Prod Job (List Text))) (map (fun (p : Prompt) => lined (withLine usual (asked p))) ["Do it.", "Do it. (7 findings max, 56 agents max)", "(9 findings max, 3 agents max) Do it. (7 findings max, 56 agents max)", "(7 findings max, 56 agents max)\nDo it.", "(9 findings max, (9 findings max, 3 agents max)56 agents max) Do it.", "(1 findings max, (2 findings max, (3 findings max, 4 agents max)5 agents max)6 agents max)"]) (map (fun (p : Prompt) => pair (asked p) ["(7 findings max, 56 agents max)"]) ["(7 findings max, 56 agents max)\nDo it.", "Do it. (7 findings max, 56 agents max)", "(7 findings max, 56 agents max)\n\n Do it. \n", "(7 findings max, 56 agents max)\nDo it.", "(7 findings max, 56 agents max)\n(9 findings max, \n56 agents max) Do it.", "(7 findings max, 56 agents max)\n(1 findings max, (2 findings max, \n5 agents max)6 agents max)"]) := refl
+
+def lawReplies : Path (Prod Replies (Prod (List (Prod JobName Reply)) (List Finished))) ((fun (rs : Replies) => pair rs (pair (repliesOf "s" rs) (failedOf "s" rs))) (withResults "s" [yes "a", crashed "b"] [pair "s" nil, pair "t" [yes "c"]])) (pair [pair "t" [yes "c"], pair "s" [yes "a", crashed "b"]] (pair [pair "a" (jsonText "yes")] [crashed "b"])) := refl
+
+def lawNext :Path (List Brief) (listAppend (map (fun (rs : Replies) => brief (nextStage lookFix rs)) [noReplies, [pair "look" [yes "look"]], [pair "look" [crashed "look"]], [pair "look" nil], [pair "look" [yes "look"], pair "fix" [yes "fix-b"]], [pair "look" [yes "look"], pair "fix" [yes "fix-b", crashed "fix-a"]], [pair "look" [yes "look"], pair "fix" [yes "fix-a", yes "fix-b"], pair "close" [yes "close"]]]) [brief (nextStage sameStage noReplies), brief (nextStage selfish [pair "only" [yes "only"]]), brief (nextStage emptyEnds noReplies), brief (nextStage emptyEnds [pair "w" [yes "w"]]), brief (nextStage (pair usual nil) noReplies)]) [inl (pair "look" ["look"]), inl (pair "fix" ["fix-a", "fix-b"]), inr (inl ["the job look gave no reply"]), inr (inl ["job \"look\" of stage \"look\" has no result", "stage \"fix\" did not start", "stage \"none\" did not start", "stage \"close\" did not start"]), inr (inl ["job \"fix-a\" of stage \"fix\" has no result", "stage \"none\" did not start", "stage \"close\" did not start"]), inl (pair "close" ["close"]), inr (inr unit), inr (inl ["two stages have the name \"look\" (capital letters do not count)"]), inr (inr unit), inl (pair "w" ["w"]), inr (inr unit), inr (inr unit)] := refl
+
+-- Every job replies, no job has a result, every job fails: no stage has more than one step.
+def lawSteps : Path (List (Prod (List StepBrief) Brief)) (map (fun (answer : Job -> List Finished) => (fun (d : Driven) => pair (stepsOf d) (brief (nextStage lookFix (second d)))) (drive answer lookFix)) [fun (j : Job) => ([yes (jobName j)]), fun (_ : Job) => nil, fun (j : Job) => ([crashed (jobName j)])]) [pair [pair "look" ["look"], pair "fix" ["fix-a", "fix-b"], pair "close" ["close"]] (inr (inr unit)), pair [pair "look" ["look"]] (inr (inl ["job \"look\" of stage \"look\" has no result", "stage \"fix\" did not start", "stage \"none\" did not start", "stage \"close\" did not start"])), pair [pair "look" ["look"]] (inr (inl ["the job look gave no reply"]))] := refl
+
+-- Finished in round 1, finished in round 2, never finished, no hand-off file, a crash in round 2, a round without a result.
+def lawRounds : Path (List RoundsBrief) (map roundsBrief [[pair "fix-1" (saying "DONE" "")], [pair "fix-1" (saying "CONTINUE" "/h1"), pair "fix-2" (saying "DONE" "/h1")], [pair "fix-1" (saying "CONTINUE" "/h1"), pair "fix-2" (saying "CONTINUE" "/h2"), pair "fix-3" (saying "CONTINUE" "/h3")], [pair "fix-1" (saying "CONTINUE" "h1")], [pair "fix-1" (saying "CONTINUE" "/h1"), crashed "fix-2"], nil]) [pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart."] (pair (inr (inr unit)) (inl (parsed "\{\"handoff\":\"\",\"status\":\"DONE\"}"))), pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart.", pair "fix-2" "(7 findings max, 56 agents max)\nGo on from /h1."] (pair (inr (inr unit)) (inl (parsed "\{\"handoff\":\"/h1\",\"status\":\"DONE\"}"))), pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart.", pair "fix-2" "(7 findings max, 56 agents max)\nGo on from /h1.", pair "fix-3" "(7 findings max, 56 agents max)\nGo on from /h2."] (pair (inr (inr unit)) (inr (inl (some "/h3")))), pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart."] (pair (inr (inl ["round 1 of \"fix\" asks for more but names no hand-off file"])) (inr (inl none))), pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart.", pair "fix-2" "(7 findings max, 56 agents max)\nGo on from /h1."] (pair (inr (inr unit)) (inr (inr (inl (endCrashed 1))))), pair [pair "fix-1" "(7 findings max, 56 agents max)\nStart."] (pair (inr (inl ["job \"fix-1\" of stage \"fix-1\" has no result", "stage \"fix-2\" did not start", "stage \"fix-3\" did not start"])) (inr (inr (inr unit))))] := refl
+
+-- The stage after the rounds, for each end of them, rounds with a schema that has no place for the answer, 0 rounds, and 3 rounds that always ask for more.
+def lawRoundsGate : Path (List Brief) (listAppend (map (fun (f : Finished) => brief (nextStage (pair usual (listAppend (rounds 1 "fix" makeRound) [roundsGate 1 "fix"])) [pair "fix-1" [f]])) [pair "fix-1" (saying "DONE" ""), pair "fix-1" (saying "CONTINUE" "/h1"), pair "fix-1" (saying "CONTINUE" ""), crashed "fix-1"]) [brief (nextStage (pair usual [roundsGate 1 "fix"]) noReplies), brief (nextStage (pair usual (rounds 1 "fix" (fun (_ : Option HandOff) => costed "fix" 10 1))) noReplies), brief (nextStage (gated 0) noReplies), brief (nextStage (gated 3) (second (drive alwaysMore (gated 3))))]) [inr (inr unit), inr (inl ["\"fix\" still asks for more after its last round, hand-off file: /h1"]), inr (inl ["\"fix\" still asks for more after its last round, and there is no hand-off file"]), inr (inl ["a round of \"fix\" ended without a reply: {endingText (endCrashed 1)}"]), inr (inl ["no round of \"fix\" has a result"]), inr (inl ["job \"fix\": the checked schema has no status, so no round can ask for more", "job \"fix\": the checked schema has no handoff, so no round can ask for more"]), inr (inl ["no round of \"fix\" has a result"]), inr (inl ["\"fix\" still asks for more after its last round, hand-off file: /h/fix-3.md"])] := refl
+
+-- The first of several stages, then the last one after 0.5 dollars.
+def lawWorst : Path (List (Prod Worst Text)) (map (fun (x : Prod StageName PassPlan) => pair (worstOf lookFix (first x) (second x)) (worstText lookFix (first x) (second x))) [pair "look" (planPass (moneyNow usual nil) [fresh (costed "look" 600000 2)]), pair "close" (planPass (moneyNow usual [pair "look" (pair 600000 (pair 1 ["500000"]))]) [fresh (costed "close" 1200000 1)]), pair "look" (planPass (moneyNow usual [pair "old" (pair 6000000 (pair 1 nil))]) [fresh (costed "look" 600000 2)])]) [pair (pair 1200000 (inr 5000000)) "stage \"look\": jobs that can start: 1, worst case: 1.200000 dollars. The run: worst case: 5.000000 dollars. That is the limit of the run, because later stages are not known before the run. One agent can cost more than its cap, because claude stops only after the cap is passed.", pair (pair 1200000 (inl 1700000)) "stage \"close\": jobs that can start: 1, worst case: 1.200000 dollars. The run: worst case: 1.700000 dollars, with 0.500000 dollars that are already spent. No stage comes later. One agent can cost more than its cap, because claude stops only after the cap is passed.", pair (pair 0 (inr 6000000)) "stage \"look\": jobs that can start: 0, worst case: 0.000000 dollars. The run: worst case: 6.000000 dollars. That is above the limit of the run, so no more jobs can start. One agent can cost more than its cap, because claude stops only after the cap is passed."] := refl
+
+def lawRead : Path (Prod (List (Option Reply)) (Prod (List (Prod JobName Reply)) (List Finished))) ((fun (rs : Replies) => pair (map (fun (n : JobName) => replyIn n rs) ["a", "b", "z"]) (pair (repliesOf "s2" rs) (failedOf "s2" rs))) [pair "s1" [yes "a"], pair "s2" [crashed "b", yes "c"]]) (pair [some (jsonText "yes"), none, none] (pair [pair "c" (jsonText "yes")] [crashed "b"])) := refl
