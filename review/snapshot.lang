@@ -1,0 +1,178 @@
+-- snapshot.lang: one packet and one bundle for each RUN. All starts with one RUN use them. No agent starts here.
+-- RUN.packet.json and RUN.bundle.md stay beside RUN. RUN.check.md is there only during a check.
+-- check RUN REPO [OPTIONS.json]: exit 0 no stop, 1 a stop of the preflight, 2 no answer or another change for this RUN.
+import "/Users/oobi/Documents/gpt10/ctxcat-parley/host.lang" (indexCommand, insideAny, safeDirectory, segments)
+import "types.lang"
+import "input.lang" (Bundle, BundlePath, ChangedFile, ChangedFiles, DiffText, Folder, Options, Packet, StopText, every, packetOf, packetText, readJson, readPacket, samePacket, samplePacket, set, setAll, withPath)
+import "diff.lang" (FileChange, Hunk, Symbols, changesIn, heavy, hunksIn, symbolsIn, tripwiresIn)
+
+def Argv : Type 0 := List Bytes
+def FilePath : Type 0 := Text
+
+-- The command of the index program for one repository, without `--out`.
+def Indexer : Type 0 := Folder -> Argv
+
+-- Why there is no answer, and what to do.
+def Refusal : Type 0 := Text
+
+-- Made now or made before, and the packet.
+def Kept : Type 0 := Prod (Sum Unit Unit) Packet
+def KeepEnd : Type 0 := Sum StopText (Sum Refusal Kept)
+
+-- PART 1: pure. What is there from an earlier start: no packet file, or a file and maybe a packet in it; then bundle and run folder.
+def Saved : Type 0 := Sum Unit (Option Packet)
+def Left : Type 0 := Prod Saved (Prod Bool Bool)
+
+-- Refuse, or start new, or compare with the saved packet.
+def Begin : Type 0 := Sum Refusal (Option Packet)
+def refuse : Refusal -> Begin := fun (t : Refusal) => inl t
+def startNew : Begin := inr none
+def compareWith : Packet -> Begin := fun (p : Packet) => inr (some p)
+
+def takeNew : Refusal -> Refusal := fun (why : Refusal) => "{why} Take a new RUN."
+def noPacketThere : Refusal := takeNew "The folder RUN is there, but RUN.packet.json is not."
+def badPacket : Refusal := takeNew "RUN.packet.json is not a packet of this program."
+def noBundle : Refusal := takeNew "RUN.packet.json is there, but RUN.bundle.md is not."
+def otherBundle : Refusal := takeNew "RUN.packet.json names another bundle."
+def otherChange : Refusal := takeNew "The change is not the one of this RUN."
+
+-- RULES
+def pathOf : Packet -> BundlePath := fun (p : Packet) => first (first (first (second p)))
+def begin : BundlePath -> Left -> Begin := fun (path : BundlePath) (l : Left) => either (fun (_ : Unit) => boolIf (second (second l)) (refuse noPacketThere) startNew) (fun (saved : Option Packet) => option (refuse badPacket) (fun (p : Packet) => boolIf (first (second l)) (boolIf (textEq path (pathOf p)) (compareWith p) (refuse otherBundle)) (refuse noBundle)) saved) (first l)
+-- END OF RULES
+
+-- LAWS
+def noSaved : Saved := inl unit
+def savedAs : Option Packet -> Saved := fun (p : Option Packet) => inr p
+def left : Saved -> Bool -> Bool -> Left := fun (s : Saved) (bundle folder : Bool) => pair s (pair bundle folder)
+
+-- Nothing, a bundle without a packet, a run folder without a packet, no packet in the file, no bundle, another bundle, all there.
+def lawBegin : Path (List Begin) (map (begin "/tmp/b.md") [left noSaved false false, left noSaved true false, left noSaved true true, left noSaved false true, left (savedAs none) true false, left (savedAs (some samplePacket)) false true, left (savedAs (some (withPath "/tmp/c.md" samplePacket))) true true, left (savedAs (some samplePacket)) true false, left (savedAs (some samplePacket)) true true]) [startNew, startNew, refuse noPacketThere, refuse noPacketThere, refuse badPacket, refuse noBundle, refuse otherBundle, compareWith samplePacket, compareWith samplePacket] := refl
+
+-- PART 2: the texts of `check`, and the two paths.
+-- The parent folder and the name of RUN. The parent is empty for a RUN directly below `/`.
+def RunName : Type 0 := Text
+def RunPlace : Type 0 := Prod Folder RunName
+def noRunPlace : Option RunPlace := none
+def placeOfRun : FilePath -> Option RunPlace := fun (run : FilePath) => bind (fold (fun (s : Text) (rest : Option RunPlace) => option (some (pair "" s)) (fun (p : RunPlace) => some (pair "/{s}{first p}" (second p))) rest) noRunPlace (segments run)) (fun (p : RunPlace) => boolIf (boolOr (textEq "." (second p)) (textEq ".." (second p))) noRunPlace (some p))
+
+def lawPlace : Path (List (Option RunPlace)) (map placeOfRun ["/a/b/c", "/a//b/", "/x", "/", "/a/..", "/a/."]) [some (pair "/a/b" "c"), some (pair "/a" "b"), some (pair "" "x"), none, none, none] := refl
+
+-- These four come from RUN and REPO, not from the options.
+def reserved : List Text := ["dir", "index", "bundle", "staged"]
+def goodOptions : Json -> Bool := fun (j : Json) => option false (fun (m : Map Text Json) => every Text (fun (k : Text) => option true (fun (_ : Json) => false) (mapLookup m k)) reserved) (jsonAsObject j)
+def lawOptions : Path (List Bool) (map goodOptions [object nil, object [textPair "pr" "1"], jsonNull, jsonArray nil, object [textPair "dir" "/r"], object [pair "staged" (jsonBool true)], object [textPair "bundle" "/b"], object [pair "index" jsonNull]]) [true, true, false, false, false, false, false, false] := refl
+
+def filesAndDiff : Packet -> Prod ChangedFiles DiffText := fun (p : Packet) => second (second (second (second (first (second p)))))
+def countOf : (A : Type 0) -> List A -> Text := fun (A : Type 0) (xs : List A) => intToText (natToInt (listLen xs))
+def allIn : (FileChange -> List Text) -> List FileChange -> List Text := fun (side : FileChange -> List Text) (cs : List FileChange) => bind cs side
+def summary : Count -> DiffText -> List Text := fun (files : Count) (diff : DiffText) => (fun (hs : List Hunk) => (fun (cs : List FileChange) (wires : List Finding) => (fun (s : Symbols) => listAppend ["files {intToText files}", "diff lines {countOf Text (textSplit "\n" diff)}, added {countOf Text (allIn (fun (c : FileChange) => second (second c)) cs)}, removed {countOf Text (allIn (fun (c : FileChange) => first (second c)) cs)}", "tripwires {countOf Finding wires}"] (listAppend (map (fun (f : Finding) => "  {placeOf f}") wires) ["symbols deleted {intToText (natToInt (listLen (first s)))}, changed {intToText (natToInt (listLen (second s)))}"])) (symbolsIn cs)) (changesIn hs) (tripwiresIn hs)) (hunksIn diff)
+
+-- A removed test: its file and line, no text of it. A changed function.
+def lawSummary : Path (List Text) (summary 2 "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -7,4 +7,1 @@\n-#[test]\n-pub fn a() \{}\n-\n x\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -1 +1 @@\n-pub fn b() \{\n+pub fn b(n: u8) \{") ["files 2", "diff lines 14, added 1, removed 4", "tripwires 1", "  tests/a.rs:1", "symbols deleted 1, changed 1"] := refl
+
+def stopEnd : StopText -> KeepEnd := fun (t : StopText) => inl t
+def refused : Refusal -> KeepEnd := fun (t : Refusal) => inr (inl t)
+def madeNow : Packet -> KeepEnd := fun (p : Packet) => inr (inr (pair (inl unit) p))
+def madeBefore : Packet -> KeepEnd := fun (p : Packet) => inr (inr (pair (inr unit) p))
+def codeOf : KeepEnd -> Int := fun (k : KeepEnd) => either (fun (_ : StopText) => 1) (fun (r : Sum Refusal Kept) => either (fun (_ : Refusal) => 2) (fun (_ : Kept) => 0) r) k
+def endWord : KeepEnd -> Text := fun (k : KeepEnd) => either (fun (t : StopText) => "stop: {t}") (fun (r : Sum Refusal Kept) => either (fun (t : Refusal) => "no answer: {t}") (fun (x : Kept) => either (fun (_ : Unit) => "packet new") (fun (_ : Unit) => "packet reused") (first x)) r) k
+def keptPacket : KeepEnd -> Option Packet := fun (k : KeepEnd) => either (fun (_ : StopText) => none) (fun (r : Sum Refusal Kept) => either (fun (_ : Refusal) => none) (fun (x : Kept) => some (second x)) r) k
+def lawEnds : Path (List (Prod Int (Prod Text (Option Packet)))) (map (fun (k : KeepEnd) => pair (codeOf k) (pair (endWord k) (keptPacket k))) [madeNow samplePacket, madeBefore samplePacket, stopEnd "x", refused "y"]) [pair 0 (pair "packet new" (some samplePacket)), pair 0 (pair "packet reused" (some samplePacket)), pair 1 (pair "stop: x" none), pair 2 (pair "no answer: y" none)] := refl
+
+-- PART 3: effects.
+def packetFile : FilePath -> FilePath := fun (run : FilePath) => "{run}.packet.json"
+def bundleFile : FilePath -> FilePath := fun (run : FilePath) => "{run}.bundle.md"
+def checkFile : FilePath -> FilePath := fun (run : FilePath) => "{run}.check.md"
+
+def badPaths : Refusal := "RUN and REPO must be full paths without $, ` or a line break."
+def noFolders : Refusal := "Cannot resolve REPO and the folder of RUN to two valid paths."
+def insideRepo : Refusal := "RUN is inside REPO. Take a RUN outside of it."
+def badOptions : Refusal := "OPTIONS.json must be one JSON object without dir, index, bundle and staged."
+def heldBundle : Refusal := "The old RUN.bundle.md cannot be deleted."
+def heldCheck : Refusal := "The old RUN.check.md cannot be deleted."
+def namesOther : Refusal := "The index program did not write the expected bundle."
+def notSaved : Refusal := "RUN.packet.json was not saved. Start again."
+def noIndex : Text -> Refusal := fun (why : Text) => "The index program gave no answer: {why}. Start again."
+def usage : Refusal := "usage: check RUN REPO [OPTIONS.json]"
+
+-- No file, or a file and maybe its bytes.
+def Content : Type 0 := Sum Unit (Option Bytes)
+def absent : Content := inl unit
+def unreadable : Content := inr none
+def present : Bytes -> Content := fun (b : Bytes) => inr (some b)
+def mostBytes : Nat := 67108864
+def isAbsent : FsErr -> Bool := fun (e : FsErr) => fold true false false false false false false false false false false (fun (_ : Nat) => false) e
+def contentOf : FilePath -> Script Content := fun (f : FilePath) => option (scriptPure Content unreadable) (fun (p : FsPath) => scriptBind (Capped FsErr Bytes) Content (fsRead p mostBytes) (fun (r : Capped FsErr Bytes) => scriptPure Content (fold present unreadable (fun (e : FsErr) => boolIf (isAbsent e) absent unreadable) r))) (fsPath (textToBytes f))
+def bytesIn : Content -> Option Bytes := fun (c : Content) => either (fun (_ : Unit) => none) (fun (b : Option Bytes) => b) c
+def textIn : Content -> Option Text := fun (c : Content) => bind (bytesIn c) bytesToText
+def isThere : FilePath -> Script Bool := fun (f : FilePath) => option (scriptPure Bool true) (fun (p : FsPath) => scriptBind (Result FsErr FsStat) Bool (fsStat p false) (fun (r : Result FsErr FsStat) => scriptPure Bool (resultCase FsErr FsStat Bool (fun (e : FsErr) => boolNot (isAbsent e)) (fun (_ : FsStat) => true) r))) (fsPath (textToBytes f))
+
+-- True if the file is not there at the end.
+def gone : FilePath -> Script Bool := fun (f : FilePath) => option (scriptPure Bool false) (fun (p : FsPath) => scriptBind (Result FsErr Unit) Bool (fsRemove p) (fun (r : Result FsErr Unit) => scriptPure Bool (resultCase FsErr Unit Bool isAbsent (fun (_ : Unit) => true) r))) (fsPath (textToBytes f))
+def written : FilePath -> Text -> Script Bool := fun (f : FilePath) (t : Text) => option (scriptPure Bool false) (fun (p : FsPath) => scriptBind (Result FsErr Unit) Bool (fsReplace p (textToBytes t)) (fun (r : Result FsErr Unit) => scriptPure Bool (resultCase FsErr Unit Bool (fun (_ : FsErr) => false) (fun (_ : Unit) => true) r))) (fsPath (textToBytes f))
+
+-- The output of a program that ended with 0, or why there is none.
+def Output : Type 0 := Sum Text Text
+def noOutput : Text -> Output := fun (t : Text) => inl t
+def output : Text -> Output := fun (t : Text) => inr t
+def outputOf : ProcResult -> Output := fun (r : ProcResult) => fold (fun (code : Nat) (out _ : Bytes) => boolIf (intEq (natToInt code) 0) (option (noOutput "no UTF-8") output (bytesToText out)) (noOutput "exit {intToText (natToInt code)}")) (fun (_ : Nat) (_ _ : Bytes) => noOutput "killed by a signal") (fun (_ : FsErr) => noOutput "not started") (fun (_ _ : Bytes) => noOutput "over the time limit") (noOutput "output over the cap") r
+def started : Argv -> Script Output := fun (cmd : Argv) => option (scriptPure Output (noOutput "bad command")) (fun (s : CmdSpec) => scriptBind ProcResult Output (procRun s b"") (fun (r : ProcResult) => scriptPure Output (outputOf r))) (cmdSpec cmd (durationOf 30000000000) 2097152 65536)
+
+def endWith : KeepEnd -> Script KeepEnd := fun (k : KeepEnd) => scriptPure KeepEnd k
+def afterRemoval : Refusal -> KeepEnd -> Bool -> KeepEnd := fun (why : Refusal) (k : KeepEnd) (ok : Bool) => boolIf ok k (refused why)
+def cleaned : FilePath -> Refusal -> KeepEnd -> Script KeepEnd := fun (f : FilePath) (why : Refusal) (k : KeepEnd) => scriptMap Bool KeepEnd (afterRemoval why k) (gone f)
+
+-- The index as JSON. The index program writes the bundle into the file.
+def Indexed : Type 0 := Sum Refusal Json
+def notIndexed : Refusal -> Indexed := fun (t : Refusal) => inl t
+def asIndex : Json -> Indexed := fun (j : Json) => inr j
+def indexInto : Indexer -> Folder -> FilePath -> Script Indexed := fun (ix : Indexer) (repo : Folder) (f : FilePath) => scriptBind Output Indexed (started (listAppend (ix repo) [b"--out", textToBytes f])) (fun (o : Output) => scriptPure Indexed (either (fun (why : Text) => notIndexed (noIndex why)) (fun (t : Text) => option (notIndexed (noIndex "no JSON")) asIndex (readJson t)) o))
+def inputOf : Folder -> Json -> Json -> Json := fun (repo : Folder) (options index : Json) => setAll [textPair "dir" repo, pair "staged" (jsonBool true), pair "index" index] options
+
+-- New: first the bundle, last the packet. Each other end deletes the bundle.
+def savePacket : FilePath -> Packet -> Script KeepEnd := fun (run : FilePath) (p : Packet) => scriptBind Content KeepEnd (contentOf (bundleFile run)) (fun (c : Content) => boolIf (boolAnd (textEq (pathOf p) (bundleFile run)) (option false (fun (_ : Bytes) => true) (bytesIn c))) (scriptBind Bool KeepEnd (written (packetFile run) (packetText p)) (fun (ok : Bool) => boolIf ok (endWith (madeNow p)) (cleaned (bundleFile run) heldBundle (refused notSaved)))) (cleaned (bundleFile run) heldBundle (refused namesOther)))
+def makeNew : Indexer -> FilePath -> Folder -> Json -> Script KeepEnd := fun (ix : Indexer) (run : FilePath) (repo : Folder) (options : Json) => scriptBind Bool KeepEnd (gone (bundleFile run)) (fun (free : Bool) => boolIf free (scriptBind Indexed KeepEnd (indexInto ix repo (bundleFile run)) (fun (i : Indexed) => either (fun (t : Refusal) => cleaned (bundleFile run) heldBundle (refused t)) (fun (j : Json) => either (fun (t : StopText) => cleaned (bundleFile run) heldBundle (stopEnd t)) (savePacket run) (packetOf (inputOf repo options j))) i)) (endWith (refused heldBundle)))
+
+-- Made before: the same packet and the same bytes of the bundle, or another change.
+def sameBytes : Content -> Content -> Bool := fun (a b : Content) => option false (fun (x : Bytes) => option false (bytesEq x) (bytesIn b)) (bytesIn a)
+def sameBundle : FilePath -> Packet -> Script KeepEnd := fun (run : FilePath) (p : Packet) => scriptBind Content KeepEnd (contentOf (bundleFile run)) (fun (a : Content) => scriptBind Content KeepEnd (contentOf (checkFile run)) (fun (b : Content) => endWith (boolIf (sameBytes a b) (madeBefore p) (refused otherChange))))
+def reuseProblem : FilePath -> Packet -> Packet -> Option Refusal := fun (path : FilePath) (saved fresh : Packet) => boolIf (textEq path (pathOf fresh)) (boolIf (samePacket saved fresh) none (some otherChange)) (some namesOther)
+def compareNow : Indexer -> FilePath -> Folder -> Json -> Packet -> Script KeepEnd := fun (ix : Indexer) (run : FilePath) (repo : Folder) (options : Json) (p : Packet) => scriptBind KeepEnd KeepEnd (scriptBind Indexed KeepEnd (indexInto ix repo (checkFile run)) (fun (i : Indexed) => either (fun (t : Refusal) => endWith (refused t)) (fun (j : Json) => either (fun (_ : StopText) => endWith (refused otherChange)) (fun (q : Packet) => option (sameBundle run p) (fun (why : Refusal) => endWith (refused why)) (reuseProblem (checkFile run) p q)) (packetOf (inputOf repo options j))) i)) (cleaned (checkFile run) heldCheck)
+
+def savedIn : Content -> Saved := fun (c : Content) => either (fun (_ : Unit) => noSaved) (fun (_ : Option Bytes) => savedAs (bind (textIn c) readPacket)) c
+def beginAt : Indexer -> FilePath -> Folder -> Json -> Script KeepEnd := fun (ix : Indexer) (run : FilePath) (repo : Folder) (options : Json) => scriptBind Content KeepEnd (contentOf (packetFile run)) (fun (c : Content) => scriptBind Bool KeepEnd (isThere (bundleFile run)) (fun (bundle : Bool) => scriptBind Bool KeepEnd (isThere run) (fun (folder : Bool) => either (fun (t : Refusal) => endWith (refused t)) (fun (o : Option Packet) => option (makeNew ix run repo options) (compareNow ix run repo options) o) (begin (bundleFile run) (left (savedIn c) bundle folder)))))
+def keepAt : Indexer -> FilePath -> Folder -> Json -> Script KeepEnd := fun (ix : Indexer) (run : FilePath) (repo : Folder) (options : Json) => scriptBind Bool KeepEnd (gone (checkFile run)) (fun (free : Bool) => boolIf free (beginAt ix run repo options) (endWith (refused heldCheck)))
+
+-- The real paths of REPO and of the folder of RUN, so that a link does not hide a RUN inside REPO.
+def RealPaths : Type 0 := Prod Folder Folder
+def noRealPaths : Option RealPaths := none
+def resolvedPaths : Text -> Option RealPaths := fun (t : Text) => (fun (ls : List Text) => bind (listGet ls 0) (fun (repo : Folder) => bind (listGet ls 1) (fun (parent : Folder) => boolIf (boolAnd (textEq t "{repo}\n{parent}\n") (boolAnd (safeDirectory repo) (safeDirectory parent))) (some (pair repo parent)) noRealPaths))) (textSplit "\n" t)
+def realPaths : Folder -> Folder -> Script (Option RealPaths) := fun (repo parent : Folder) => scriptBind Output (Option RealPaths) (started [b"/bin/realpath", textToBytes repo, textToBytes (boolIf (textEq parent "") "/" parent)]) (fun (o : Output) => scriptPure (Option RealPaths) (either (fun (_ : Text) => noRealPaths) resolvedPaths o))
+def below : Folder -> RunName -> FilePath := fun (f : Folder) (n : RunName) => boolIf (textEq f "/") "/{n}" "{f}/{n}"
+def goodPlace : FilePath -> Folder -> Option RunPlace := fun (run : FilePath) (repo : Folder) => boolIf (boolAnd (safeDirectory run) (safeDirectory repo)) (placeOfRun run) noRunPlace
+def keep : Indexer -> FilePath -> Folder -> Json -> Script KeepEnd := fun (ix : Indexer) (run : FilePath) (repo : Folder) (options : Json) => option (endWith (refused badPaths)) (fun (at : RunPlace) => boolIf (goodOptions options) (scriptBind (Option RealPaths) KeepEnd (realPaths repo (first at)) (fun (r : Option RealPaths) => option (endWith (refused noFolders)) (fun (q : RealPaths) => (fun (real : FilePath) => boolIf (insideAny [segments (first q)] (segments real)) (endWith (refused insideRepo)) (keepAt ix real (first q) options)) (below (second q) (second at))) r)) (endWith (refused badOptions))) (goodPlace run repo)
+
+-- PART 4: the entry.
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def exitOf : Int -> ExitCode := fun (n : Int) => boolIf (intEq n 0) (exitCodeOf 0) (boolIf (intEq n 1) (exitCodeOf 1) (exitCodeOf 2))
+def endLines : KeepEnd -> List Text := fun (k : KeepEnd) => cons (endWord k) (option ((fun (ls : List Text) => ls) nil) (fun (p : Packet) => summary (intAdd 1 (natToInt (listLen (second (first (filesAndDiff p)))))) (second (filesAndDiff p))) (keptPacket k))
+def told : KeepEnd -> Script ExitCode := fun (k : KeepEnd) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes (textJoin "" (map (fun (l : Text) => "{l}\n") (endLines k))))) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (exitOf (codeOf k)))
+def optionsIn : Option Text -> Script (Option Json) := fun (f : Option Text) => option (scriptPure (Option Json) (some (object nil))) (fun (path : FilePath) => scriptBind Content (Option Json) (contentOf path) (fun (c : Content) => scriptPure (Option Json) (bind (textIn c) readJson))) f
+def argOf : List Bytes -> Nat -> Option Text := fun (ws : List Bytes) (n : Nat) => bind (listGet ws n) bytesToText
+def CheckArgs : Type 0 := Prod FilePath (Prod Folder (Option FilePath))
+def optionsArg : Argv -> Option (Option FilePath) := fun (ws : Argv) => (fun (n : Int) => boolIf (intEq n 2) (some none) (boolIf (intEq n 3) (map (fun (f : FilePath) => some f) (argOf ws 2)) none)) (natToInt (listLen ws))
+def checkArgs : Argv -> Option CheckArgs := fun (ws : Argv) => bind (argOf ws 0) (fun (run : FilePath) => bind (argOf ws 1) (fun (repo : Folder) => map (fun (f : Option FilePath) => pair run (pair repo f)) (optionsArg ws)))
+def checkWith : Indexer -> Argv -> Script ExitCode := fun (ix : Indexer) (ws : Argv) => option (told (refused usage)) (fun (args : CheckArgs) => scriptBind (Option Json) ExitCode (optionsIn (second (second args))) (fun (o : Option Json) => option (told (refused badOptions)) (fun (options : Json) => scriptBind KeepEnd ExitCode (keep ix (first args) (first (second args)) options) told) o)) (checkArgs ws)
+def check : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (checkWith indexCommand)) onInt
+
+-- The two resolved names must each occupy exactly one complete line.
+def lawResolvedPaths : Path (List (Option RealPaths)) (map resolvedPaths ["/repo\n/run\n", "/repo\n/\n", "/repo\n/run\nextra\n", "/repo\n/run\nextra", "/repo\n/run\n\n", "/repo\nextra\n/run\n", "/repo\n/run", "/repo\n\n", "repo\n/run\n", "/repo\n/run$\n", "/r\rep\n/run\n"]) [some (pair "/repo" "/run"), some (pair "/repo" "/"), none, none, none, none, none, none, none, none, none] := refl
+
+-- Only an absent third argument selects the defaults.
+def lawCheckArgs : Path (List (Option CheckArgs)) (map checkArgs [[b"/run", b"/repo"], [b"/run", b"/repo", b"opt"], [b"/run", b"/repo", b"\xff"], [b"/run", b"/repo", b"opt", b"more"], [b"/run"], nil]) [some (pair "/run" (pair "/repo" none)), some (pair "/run" (pair "/repo" (some "opt"))), none, none, none, none] := refl
+
+-- A fresh index for reuse must name the temporary bundle before the paths can be ignored.
+def lawCheckBundle : Path (List (Option Refusal)) (map (reuseProblem "/run.check.md" samplePacket) [withPath "/run.check.md" samplePacket, samplePacket, withPath "/other" samplePacket, withPath "/run.check.md" (pair "/other" (second samplePacket))]) [none, some namesOther, some namesOther, some otherChange] := refl
+
+def lawCleanup : Path (List KeepEnd) (map (fun (ok : Bool) => afterRemoval heldCheck (madeBefore samplePacket) ok) [true, false]) [madeBefore samplePacket, refused heldCheck] := refl

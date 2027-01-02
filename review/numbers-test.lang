@@ -1,0 +1,21 @@
+-- numbers-test.lang: a second judge for the rounding of types.lang. It is /usr/bin/printf, which reads a number with strtod and prints all its digits.
+-- main [X]: 800 number texts and each row of roundedRows, read by wholeIn and by printf. With X our side gets one number more, so it must end with 1.
+-- Exit 0 = all equal, 1 = one is not, 2 = no answer. jq is no judge: it cuts a number to 17 digits before it rounds.
+import "types.lang" (roundedRows, wholeIn)
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def NumberText : Type 0 := Text
+def Words : Type 0 := List Text
+def say : Text -> Script ExitCode -> Script ExitCode := fun (t : Text) (next : Script ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => next)
+-- printf ends with 1 for a number that is too large or too small, and still prints it: so its exit code does not decide.
+def printed : List NumberText -> Script (Option Text) := fun (ns : List NumberText) => option (scriptPure (Option Text) none) (fun (sp : CmdSpec) => scriptMap ProcResult (Option Text) (fun (r : ProcResult) => fold (fun (_ : Nat) (out _ : Bytes) => map textTrim (bytesToText out)) (fun (_ : Nat) (_ _ : Bytes) => none) (fun (_ : FsErr) => none) (fun (_ _ : Bytes) => none) none r) (procRun sp b"")) (cmdSpec (map textToBytes (cons "/usr/bin/printf" (cons "%.400g\\n" ns))) (durationOf 60000000000) 4194304 65536)
+def figures : List Text := ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+def starts : List NumberText := bind ["0.99999999999999", "7.99999999999999", "3.0000000000000", "450359962737049", "900719925474099", "123456789.0000000", "-8.0000000000000", "900719925474099.", "1234567890123456789012", "0.50000000000000"] (fun (a : Text) => map (fun (b : Text) => textConcat a b) ["0", "4", "5", "9"])
+def noWords : Words := nil
+-- One group is one evaluation.
+def groups : List (List NumberText) := listAppend (map (fun (a : NumberText) => bind figures (fun (b : Text) => map (fun (e : Text) => "{a}{b}{e}") ["", "e-1"])) starts) (map (fun (r : Prod Text (Option Int)) => cons (first r) noWords) roundedRows)
+def ours : NumberText -> Text := fun (t : NumberText) => option "no" intToText (wholeIn t)
+def has : Text -> Text -> Bool := fun (sign t : Text) => intLt 1 (natToInt (listLen (textSplit sign t)))
+def wholeWord : Text -> Text := fun (t : Text) => boolIf (boolOr (has "." t) (boolOr (has "e" t) (has "inf" t))) "no" (boolIf (textEq t "-0") "0" t)
+def wholes : Words -> Int := fun (ws : Words) => natToInt (listLen (filter (fun (w : Text) => boolNot (textEq w "no")) ws))
+def compared : Words -> Words -> Script ExitCode -> Script ExitCode := fun (mine other : Words) (rest : Script ExitCode) => boolIf (textEq (textJoin " " mine) (textJoin " " other)) (say "{intToText (natToInt (listLen mine))} numbers, {intToText (wholes mine)} whole: equal" rest) (say "DIFFERENT: {textJoin " " mine}, but printf has {textJoin " " other}" (scriptPure ExitCode (exitCodeOf 1)))
+def main : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (fun (ws : List Bytes) => fold (fun (g : List NumberText) (rest : Script ExitCode) => scriptBind (Option Text) ExitCode (printed g) (fun (p : Option Text) => option (say "no answer of printf" (scriptPure ExitCode (exitCodeOf 2))) (fun (t : Text) => compared (listAppend (map ours g) (map (fun (_ : Bytes) => "0") ws)) (map wholeWord (textSplit "\n" t)) rest) p)) (scriptPure ExitCode (exitCodeOf 0)) groups)) onInt

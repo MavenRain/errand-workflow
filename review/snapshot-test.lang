@@ -1,0 +1,109 @@
+-- snapshot-test.lang: does snapshot.lang keep one packet and one bundle for each RUN? No agent. Git changes only build/snapshot-test/real-repo.
+-- main: made-up folders in build/snapshot-test with fake-index.lang as index program, then the real ctxcat-index two times on a small repository of the test.
+-- Exit 0 = all passed, 1 = one failed, 2 = the fake index program was not built. The test deletes each packet and bundle at its end.
+import "types.lang" (FileName, intPair, object, textPair)
+import "input.lang" (DiffText, Folder, Packet, fileJson, readPacket, sampleIndex, set, setAll, stopDiff, stopLimit)
+import "snapshot.lang" (Content, FilePath, Indexer, KeepEnd, Refusal, badOptions, badPacket, badPaths, bundleFile, checkFile, contentOf, endLines, endWord, gone, insideRepo, isThere, keep, madeNow, namesOther, noBundle, noFolders, noIndex, noPacketThere, optionsIn, otherBundle, otherChange, packetFile, textIn, written)
+
+def TestName : Type 0 := Text
+
+-- A name, what came, what must come.
+def Test : Type 0 := Prod TestName (Prod Text Text)
+
+-- One step of a case. Its text is part of the result, an empty text is not.
+def Act : Type 0 := Script Text
+def Case : Type 0 := Prod TestName (Prod (List Act) Text)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def home : Folder := "/Users/oobi/Documents/errand-workflow/review"
+def box : Folder := "{home}/build/snapshot-test"
+def repo : Folder := "{box}/repo"
+def fake : FilePath := "{box}/fake-index"
+def runOf : FileName -> FilePath := fun (n : FileName) => "{box}/{n}"
+def fakeIndexer : Indexer := fun (d : Folder) => cons (textToBytes fake) (cons b"--dir" (cons (textToBytes d) nil))
+def noOptions : Json := object nil
+
+-- STEPS
+def steps : List Act -> List Act := fun (ss : List Act) => ss
+def wordIf : Text -> Bool -> Text := fun (bad : Text) (ok : Bool) => boolIf ok "" bad
+def silent : Text -> Script Bool -> Act := fun (bad : Text) (s : Script Bool) => scriptBind Bool Text s (fun (ok : Bool) => scriptPure Text (wordIf bad ok))
+def puts : FilePath -> Text -> Act := fun (f : FilePath) (t : Text) => silent "NOT WRITTEN" (written f t)
+def deletes : FilePath -> Act := fun (f : FilePath) => silent "NOT DELETED" (gone f)
+def folder : FilePath -> Act := fun (f : FilePath) => option (scriptPure Text "BAD PATH") (fun (p : FsPath) => scriptBind (Result FsErr Unit) Text (fsMkdir p true) (fun (_ : Result FsErr Unit) => scriptPure Text "")) (fsPath (textToBytes f))
+def index : List (Prod Text Json) -> Act := fun (ps : List (Prod Text Json)) => puts "{repo}/index.json" (jsonPrint (setAll ps sampleIndex))
+def keeps : FilePath -> Folder -> Json -> Act := fun (run : FilePath) (r : Folder) (options : Json) => scriptMap KeepEnd Text endWord (keep fakeIndexer run r options)
+-- The same with the options in a file, as the entry `check` reads them.
+def optionsFile : FilePath := "{box}/options.json"
+def keepsFrom : FilePath -> Text -> Act := fun (run : FilePath) (options : Text) => scriptBind Text Text (puts optionsFile options) (fun (bad : Text) => scriptBind (Option Json) Text (optionsIn (some optionsFile)) (fun (o : Option Json) => option (scriptPure Text "NO OPTIONS {bad}") (fun (j : Json) => keeps run repo j) o))
+
+-- One text in a file becomes another one. It must be there one time.
+def textAtFile : FilePath -> Script Text := fun (f : FilePath) => scriptMap Content Text (fun (c : Content) => option "NO TEXT" (fun (t : Text) => t) (textIn c)) (contentOf f)
+def changes : FilePath -> Text -> Text -> Act := fun (f : FilePath) (from to : Text) => scriptBind Text Text (textAtFile f) (fun (t : Text) => boolIf (intEq (natToInt (listLen (textSplit from t))) 2) (puts f (textReplace from to t)) (scriptPure Text "TEXT NOT THERE ONE TIME"))
+
+-- Which files of a RUN are there, and the first line of its bundle.
+def seen : FilePath -> Text -> Script Text := fun (f : FilePath) (word : Text) => scriptMap Bool Text (fun (there : Bool) => boolIf there word "") (isThere f)
+def nonEmpty : List Text -> List Text := fun (ts : List Text) => filter (fun (t : Text) => boolNot (textEq t "")) ts
+def noTexts : List Text := nil
+def inTurn : List Act -> Script (List Text) := fun (ss : List Act) => fold (fun (s : Act) (rest : Script (List Text)) => scriptBind Text (List Text) s (fun (t : Text) => scriptBind (List Text) (List Text) rest (fun (ts : List Text) => scriptPure (List Text) (cons t ts)))) (scriptPure (List Text) noTexts) ss
+def joinedActs : Text -> List Act -> Act := fun (sign : Text) (ss : List Act) => scriptMap (List Text) Text (fun (ts : List Text) => textJoin sign (nonEmpty ts)) (inTurn ss)
+def files : FilePath -> Act := fun (run : FilePath) => scriptMap Text Text (fun (t : Text) => "files: {boolIf (textEq t "") "none" t}") (joinedActs " " [seen (packetFile run) "packet", seen (bundleFile run) "bundle", seen (checkFile run) "check"])
+def bundleSays : FilePath -> Act := fun (run : FilePath) => scriptMap Text Text (fun (t : Text) => "bundle: {textJoin " " (nonEmpty (textSplit "\n" t))}") (textAtFile (bundleFile run))
+def cleans : FilePath -> List Act := fun (run : FilePath) => steps [deletes (packetFile run), deletes (bundleFile run), deletes (checkFile run)]
+
+-- The packet file before and after the second start.
+def keepsTwice : FilePath -> Act := fun (run : FilePath) => scriptBind Text Text (keeps run repo noOptions) (fun (a : Text) => scriptBind Text Text (textAtFile (packetFile run)) (fun (before : Text) => scriptBind Text Text (keeps run repo noOptions) (fun (b : Text) => scriptBind Text Text (textAtFile (packetFile run)) (fun (after : Text) => scriptPure Text "{a}; {b}; {boolIf (textEq before after) "same packet" "OTHER PACKET"}"))))
+
+-- CASES: a RUN for each one, a fresh index before it, no file of it after it.
+def refusedBy : Refusal -> Text := fun (t : Refusal) => "no answer: {t}"
+def case : TestName -> FileName -> (FilePath -> List Act) -> List Text -> Case := fun (n : TestName) (f : FileName) (acts : FilePath -> List Act) (want : List Text) => (fun (run : FilePath) => pair n (pair (listAppend (cleans run) (listAppend (cons (index nil) (acts run)) (cleans run))) (textJoin "; " want))) (runOf f)
+def after : List Act -> FilePath -> List Act := fun (between : List Act) (run : FilePath) => cons (keeps run repo noOptions) (listAppend between [keeps run repo noOptions, files run])
+def changed : TestName -> FileName -> (FilePath -> List Act) -> Refusal -> Case := fun (n : TestName) (f : FileName) (between : FilePath -> List Act) (why : Refusal) => case n f (fun (run : FilePath) => after (between run) run) ["packet new", refusedBy why, "files: packet bundle"]
+def one : Act -> List Act := fun (a : Act) => steps [a]
+def alone : TestName -> FileName -> List (Prod Text Json) -> Text -> Case := fun (n : TestName) (f : FileName) (ps : List (Prod Text Json)) (want : Text) => case n f (fun (run : FilePath) => steps [index ps, keeps run repo noOptions, files run]) [want, "files: none"]
+def yes : Json := jsonBool true
+
+-- A diff of 11908 lines, near the limit of 12000: each evaluation of a start must need fewer than 20000000 steps.
+def longUnit : Text := "-    let value = call(&self.field, other.thing(1), \"a text\");  // what it does\n+    let value = call(&self.field, other.thing(2), \"a text\");  // what it does\n     let other = value.map(|x| x + 1).unwrap_or_default();  // a line that stays\n"
+def longDiff : DiffText := textConcat "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n" (fold (fun (t : Text) => textConcat t t) (fold (fun (t : Text) => textConcat longUnit t) "" 31) 7)
+def longIndex : List (Prod Text Json) := [textPair "diffText" longDiff, intPair "reviewSliceEnd" 20000, intPair "lineCount" 20000, pair "changedFiles" (jsonArray [fileJson "a.rs" 10 13 11917])]
+def numbersIn : FilePath -> Act := fun (run : FilePath) => scriptBind Text Text (textAtFile (packetFile run)) (fun (t : Text) => option (scriptPure Text "NO PACKET") (fun (p : Packet) => scriptMap Bool Text (fun (_ : Bool) => textJoin ", " (endLines (madeNow p))) (isThere run)) (readPacket t))
+
+def startCases : List Case := [case "an uncleared check file blocks a fresh start" "blocked-check" (fun (run : FilePath) => (fun (d : FilePath) => steps [folder d, puts "{d}/keep" "old", keeps run repo noOptions, files run, textAtFile "{d}/keep", deletes "{d}/keep", deletes d]) (checkFile run)) [refusedBy "The old RUN.check.md cannot be deleted.", "files: check", "old"], case "a diff of 11908 lines" "long" (fun (run : FilePath) => steps [index longIndex, keeps run repo noOptions, keeps run repo noOptions, numbersIn run, files run]) ["packet new", "packet reused", "packet new, files 1, diff lines 11909, added 3968, removed 3968, tripwires 0, symbols deleted 0, changed 0", "files: packet bundle"], case "two starts on one change" "twice" (fun (run : FilePath) => steps [keepsTwice run, files run]) ["packet new", "packet reused", "same packet", "files: packet bundle"]]
+def savedCases : List Case := [changed "one changed byte in the bundle" "bundle-byte" (fun (run : FilePath) => one (changes (bundleFile run) "alpha" "alphb")) otherChange, changed "one changed byte in the diff of the packet" "packet-byte" (fun (run : FilePath) => one (changes (packetFile run) "+y" "+z")) otherChange, changed "one changed number in the packet" "packet-number" (fun (run : FilePath) => one (changes (packetFile run) "\"estTokens\":100" "\"estTokens\":101")) otherChange, changed "one blank more in the packet" "packet-blank" (fun (run : FilePath) => one (changes (packetFile run) "\"estTokens\":100" "\"estTokens\": 100")) badPacket, changed "the packet names another bundle" "packet-path" (fun (run : FilePath) => one (changes (packetFile run) "packet-path.bundle.md" "packet-path.bundlf.md")) otherBundle]
+def reuseCases : List Case := [changed "another change in REPO" "repo-change" (fun (_ : FilePath) => one (index [textPair "diffText" (textReplace "+y" "+w" (option "" (fun (t : Text) => t) (bind (jsonField sampleIndex "diffText") jsonAsText)))])) otherChange, changed "only the bundle is another one" "repo-bundle" (fun (_ : FilePath) => one (index [textPair "bundleText" "# Bundle\nbeta\n"])) otherChange, changed "the change is gone" "repo-empty" (fun (_ : FilePath) => one (index [textPair "diffText" ""])) otherChange, changed "the second index names another bundle" "check-path" (fun (_ : FilePath) => one (index [pair "keepPath" yes])) namesOther, changed "the index program fails at the second start" "second-fail" (fun (_ : FilePath) => one (index [pair "fail" yes])) (noIndex "exit 1")]
+def optionCases : List Case := [case "another option" "option" (fun (run : FilePath) => steps [keeps run repo noOptions, keeps run repo (object [textPair "pr" "7"]), files run]) ["packet new", refusedBy otherChange, "files: packet bundle"], case "RUN inside REPO" "x" (fun (_ : FilePath) => steps [keeps "{repo}/r" repo noOptions, keeps "{box}/../snapshot-test/repo/r" repo noOptions, files "{repo}/r"]) [refusedBy insideRepo, refusedBy insideRepo, "files: none"], case "bad paths and options" "bad" (fun (run : FilePath) => steps [keeps "r" repo noOptions, keeps run "repo" noOptions, keeps run "{box}/none" noOptions, keeps run repo (object [textPair "dir" "/r"]), keeps run repo jsonNull, files run]) [refusedBy badPaths, refusedBy badPaths, refusedBy noFolders, refusedBy badOptions, refusedBy badOptions, "files: none"], case "one name two times in OPTIONS.json: the last value counts" "two-names" (fun (run : FilePath) => steps [keepsFrom run "\{\"maxEscalations\":3,\"maxEscalations\":9}", files run, keepsFrom run "\{\"maxEscalations\":9,\"maxEscalations\":3}", keepsFrom run "\{\"maxEscalations\":3}", deletes optionsFile, files run]) ["stop: {stopLimit}", "files: none", "packet new", "packet reused", "files: packet bundle"]]
+def indexCases : List Case := [alone "a stop keeps no file" "stop" [textPair "diffText" " "] "stop: {stopDiff}", alone "the index program fails" "fail" [pair "fail" yes] (refusedBy (noIndex "exit 1")), alone "the index is no JSON" "no-json" [pair "noJson" yes] (refusedBy (noIndex "no JSON")), alone "the index names another bundle" "other-path" [pair "keepPath" yes] (refusedBy namesOther)]
+def recoveryCases : List Case := [case "halfway: a bundle without a packet" "half-bundle" (fun (run : FilePath) => steps [puts (bundleFile run) "old words", keeps run repo noOptions, bundleSays run, files run]) ["packet new", "bundle: # Bundle alpha", "files: packet bundle"], case "halfway: a left check file before the first start" "half-check" (fun (run : FilePath) => steps [puts (checkFile run) "old words", keeps run repo noOptions, bundleSays run, files run]) ["packet new", "bundle: # Bundle alpha", "files: packet bundle"], case "halfway: a left check file before the second start" "half-second" (fun (run : FilePath) => steps [keeps run repo noOptions, puts (checkFile run) "old words", keeps run repo noOptions, files run]) ["packet new", "packet reused", "files: packet bundle"], case "halfway: a packet that is no JSON" "half-json" (fun (run : FilePath) => steps [puts (packetFile run) "\{\"dir\":", puts (bundleFile run) "old words", keeps run repo noOptions, bundleSays run, files run]) [refusedBy badPacket, "bundle: old words", "files: packet bundle"], case "halfway: a packet without its bundle" "half-packet" (fun (run : FilePath) => steps [keeps run repo noOptions, deletes (bundleFile run), keeps run repo noOptions, files run]) ["packet new", refusedBy noBundle, "files: packet"], case "halfway: the folder RUN without a packet" "folder" (fun (run : FilePath) => steps [folder run, keeps run repo noOptions, files run]) [refusedBy noPacketThere, "files: none"]]
+def cases : List Case := bind [startCases, savedCases, reuseCases, optionCases, indexCases, recoveryCases] (fun (xs : List Case) => xs)
+
+-- THE REAL INDEX PROGRAM, by the entry `check`.
+def langc : Bytes := b"/Users/oobi/.local/bin/langc"
+def Ran : Type 0 := Prod Int Text
+-- What the program wrote. If it ended with an error of its own, the line of it: that line has no text of a diff.
+def wordsOf : Bytes -> Text := fun (b : Bytes) => option "no text" (fun (t : Text) => t) (bytesToText b)
+def ownError : Text -> Text := fun (t : Text) => textJoin " " (filter (textStartsWith "langc: RUN_") (textSplit "\n" t))
+def ranOf : ProcResult -> Ran := fun (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => pair (natToInt code) (boolIf (intLt 2 (natToInt code)) (ownError (wordsOf err)) (wordsOf out))) (fun (_ : Nat) (_ _ : Bytes) => pair 255 "signal") (fun (_ : FsErr) => pair 255 "not started") (fun (_ _ : Bytes) => pair 255 "over the time limit") (pair 255 "output over the cap") r
+def runs : List Bytes -> Script Ran := fun (cmd : List Bytes) => option (scriptPure Ran (pair 255 "bad command")) (fun (c : CmdSpec) => scriptMap ProcResult Ran ranOf (procRun c b"")) (cmdSpec cmd (durationOf 300000000000) 1048576 65536)
+-- Its own repository with one staged file, so the case does not need a staged change of errand-workflow. `git init` on it again changes nothing.
+def realRepo : Folder := "{box}/real-repo"
+def git : List Text -> Act := fun (a : List Text) => scriptMap Ran Text (fun (r : Ran) => boolIf (intEq (first r) 0) "" "GIT {intToText (first r)}") (runs (map textToBytes (listAppend ["/usr/bin/git", "-C", realRepo] a)))
+def realStaged : List Act := [folder realRepo, git ["init", "-q", "--template="], puts "{realRepo}/real.txt" "one\ntwo\n", git ["add", "real.txt"]]
+def realCheck : FilePath -> Script Ran := fun (run : FilePath) => runs (cons langc (cons b"run" (cons (textToBytes "{home}/snapshot.lang") (cons b"check" (cons (textToBytes run) (cons (textToBytes realRepo) nil))))))
+def lineAt : Nat -> Text -> Text := fun (n : Nat) (t : Text) => option "" (fun (l : Text) => l) (listGet (textSplit "\n" t) n)
+def restOf : Text -> List Text := fun (t : Text) => filter (fun (l : Text) => boolNot (textStartsWith "packet " l)) (textSplit "\n" t)
+def realWord : Ran -> Ran -> Text := fun (a b : Ran) => "{intToText (first a)} {lineAt 0 (second a)}; {intToText (first b)} {lineAt 0 (second b)}; {boolIf (textEq (textJoin "\n" (restOf (second a))) (textJoin "\n" (restOf (second b)))) "same numbers" "OTHER NUMBERS"}"
+-- RUN must be outside of the repository, so it goes into a new temporary folder, which the test deletes.
+def realActs : FilePath -> List Act := fun (run : FilePath) => listAppend realStaged (cons (scriptBind Ran Text (realCheck run) (fun (a : Ran) => scriptBind Ran Text (realCheck run) (fun (b : Ran) => scriptPure Text (realWord a b)))) (cons (files run) (cleans run)))
+def inTemp : (FilePath -> List Act) -> Act := fun (acts : FilePath -> List Act) => scriptBind (Result FsErr FsPath) Text fsTempdir (fun (r : Result FsErr FsPath) => resultCase FsErr FsPath Act (fun (_ : FsErr) => scriptPure Text "NO TEMPORARY FOLDER") (fun (p : FsPath) => option (scriptPure Text "BAD PATH") (fun (dir : FilePath) => joinedActs "; " (listAppend (acts "{dir}/real") (one (deletes dir)))) (bytesToText (fsPathBytes p))) r)
+def realCase : Case := pair "the real ctxcat-index two times on its own repository" (pair (one (inTemp realActs)) "0 packet new; 0 packet reused; same numbers; files: packet bundle")
+
+-- THE TEST
+def say : Text -> Script Unit := fun (t : Text) => scriptMap (Result StdioErr Unit) Unit (fun (_ : Result StdioErr Unit) => unit) (writeStdout (textToBytes "{t}\n"))
+def testOf : Case -> Script Test := fun (c : Case) => scriptMap Text Test (fun (got : Text) => pair (first c) (pair got (second (second c)))) (joinedActs "; " (first (second c)))
+def passed : Test -> Bool := fun (t : Test) => textEq (first (second t)) (second (second t))
+def testText : Test -> Text := fun (t : Test) => boolIf (passed t) "ok {first t}" "FAILED {first t}: {first (second t)}, but it must be {second (second t)}"
+def toldTest : Case -> Script Int := fun (c : Case) => scriptBind Test Int (testOf c) (fun (t : Test) => scriptMap Unit Int (fun (_ : Unit) => boolIf (passed t) 0 1) (say (testText t)))
+def failures : List Case -> Script Int := fun (cs : List Case) => fold (fun (c : Case) (rest : Script Int) => scriptBind Int Int (toldTest c) (fun (n : Int) => scriptMap Int Int (intAdd n) rest)) (scriptPure Int 0) cs
+def ends : Int -> Script ExitCode := fun (n : Int) => scriptMap Unit ExitCode (fun (_ : Unit) => boolIf (intEq n 0) (exitCodeOf 0) (exitCodeOf 1)) (say "{intToText (natToInt (listLen (cons realCase cases)))} tests, {intToText n} failed")
+def build : Script Ran := runs [langc, b"build", textToBytes "{home}/fake-index.lang", b"main", b"-o", textToBytes fake]
+def main : Entry := entryOf 268435456 0 (scriptBind Text ExitCode (folder repo) (fun (_ : Text) => scriptBind Ran ExitCode build (fun (b : Ran) => boolIf (intEq (first b) 0) (scriptBind Int ExitCode (failures (cons realCase cases)) (fun (n : Int) => scriptBind Text ExitCode (deletes "{repo}/index.json") (fun (_ : Text) => ends n))) (scriptMap Unit ExitCode (fun (_ : Unit) => exitCodeOf 2) (say "the fake index program was not built: {second b}"))))) onInt

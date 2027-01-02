@@ -1,0 +1,46 @@
+-- main DEST FILE: repair-mutate for types.lang, input.lang or diff.lang. DEST is a new folder outside the repo.
+-- DEST gets copies of types.lang, input.lang, diff.lang and host.lang, because repair-mutate takes no import from outside the project folder.
+-- One line for each function: exit code, status, counts, and each copy that was not killed. Exit 0 = ran (read the lines), 1 = not copied, 2 = usage.
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def FileName : Type 0 := Text
+def DefName : Type 0 := Text
+def LawName : Type 0 := Text
+def Target : Type 0 := Prod FileName (Prod DefName (List LawName))
+def inInput : DefName -> List LawName -> Target := fun (d : DefName) (ls : List LawName) => pair "input.lang" (pair d ls)
+def inDiff : DefName -> List LawName -> Target := fun (d : DefName) (ls : List LawName) => pair "diff.lang" (pair d ls)
+def inTypes : DefName -> List LawName -> Target := fun (d : DefName) (ls : List LawName) => pair "types.lang" (pair d ls)
+def roundingLaws : List LawName := ["lawWhole", "lawRounded", "lawReadBack"]
+def bitLaws : List LawName := cons "lawBitPlaces" roundingLaws
+def typeTargets : List Target := [inTypes "wholeOf" roundingLaws, inTypes "isExact" roundingLaws, inTypes "highestBit" bitLaws, inTypes "nearestWhole" roundingLaws, inTypes "lastBit" bitLaws, inTypes "wholeIn64" roundingLaws, inTypes "cutDigits" (cons "lawCutDigits" roundingLaws), inTypes "roundedUp" roundingLaws]
+def inputTargets : List Target := [inInput "parsedBy" ["lawReadJson"], inInput "onStart" ["lawReadJson"], inInput "onEnd" ["lawReadJson"], inInput "goodScope" ["lawStops", "lawFirstStop", "lawLongest", "lawPackets"], inInput "readLimit" ["lawLimit", "lawStops", "lawFirstStop", "lawLongest", "lawPackets"], inInput "inOrder" ["lawStops"], inInput "fitting" ["lawFitting", "lawStops", "lawLongest"], inInput "usedLines" ["lawUsedLines"], inInput "fenceOf" ["lawUsedLines"], inInput "namedBy" ["lawNamedBy"], inInput "groupStep" ["lawLineAt"], inInput "groupPlace" ["lawLineAt"], inInput "oneEach" ["lawStops"]]
+def diffTargets : List Target := [inDiff "heavy" ["lawHeavy"], inDiff "testWire" ["lawTripwires", "lawDiff"], inDiff "delayWire" ["lawTripwires", "lawDiff"], inDiff "better" ["lawFollowWindow", "lawFullSnippet", "lawResolve"], inDiff "followStep" ["lawFollowWindow", "lawFullSnippet", "lawResolve"], inDiff "inside" ["lawResolve"], inDiff "nearest" ["lawResolve"], inDiff "exactLine" ["lawFullSnippet", "lawResolve"]]
+def targets : List Target := listAppend typeTargets (listAppend inputTargets diffTargets)
+def port : Text := "/Users/oobi/Documents/errand-workflow/review"
+def host : Text := "/Users/oobi/Documents/gpt10/ctxcat-parley/host.lang"
+def Ran : Type 0 := Prod Int (Prod Bytes Bytes)
+def say : Text -> Script ExitCode -> Script ExitCode := fun (t : Text) (next : Script ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes "{t}\n")) (fun (_ : Result StdioErr Unit) => next)
+def textOf : Bytes -> Text := fun (b : Bytes) => option "no text" textTrim (bytesToText b)
+def failed : Bytes -> Ran := fun (why : Bytes) => pair (intNeg 1) (pair b"" why)
+def ran : List Text -> Bytes -> Script Ran := fun (c : List Text) (input : Bytes) => option (scriptPure Ran (failed b"bad command")) (fun (sp : CmdSpec) => scriptBind ProcResult Ran (procRun sp input) (fun (r : ProcResult) => scriptPure Ran (fold (fun (code : Nat) (out err : Bytes) => pair (natToInt code) (pair out err)) (fun (_ : Nat) (_ _ : Bytes) => failed b"signal") (fun (_ : FsErr) => failed b"no start") (fun (_ _ : Bytes) => failed b"time") (failed b"too long") r))) (cmdSpec (map textToBytes c) (durationOf 300000000000) 4194304 65536)
+def copies : Text -> FileName -> List (List Text) := fun (d : Text) (f : FileName) => cons ["/bin/mkdir", d] (cons ["/bin/cp", "{port}/types.lang", "{port}/input.lang", "{port}/diff.lang", host, d] (cons ["/Users/oobi/.cargo/bin/sd", "-F", host, "host.lang", "{d}/types.lang", "{d}/input.lang", "{d}/diff.lang"] (cons ["/Users/oobi/.local/bin/langc", "check", "{d}/{f}"] nil)))
+def command : Text -> Target -> List Text := fun (d : Text) (t : Target) => listAppend ["/Users/oobi/.local/bin/repair-mutate", "--errand", "/Users/oobi/.local/bin/langc", "--file", first t, "--project", d, "--entry", first t, "--def", first (second t)] (bind (second (second t)) (fun (l : LawName) => cons "--law" (cons l nil)))
+def short : List Text := ["/usr/bin/jq", "-r", "[.status, (.counts|tojson), (.mutants[]|select(.verdict != \"killed\")|[.verdict, (.edits[]|[.line, .column, .from, .to]|map(tostring)|join(\" \"))]|join(\" \"))]|join(\"\\n    \")"]
+def told : Target -> Ran -> Script ExitCode -> Script ExitCode := fun (t : Target) (r : Ran) (rest : Script ExitCode) => scriptBind Ran ExitCode (ran short (first (second r))) (fun (j : Ran) => say "{first (second t)}: exit {intToText (first r)} {textOf (first (second j))} {textSlice (textOf (second (second r))) 0 300}" rest)
+
+def Destination : Type 0 := Text
+def Selected : Type 0 := Prod Target (List Target)
+def Request : Type 0 := Prod Destination Selected
+def selectTargets : FileName -> Option Selected := fun (f : FileName) => fold (fun (t : Target) (rest : Option Selected) => some (pair t (option nil (fun (s : Selected) => cons (first s) (second s)) rest))) none (filter (fun (t : Target) => textEq f (first t)) targets)
+def argAt : List Bytes -> Nat -> Option Text := fun (ws : List Bytes) (n : Nat) => bind (listGet ws n) (fun (b : Bytes) => bytesToText b)
+def request : List Bytes -> Option Request := fun (ws : List Bytes) => bind (argAt ws 0) (fun (d : Destination) => bind (argAt ws 1) (fun (f : FileName) => boolIf (boolAnd (intEq (natToInt (listLen ws)) 2) (boolNot (textEq d ""))) (map (fun (ts : Selected) => pair d ts) (selectTargets f)) none))
+
+-- An accepted command always has a first target. The support file is never a target.
+def targetsFor : Request -> List Target := fun (r : Request) => cons (first (second r)) (second (second r))
+def lawMutationArgs : Path (List (Option FileName)) (map (fun (ws : List Bytes) => map (fun (r : Request) => first (first (second r))) (request ws)) [[b"out", b"types.lang"], [b"out", b"input.lang"], [b"out", b"diff.lang"], [b"out", b"host.lang"], [b"out", b"./input.lang"], [b"out", b"input.lang", b"other"], [b"out"], [b"", b"diff.lang"], nil]) [some "types.lang", some "input.lang", some "diff.lang", none, none, none, none, none, none] := refl
+def lawSearchTargets : Path (List Target) (filter (fun (t : Target) => boolOr (textEq (first (second t)) "better") (boolOr (textEq (first (second t)) "followStep") (textEq (first (second t)) "exactLine"))) (option nil targetsFor (request [b"out", b"diff.lang"]))) [inDiff "better" ["lawFollowWindow", "lawFullSnippet", "lawResolve"], inDiff "followStep" ["lawFollowWindow", "lawFullSnippet", "lawResolve"], inDiff "exactLine" ["lawFullSnippet", "lawResolve"]] := refl
+def checkedBy : List Target -> LawName -> List DefName := fun (ts : List Target) (l : LawName) => map (fun (t : Target) => first (second t)) (filter (fun (t : Target) => fold (fun (s : LawName) (seen : Bool) => boolOr (textEq l s) seen) false (second (second t))) ts)
+def lawNumberTargets : Path (List (List DefName)) (map (checkedBy (option nil targetsFor (request [b"out", b"types.lang"]))) ["lawBitPlaces", "lawCutDigits", "lawWhole"]) [["highestBit", "lastBit"], ["cutDigits"], ["wholeOf", "isExact", "highestBit", "nearestWhole", "lastBit", "wholeIn64", "cutDigits", "roundedUp"]] := refl
+
+def mutated : Request -> Script ExitCode := fun (r : Request) => fold (fun (t : Target) (rest : Script ExitCode) => scriptBind Ran ExitCode (ran (command (first r) t) b"") (fun (r : Ran) => told t r rest)) (scriptPure ExitCode (exitCodeOf 0)) (targetsFor r)
+def started : Request -> Script ExitCode := fun (req : Request) => fold (fun (c : List Text) (rest : Script ExitCode) => scriptBind Ran ExitCode (ran c b"") (fun (r : Ran) => boolIf (intEq (first r) 0) rest (say "not copied: {textOf (second (second r))}" (scriptPure ExitCode (exitCodeOf 1))))) (mutated req) (copies (first req) (first (first (second req))))
+def main : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (fun (ws : List Bytes) => option (say "usage: mutate DEST types.lang|input.lang|diff.lang" (scriptPure ExitCode (exitCodeOf 2))) started (request ws))) onInt

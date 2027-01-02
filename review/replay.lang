@@ -1,7 +1,9 @@
 -- replay.lang: do the recorded reviews follow the rules of judge.lang? It reads run files, journals and transcripts, and it starts no agent.
 -- It prints and saves only counts, sizes, field names, labels, run IDs, paths, status words and times.
--- Entries: list | level1 [FROM COUNT] | facts | one FILE
+-- Entries: list | level1 [FROM COUNT] | packets [FROM COUNT] | facts | one FILE
 import "types.lang"
+import "input.lang" (Packet, StopText, inputWith, packetOf, sampleDiff, stopLimit, stopParleyOff)
+import "diff.lang" (FileRanges, Hunk, LinesText, Places, Range, Resolved, hunksIn, placesFrom, placesOf, rangesIn, resolve, sought, tripwiresIn)
 import "judge.lang" (Counts, Held, Rated, bodyLines, countsLine, countsOf, gapsJson, heldIn, judge, judgedIn, keptIn, oneGap, ranked, refutationsIn, reliability, reportFrom, reports, resultJson, samples, saying, statusOf, stopReport, topLines, verdicts, verdictsIn)
 
 -- PART 1: pure. From a saved result to the names of the fields that differ.
@@ -82,7 +84,7 @@ def stopChecks : Report -> Json -> List Check := fun (r : Report) (j : Json) => 
 
 def findingsIn : Report -> List Finding := fun (r : Report) => bind (judgedIn r) (fun (j : Judged) => cons (either (fun (k : Prod Finding Severity) => first k) (fun (o : Sum (Prod Finding DropWhy) (Prod Finding HoldWhy)) => either (fun (d : Prod Finding DropWhy) => first d) (fun (h : Prod Finding HoldWhy) => first h) o) j) noFindings)
 -- Walk the list in order. A repeated ID must fail at its second position.
-def idChecks : List FindingId -> List Check := fun (ids : List FindingId) => cons (pair "findings.id" (fold (fun (id : FindingId) (next : Place -> Bool) => fun (p : Place) => boolAnd (intEq id p) (next (intAdd p 1))) (fun (_ : Place) => true) ids 0)) noChecks
+def idChecks : List FindingId -> List Check := fun (ids : List FindingId) => cons (pair "findings.id" (fold (fun (id : FindingId) (next : Place -> Bool) (p : Place) => boolAnd (intEq id p) (next (intAdd p 1))) (fun (_ : Place) => true) ids 0)) noChecks
 
 def checksOf : Report -> Json -> List Check := fun (r : Report) (j : Json) => listAppend (idChecks (map idOf (findingsIn r))) (listAppend (mainChecks r j) (boolIf (isStop j) (stopChecks r j) (listAppend (countChecks (countsOf r) j) (listAppend (escalationChecks (map idOf (ranked (findingsIn r) (verdictsIn r))) (first r) (map (fun (e : Refutation) => first e) (refutationsIn r))) (reportChecks r j)))))
 
@@ -154,12 +156,8 @@ def filesCommand : Argv := [b"/usr/bin/xargs", b"-0", b"-I", b"_RUN_FILE_", b"-S
 def reviewsOnly : Filter := b"map(select(.kind != \"other\")) | sort_by(.start // \"\")[]"
 def listText : Filter := b"def n(f): map(select(f)) | length; map(select(.kind != \"other\")) as $r | \"run files \\($files), lines \\(length), other workflows \\(length - ($r | length)), reviews or unreadable \\($r | length), different run IDs \\([$r[].run] | unique | length)\", ($r | group_by([.kind, .group])[] | \"\\(.[0].kind), \\(.[0].group): runs \\(length), today's form \\(n(.form == \"today\")), stop \\(n(.form == \"stop\")), old form \\(n(.form == \"old\")), no result \\(n(.form == \"none\")), pending \\(n(.form == \"pending\")), unreadable \\(n(.form == \"unreadable\")); complete packet \\(n(.packet == \"complete\")); from \\([.[].start // \"\"] | min) to \\([.[].start // \"\"] | max)\"), ($r[] | select(.form == \"none\" or .form == \"unreadable\" or .form == \"pending\") | \"\\(.form): \\(.run), \\(.kind), \\(.group), state \\(.state)\")"
 def readFiles : Argv -> Bytes -> Script Output := fun (cmd : Argv) (paths : Bytes) => boolIf (bytesEq paths b"") (scriptPure Output (output b"")) (startedWith cmd paths)
-def saveRuns : Count -> Bytes -> Script ExitCode := fun (count : Count) (all : Bytes) =>
-  onward "runs" (startedWith [jq, b"-s", b"-c", reviewsOnly] all) (fun (runs : Bytes) =>
-  onward "counts" (startedWith [jq, b"-s", b"-r", b"--arg", b"files", textToBytes (intToText count), listText] all) (fun (t : Bytes) =>
-  saveAs b"files.jsonl" all (saveAs b"runs.jsonl" runs (show t (exitCodeOf 0)))))
-def fileRows : Bytes -> Count -> Script ExitCode := fun (paths : Bytes) (count : Count) =>
-  onward "files" (scriptMap Output Output (either noOutput (checkedRows count)) (readFiles filesCommand paths)) (saveRuns count)
+def saveRuns : Count -> Bytes -> Script ExitCode := fun (count : Count) (all : Bytes) => onward "runs" (startedWith [jq, b"-s", b"-c", reviewsOnly] all) (fun (runs : Bytes) => onward "counts" (startedWith [jq, b"-s", b"-r", b"--arg", b"files", textToBytes (intToText count), listText] all) (fun (t : Bytes) => saveAs b"files.jsonl" all (saveAs b"runs.jsonl" runs (show t (exitCodeOf 0)))))
+def fileRows : Bytes -> Count -> Script ExitCode := fun (paths : Bytes) (count : Count) => onward "files" (scriptMap Output Output (either noOutput (checkedRows count)) (readFiles filesCommand paths)) (saveRuns count)
 def listRuns : Script ExitCode := onward "scan" (started runFiles) (fun (paths : Bytes) => option (noAnswer "bad run paths") (fun (t : Text) => fileRows paths (lengthOf ScanPath (scanPaths t))) (bytesToText paths))
 def list : Entry := entryOf 268435456 0 listRuns onInt
 
@@ -204,27 +202,133 @@ def directoryErrors : List FsErr := [fsPermission, fsNotDir, fsIsDir, fsExists, 
 def lawUnavailableParts : Path (List PartFiles) (map unavailableParts (cons fsNotFound directoryErrors)) (cons (inr nil) (map (fun (_ : FsErr) => inl "cannot read transcript directory") directoryErrors)) := refl
 def partName : FilePath -> Option Text := fun (b : FilePath) => bind (fsPath b) (fun (p : FsPath) => bytesToText (fsPathName p))
 def isPart : Text -> Bool := fun (n : Text) => boolOr (textEq n "journal.jsonl") (fsGlobMatch b"agent-*.jsonl" (textToBytes n))
-def transcriptFiles : ScanPath -> List FilePath -> PartFiles := fun (dir : ScanPath) (bs : List FilePath) =>
-  option (inl "bad transcript path") (fun (names : List Text) => inr (map (fun (n : Text) => "{dir}/{n}") (filter isPart names))) (allSome Text (map partName bs))
+def transcriptFiles : ScanPath -> List FilePath -> PartFiles := fun (dir : ScanPath) (bs : List FilePath) => option (inl "bad transcript path") (fun (names : List Text) => inr (map (fun (n : Text) => "{dir}/{n}") (filter isPart names))) (allSome Text (map partName bs))
 def lawTranscriptFiles : Path PartFiles (transcriptFiles "/a b" [b"journal.jsonl", b"/a b/agent-x.jsonl", b"agent-x.json", b"notes.jsonl"]) (inr ["/a b/journal.jsonl", "/a b/agent-x.jsonl"]) := refl
 
 -- Only a missing transcript directory is optional. Every selected file must be read.
-def directoryParts : ScanPath -> Script PartFiles := fun (dir : ScanPath) =>
-  option (scriptPure PartFiles (inl "bad transcript directory")) (fun (p : FsPath) =>
-    scriptMap (Capped FsErr (List Bytes)) PartFiles (fun (r : Capped FsErr (List Bytes)) =>
-      fold (transcriptFiles dir) (inl "too many transcript files") unavailableParts r) (fsList p 100000)) (fsPath (textToBytes dir))
-def partPaths : List ScanPath -> Script PartFiles := fun (dirs : List ScanPath) =>
-  fold (fun (dir : ScanPath) (rest : Script PartFiles) => scriptBind PartFiles PartFiles (directoryParts dir) (fun (ps : PartFiles) =>
-    either (fun (why : Text) => scriptPure PartFiles (inl why)) (fun (here : List ScanPath) =>
-      scriptMap PartFiles PartFiles (fun (later : PartFiles) => either (fun (why : Text) => inl why) (fun (more : List ScanPath) => inr (listAppend here more)) later) rest) ps)) (scriptPure PartFiles (inr nil)) dirs
+def directoryParts : ScanPath -> Script PartFiles := fun (dir : ScanPath) => option (scriptPure PartFiles (inl "bad transcript directory")) (fun (p : FsPath) => scriptMap (Capped FsErr (List Bytes)) PartFiles (fun (r : Capped FsErr (List Bytes)) => fold (transcriptFiles dir) (inl "too many transcript files") unavailableParts r) (fsList p 100000)) (fsPath (textToBytes dir))
+def partPaths : List ScanPath -> Script PartFiles := fun (dirs : List ScanPath) => fold (fun (dir : ScanPath) (rest : Script PartFiles) => scriptBind PartFiles PartFiles (directoryParts dir) (fun (ps : PartFiles) => either (fun (why : Text) => scriptPure PartFiles (inl why)) (fun (here : List ScanPath) => scriptMap PartFiles PartFiles (fun (later : PartFiles) => either (fun (why : Text) => inl why) (fun (more : List ScanPath) => inr (listAppend here more)) later) rest) ps)) (scriptPure PartFiles (inr nil)) dirs
 def partsCommand : Argv := [b"/usr/bin/xargs", b"-0", jq, b"-n", b"-R", b"-c", partFilter]
-def saveFacts : Bytes -> Script ExitCode := fun (ps : Bytes) =>
-  onward "counts" (startedWith [jq, b"-n", b"-r", b"--slurpfile", b"r", kept b"runs.jsonl", b"--slurpfile", b"p", b"/dev/stdin", factText] ps)
-    (fun (t : Bytes) => saveAs b"parts.jsonl" ps (show t (exitCodeOf 0)))
-def readParts : List ScanPath -> Script ExitCode := fun (paths : List ScanPath) =>
-  onward "transcripts" (readFiles partsCommand (textToBytes (textJoin "" (map (fun (p : ScanPath) => "{p}\u{0}") paths)))) saveFacts
-def allFacts : Script ExitCode :=
-  onward "runs" (started [jq, b"-j", b"select(.kind != \"unreadable\") | .dir + \"\\u0000\"", kept b"runs.jsonl"]) (fun (dirs : Bytes) =>
-    option (noAnswer "bad transcript directories") (fun (t : Text) =>
-      scriptBind PartFiles ExitCode (partPaths (scanPaths t)) (fun (ps : PartFiles) => either noAnswer readParts ps)) (bytesToText dirs))
+def saveFacts : Bytes -> Script ExitCode := fun (ps : Bytes) => onward "counts" (startedWith [jq, b"-n", b"-r", b"--slurpfile", b"r", kept b"runs.jsonl", b"--slurpfile", b"p", b"/dev/stdin", factText] ps) (fun (t : Bytes) => saveAs b"parts.jsonl" ps (show t (exitCodeOf 0)))
+def readParts : List ScanPath -> Script ExitCode := fun (paths : List ScanPath) => onward "transcripts" (readFiles partsCommand (textToBytes (textJoin "" (map (fun (p : ScanPath) => "{p}\u{0}") paths)))) saveFacts
+def allFacts : Script ExitCode := onward "runs" (started [jq, b"-j", b"select(.kind != \"unreadable\") | .dir + \"\\u0000\"", kept b"runs.jsonl"]) (fun (dirs : Bytes) => option (noAnswer "bad transcript directories") (fun (t : Text) => scriptBind PartFiles ExitCode (partPaths (scanPaths t)) (fun (ps : PartFiles) => either noAnswer readParts ps)) (bytesToText dirs))
 def facts : Entry := entryOf 268435456 0 allFacts onInt
+
+-- PART 3: each recorded packet through input.lang and diff.lang. A packet is never written to a file.
+-- A finding of a record or of a reply: who made it, file and lines, then its words.
+def Said : Type 0 := Prod (Prod FileName LinesText) (Prod Title (Prod Detail Snippet))
+def Stated : Type 0 := Prod Origin Said
+def stated : Origin -> FileName -> LinesText -> Title -> Detail -> Snippet -> Stated := fun (o : Origin) (f : FileName) (l : LinesText) (t : Title) (d : Detail) (s : Snippet) => pair o (pair (pair f l) (pair t (pair d s)))
+def fileIn : Stated -> FileName := fun (s : Stated) => first (first (second s))
+def linesIn : Stated -> LinesText := fun (s : Stated) => second (first (second s))
+def wordsIn : Stated -> Prod Title (Prod Detail Snippet) := fun (s : Stated) => second (second s)
+
+-- File, the recorded lines, the lines of the port.
+def Moved : Type 0 := Prod FileName (Prod LinesText LinesText)
+
+-- No reply has this finding, or the lines are equal, or not.
+def LineCheck : Type 0 := Sum Unit (Option Moved)
+def noReply : LineCheck := inl unit
+def equalLines : LineCheck := inr none
+def otherLines : Moved -> LineCheck := fun (m : Moved) => inr (some m)
+
+-- The recorded header is absent on some older findings. A sweep never has a finder header.
+def fromSweep : Origin -> Bool := fun (o : Origin) => either (fun (_ : HunkHeader) => false) (fun (k : Sum Unit Unit) => either (fun (_ : Unit) => true) (fun (_ : Unit) => false) k) o
+def replyOrigin : Origin -> Origin -> Bool := fun (recorded reply : Origin) => either (fun (h : HunkHeader) => either (fun (g : HunkHeader) => boolOr (textEq h "") (textEq h g)) (fun (_ : Sum Unit Unit) => false) reply) (fun (_ : Sum Unit Unit) => boolAnd (fromSweep recorded) (fromSweep reply)) recorded
+
+-- SOURCE 1452: a merged finding keeps its detail and gets more text after it.
+def sameFinding : Stated -> Stated -> Bool := fun (r a : Stated) => boolAnd (replyOrigin (first r) (first a)) (boolAnd (boolAnd (textEq (fileIn r) (fileIn a)) (textEq (first (wordsIn r)) (first (wordsIn a)))) (boolAnd (textEq (second (second (wordsIn r))) (second (second (wordsIn a)))) (textStartsWith (first (second (wordsIn a))) (first (second (wordsIn r))))))
+def resolvedText : Resolved -> LinesText := fun (r : Resolved) => either intToText (fun (x : Sum SourceLine LinesText) => either intToText (fun (t : LinesText) => t) x) r
+def linesNow : Bool -> Places -> Stated -> LinesText := fun (on : Bool) (ps : Places) (a : Stated) => pick LinesText on (fun (_ : Unit) => resolvedText (resolve ps (sought (fileIn a) (linesIn a) (first a) (second (second (wordsIn a)))))) (fun (_ : Unit) => linesIn a)
+def noStated : List Stated := nil
+def lineCheck : Bool -> Places -> List Stated -> Stated -> LineCheck := fun (on : Bool) (ps : Places) (replies : List Stated) (r : Stated) => option noReply (fun (a : Stated) => (fun (t : LinesText) => boolIf (textEq t (linesIn r)) equalLines (otherLines (pair (fileIn r) (pair (linesIn r) t)))) (linesNow on ps a)) (listGet (filter (sameFinding r) replies) 0)
+
+def noRangesAt : FileRanges := nil
+def lineSamples : List Stated := [stated (finderAt "@@ -1 +3,2 @@") "a.rs" "9" "t" "d" "let x = 1;", stated sweep "b.rs" "7-8" "t" "d" "s", stated (finderAt "") "a.rs" "5" "u" "d" "not there"]
+def lawLineCheck : Path (List LineCheck) (map (lineCheck true (placesOf "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n@@ -1 +3,2 @@\n y\n+let x = 1;" noRangesAt) lineSamples) [stated (finderAt "") "a.rs" "4" "t" "d and more" "let x = 1;", stated (finderAt "") "a.rs" "9" "t" "d" "let x = 1;", stated sweep "b.rs" "7-8" "t" "d" "s", stated (finderAt "") "a.rs" "5" "u" "d" "not there", stated (finderAt "") "a.rs" "4" "other" "d" "let x = 1;"]) [equalLines, otherLines (pair "a.rs" (pair "9" "4")), equalLines, equalLines, noReply] := refl
+
+-- The same words in two hunks and a sweep.
+def replyFor : Origin -> LinesText -> Stated := fun (o : Origin) (l : LinesText) => stated o "a.rs" l "same words" "detail" "let x = 1;"
+def replyHere : Origin := finderAt "@@ -1 +3,2 @@"
+def replyElsewhere : Origin := finderAt "@@ -5 +9,2 @@"
+def lawReplyOrigin : Path (List LineCheck) (map (lineCheck true (placesOf "" noRangesAt) [replyFor sweep "8", replyFor replyElsewhere "99", replyFor replyHere "99"]) [replyFor replyHere "3", replyFor sweep "8", replyFor replyElsewhere "9", replyFor (finderAt "@@ -7 +12 @@") "12", replyFor tripwire "8"]) [equalLines, equalLines, equalLines, noReply, noReply] := refl
+
+-- The tripwires of one side that the other side has not, as file:line.
+def wireOf : Finding -> Stated := fun (f : Finding) => stated tripwire (first (first (second (second f)))) (linesText (second (first (second (second f))))) (titleOf f) (detailOf f) (first (second (second (wordsOf f))))
+def sameWire : Stated -> Stated -> Bool := fun (a b : Stated) => boolAnd (textEq "{fileIn a}:{linesIn a}" "{fileIn b}:{linesIn b}") (boolAnd (textEq (first (wordsIn a)) (first (wordsIn b))) (boolAnd (textEq (first (second (wordsIn a))) (first (second (wordsIn b)))) (textEq (second (second (wordsIn a))) (second (second (wordsIn b))))))
+def without : List Stated -> List Stated -> List Text := fun (here there : List Stated) => map (fun (a : Stated) => "{fileIn a}:{linesIn a}") (filter (fun (a : Stated) => intEq (lengthOf Stated (filter (sameWire a) there)) 0) here)
+def isWire : Stated -> Bool := fun (s : Stated) => either (fun (_ : HunkHeader) => false) (fun (r : Sum Unit Unit) => either (fun (_ : Unit) => false) (fun (_ : Unit) => true) r) (first s)
+
+def readStated : Json -> Option Stated := fun (j : Json) => bind (textAt "by" j) (fun (by : Text) => bind (textAt "header" j) (fun (h : HunkHeader) => bind (textAt "file" j) (fun (f : FileName) => bind (textAt "lines" j) (fun (l : LinesText) => bind (textAt "title" j) (fun (t : Title) => bind (textAt "detail" j) (fun (d : Detail) => bind (textAt "snippet" j) (fun (s : Snippet) => some (stated (boolIf (textEq by "tripwire") tripwire (boolIf (textEq by "sweep") sweep (finderAt h))) f l t d s))))))))
+def rangeRow : Json -> Option (Prod FileName (List Range)) := fun (j : Json) => bind (textAt "path" j) (fun (f : FileName) => bind (textAt "lines" j) (fun (l : Text) => some (pair f (rangesIn l))))
+def rangesOfRecord : Json -> FileRanges := fun (j : Json) => option noRangesAt (fun (rs : FileRanges) => rs) (bind (rowsAt "ranges" j) (fun (js : List Json) => allSome (Prod FileName (List Range)) (map rangeRow js)))
+
+-- The stop of a record and the stop of the port.
+def noResult : Text -> Bool := fun (form : Text) => boolOr (textEq form "none") (textEq form "pending")
+def stopAgrees : Text -> Option StopText -> StopText -> Bool := fun (form : Text) (port : Option StopText) (recorded : StopText) => boolIf (textEq form "stop") (option false (textEq recorded) port) (option true (fun (_ : StopText) => false) port)
+def stopWord : Text -> Option StopText -> StopText -> Text := fun (form : Text) (port : Option StopText) (recorded : StopText) => boolIf (noResult form) "no result" (boolIf (option false (textEq stopParleyOff) port) "not ported" (boolIf (stopAgrees form port recorded) "equal" "different"))
+def lawStopWord : Path (List Text) [stopWord "none" none "", stopWord "today" none "", stopWord "stop" (some "x") "x", stopWord "stop" (some "x") "y", stopWord "stop" none "y", stopWord "old" (some "x") "", stopWord "old" (some stopParleyOff) "", stopWord "pending" none "", stopWord "stop" none ""] ["no result", "equal", "equal", "different", "different", "different", "not ported", "no result", "different"] := refl
+
+-- No comparison, or whether all checks passed, with the public counts.
+def PacketEnd : Type 0 := Prod (Option Bool) Json
+def textRows : List Text -> Json := fun (ts : List Text) => jsonArray (map jsonText ts)
+def noMoved : List Moved := nil
+def formIn : Run -> Text := fun (r : Run) => second (second (second r))
+def runFields : Run -> List JsonPair := fun (r : Run) => ([textPair "run" (first r), textPair "kind" (first (first (second (second r)))), textPair "group" (groupIn r), textPair "form" (formIn r)])
+def unavailable : Option Bool := none
+def notRead : Run -> Text -> PacketEnd := fun (r : Run) (why : Text) => pair unavailable (object (listAppend (runFields r) [textPair "stop" "unreadable, {why}", pair "available" (jsonBool false)]))
+
+-- The journal can be read but still lack a reply for a recorded finding.
+def movedLines : List LineCheck -> List Moved := fun (cs : List LineCheck) => bind cs (fun (c : LineCheck) => either (fun (_ : Unit) => noMoved) (fun (m : Option Moved) => option noMoved (fun (x : Moved) => cons x noMoved) m) c)
+def lostLines : List LineCheck -> Count := fun (cs : List LineCheck) => lengthOf LineCheck (filter (fun (c : LineCheck) => either (fun (_ : Unit) => true) (fun (_ : Option Moved) => false) c) cs)
+def lineFields : List LineCheck -> Count -> List Moved -> List JsonPair := fun (cs : List LineCheck) (lost : Count) (ms : List Moved) => ([intPair "findings" (lengthOf LineCheck cs), intPair "noReply" lost, pair "otherLines" (textRows (map (fun (m : Moved) => "{first m}: record {first (second m)}, port {second (second m)}") ms))])
+def wireFields : List Stated -> List Stated -> List Text -> List Text -> List JsonPair := fun (wires own : List Stated) (less more : List Text) => ([intPair "wires" (lengthOf Stated wires), intPair "portWires" (lengthOf Stated own), pair "wiresOnlyRecord" (textRows less), pair "wiresOnlyPort" (textRows more)])
+def packetVerdict : Text -> Count -> Count -> Option Bool := fun (stop : Text) (lost differences : Count) => boolIf (textEq stop "different") (some false) (boolIf (boolAnd (textEq stop "equal") (intEq lost 0)) (some (intEq differences 0)) unavailable)
+def acceptedForGroup : Run -> Option Bool -> Option Bool := fun (r : Run) => map (fun (ok : Bool) => boolOr ok (boolNot (textStartsWith "today" (groupIn r))))
+def packetCounts : Run -> List JsonPair -> Text -> List Stated -> List Stated -> List LineCheck -> PacketEnd := fun (r : Run) (fields : List JsonPair) (stop : Text) (wires own : List Stated) (cs : List LineCheck) => (fun (less more : List Text) (ms : List Moved) (lost : Count) => (fun (verdict : Option Bool) => pair (acceptedForGroup r verdict) (object (listAppend fields (cons (pair "available" (jsonBool (option false (fun (_ : Bool) => true) verdict))) (listAppend (wireFields wires own less more) (lineFields cs lost ms)))))) (packetVerdict stop lost (intAdd (intAdd (lengthOf Text less) (lengthOf Text more)) (lengthOf Moved ms)))) (without wires own) (without own wires) (movedLines cs) (lostLines cs)
+
+-- Only two reviews that passed preflight can have comparable tripwires and locations.
+def portStop : Json -> Option StopText := fun (j : Json) => either (fun (t : StopText) => some t) (fun (_ : Packet) => none) (packetOf (option jsonNull (fun (p : Json) => p) (jsonField j "packet")))
+def ordinary : List Stated -> List Stated := filter (fun (s : Stated) => boolNot (isWire s))
+def noHunks : List Hunk := nil
+def noLineChecks : List LineCheck := nil
+def checkLines : Json -> List Hunk -> List Stated -> List Stated -> List LineCheck := fun (j : Json) (hs : List Hunk) (replies rows : List Stated) => (fun (on : Bool) => map (lineCheck on (pick Places on (fun (_ : Unit) => placesFrom hs (rangesOfRecord j)) (fun (_ : Unit) => pair nil noRangesAt)) replies) rows) (option true (fun (b : Bool) => b) (boolAt "resolve" j))
+
+-- Whether to read the journal, and how to compare the replies.
+def PacketPlan : Type 0 := Prod Bool (List Stated -> PacketEnd)
+def planPacket : Run -> Json -> List Stated -> PacketPlan := fun (r : Run) (j : Json) (rows : List Stated) => (fun (port : Option StopText) => (fun (stop : Text) => (fun (active : Bool) => pair (boolAnd active (boolNot (every Stated isWire rows))) (fun (replies : List Stated) => (fun (hs : List Hunk) => packetCounts r (listAppend (runFields r) [textPair "stop" stop, textPair "portStop" (orEmpty port), intPair "hunks" (lengthOf Hunk hs), intPair "replies" (lengthOf Stated replies), pair "wireCheck" (jsonBool active)]) stop (boolIf active (filter isWire rows) noStated) (map wireOf (tripwiresIn hs)) (pick (List LineCheck) active (fun (_ : Unit) => checkLines j hs replies (ordinary rows)) (fun (_ : Unit) => noLineChecks))) (pick (List Hunk) active (fun (_ : Unit) => hunksIn (orEmpty (textAt "diff" j))) (fun (_ : Unit) => noHunks)))) (boolAnd (textEq stop "equal") (boolNot (textEq (formIn r) "stop")))) (stopWord (formIn r) port (orEmpty (textAt "stopText" j)))) (portStop j)
+def packetEnd : Run -> Json -> List Stated -> PacketEnd := fun (r : Run) (j : Json) (replies : List Stated) => option (notRead r "findings") (fun (rows : List Stated) => second (planPacket r j rows) replies) (rowsOf Stated readStated "rows" j)
+
+-- Packet, diff, ranges and findings of a run file, and the findings of the replies in a journal. Both only go to this program.
+def rowFilter : Filter := b"def str: if type == \"string\" then . elif . == null then \"\" else tojson end; def row($by): {by: $by, header: (.hunkHeader | str), file: (.file | str), lines: (.lines | str), title: (.title | str), detail: (.detail | str), snippet: (.snippet | str)}; "
+def recordFilter : Filter := bytesConcat rowFilter b". as $o | (if .workflowName == \"review-launch\" then ((.script // \"\") | split(\"return await workflow('ctxcat-review', \") | .[1] | rtrimstr(\"\\n\") | rtrimstr(\")\") | fromjson) else .args end) as $raw | ($raw | if type == \"string\" then fromjson else . end) as $a | ($a.index | if type == \"string\" then fromjson else . end) as $i | (.result | if type == \"object\" then . else {} end) as $x | {packet: $raw, resolve: ($a.resolveLines != false), diff: ($i.diffText // $a.diffText // \"\"), ranges: [$i.changedFiles[] | {path: (.path | str), lines: (.changedLines | str)}], stopText: (($x.report | str) | split(\"\\n\\n\") | last // \"\"), rows: ((if ($x.findings | type) == \"array\" then $x.findings else [$x | to_entries[] | .value | arrays | .[]] end) | map(select(type == \"object\" and (.file | type) == \"string\" and has(\"lines\") and has(\"title\")) | row(if ._deterministic == true then \"tripwire\" elif ._offBundle == true then \"sweep\" else \"finder\" end)) | unique)}"
+def replyFilter : Filter := bytesConcat rowFilter b"reduce inputs as $l ({labels: {}, out: []}; (($l | select(length > 0) | fromjson) // null) as $o | if ($o | type) != \"object\" then . elif $o.type == \"started\" then .labels[$o.key // \"none\"] = ($o.label // \"\") elif $o.type == \"result\" and ($o.result | type) == \"object\" and ($o.result.findings | type) == \"array\" then .out += [{key: ($o.key // \"none\"), fs: $o.result.findings}] else . end) | .labels as $n | [.out[] | ($n[.key] // \"\") as $label | select($label | test(\"^(find|sweep):\")) | .fs[] | objects | row(if ($label | startswith(\"sweep:\")) then \"sweep\" else \"finder\" end)]"
+def jsonIn : Output -> Option Json := fun (o : Output) => either (fun (_ : Text) => none) (fun (b : Bytes) => bind (bytesToText b) (fun (t : Text) => jsonDecode t)) o
+def journalIn : Output -> Option (List Stated) := fun (o : Output) => bind (jsonIn o) (fun (j : Json) => bind (jsonAsArray j) (fun (js : List Json) => allSome Stated (map readStated js)))
+def journalPath : Run -> FilePath := fun (r : Run) => textToBytes (textReplace "/workflows/{first r}.json" "/subagents/workflows/{first r}/journal.jsonl" (first (second r)))
+def withJournal : Run -> Json -> List Stated -> Script PacketEnd := fun (r : Run) (j : Json) (rows : List Stated) => (fun (plan : PacketPlan) => pick (Script PacketEnd) (first plan) (fun (_ : Unit) => scriptMap Output PacketEnd (fun (k : Output) => option (notRead r "journal") (second plan) (journalIn k)) (started [jq, b"-n", b"-R", b"-c", replyFilter, journalPath r])) (fun (_ : Unit) => scriptPure PacketEnd (second plan noStated))) (planPacket r j rows)
+def onePacket : Run -> Script PacketEnd := fun (r : Run) => scriptBind Output PacketEnd (started [jq, b"-c", recordFilter, textToBytes (first (second r))]) (fun (o : Output) => option (scriptPure PacketEnd (notRead r (either (fun (why : Text) => why) (fun (_ : Bytes) => "no JSON") o))) (fun (j : Json) => option (scriptPure PacketEnd (notRead r "findings")) (withJournal r j) (rowsOf Stated readStated "rows" j)) (jsonIn o))
+def noEnds : List PacketEnd := nil
+def allPackets : List Run -> Script (List PacketEnd) := fun (rs : List Run) => fold (fun (r : Run) (rest : Script (List PacketEnd)) => scriptBind PacketEnd (List PacketEnd) (onePacket r) (fun (e : PacketEnd) => scriptMap (List PacketEnd) (List PacketEnd) (fun (es : List PacketEnd) => cons e es) rest)) (scriptPure (List PacketEnd) noEnds) rs
+def packetText1 : Filter := b"def n(f): map(select(f)) | length; def s(f): map(f // 0) | add; (.[] | \"\\(.run), \\(.group), form \\(.form): stop \\(.stop)\" + (if (.portStop // \"\") != \"\" then \" (port: \\(.portStop))\" else \"\" end) + (if .wireCheck then \"; tripwires record \\(.wires), port \\(.portWires); findings \\(.findings), other lines \\(.otherLines | length), no reply \\(.noReply)\" else \"\" end), (.otherLines[]? | \"  \" + .), (.wiresOnlyRecord[]? | \"  tripwire only in the record: \" + .), (.wiresOnlyPort[]? | \"  tripwire only in the port: \" + .)), (group_by([.kind, .group])[] | \"SUM \\(.[0].kind), \\(.[0].group): packets \\(length), unavailable \\(n(.available == false)), no stop in the port \\(n(.portStop == \"\")), stop equal \\(n(.stop == \"equal\")), different \\(n(.stop == \"different\")), not ported \\(n(.stop == \"not ported\")), no result \\(n(.stop == \"no result\")); tripwires equal \\(n(.wireCheck and (.wiresOnlyRecord + .wiresOnlyPort | length) == 0)); findings \\(s(.findings)), equal lines \\(s(.findings) - s(.noReply) - s(.otherLines | length)), other lines \\(s(.otherLines | length)), no reply \\(s(.noReply))\")"
+def packetsCode : List PacketEnd -> ExitCode := fun (es : List PacketEnd) => option (exitCodeOf 2) (fun (bs : List Bool) => boolIf (every Bool (fun (b : Bool) => b) bs) (exitCodeOf 0) (exitCodeOf 1)) (allSome Bool (map (fun (e : PacketEnd) => first e) es))
+def packetsEnd : List PacketEnd -> Script ExitCode := fun (es : List PacketEnd) => saveAs b"packets.jsonl" (textToBytes (textJoin "" (map (fun (e : PacketEnd) => "{jsonPrint (second e)}\n") es))) (onward "counts" (started [jq, b"-s", b"-r", packetText1, kept b"packets.jsonl"]) (fun (t : Bytes) => show t (packetsCode es)))
+def packetRuns : Filter := b"map(select(.packet == \"complete\"))[$from:($from + $count)][] | {run, file, kind, group, form}"
+def packetsFrom : Bytes -> Bytes -> Script ExitCode := fun (from count : Bytes) => onward "list" (started [jq, b"-s", b"-c", b"--argjson", b"from", from, b"--argjson", b"count", count, packetRuns, kept b"runs.jsonl"]) (fun (b : Bytes) => option (noAnswer "runs.jsonl has a wrong line") (fun (rs : List Run) => scriptBind (List PacketEnd) ExitCode (allPackets rs) packetsEnd) (runsIn b))
+def packets : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (fun (ws : List Bytes) => packetsFrom (orBytes b"0" (listGet ws 0)) (orBytes b"100000" (listGet ws 1)))) onInt
+
+-- Stopping on an option comes before reading hunks, even if the raw diff deletes tests.
+def packetRun : Text -> Text -> Run := fun (group form : Text) => pair "test" (pair "file" (pair (pair "ctxcat-review" group) form))
+def reviewRun : Run := packetRun "today, by script" "today"
+def deletedTests : Text := "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n@@ -1,4 +1 @@\n-a\n-b\n-c\n x"
+def earlyRecord : Json := object [pair "packet" (inputWith [intPair "maxEscalations" 9] [textPair "diffText" deletedTests]), textPair "diff" deletedTests, textPair "stopText" stopLimit, pair "rows" (jsonArray nil)]
+def earlyEnd : PacketEnd := packetEnd (packetRun "today, by script" "stop") earlyRecord noStated
+def lawEarlyEnd : Path (Prod (Option Count) (Option Count)) (pair (intAt "hunks" (second earlyEnd)) (intAt "portWires" (second earlyEnd))) (pair (some 0) (some 0)) := refl
+
+-- The reply is needed even if the recorded text gives an apparently plausible line.
+def oneRow : Json := object [textPair "by" "finder", textPair "header" "", textPair "file" "a.rs", textPair "lines" "3", textPair "title" "same words", textPair "detail" "detail", textPair "snippet" "let x = 1;"]
+def oneRecord : Json := object [pair "packet" (inputWith nil nil), pair "resolve" (jsonBool false), textPair "diff" sampleDiff, pair "rows" (jsonArray [oneRow])]
+def answerAt : Run -> LinesText -> PacketEnd := fun (r : Run) (n : LinesText) => packetEnd r oneRecord [replyFor replyHere n]
+def lawNeedsJournal : Path (List Bool) [first (planPacket reviewRun oneRecord [replyFor replyHere "3"]), first (planPacket reviewRun earlyRecord [replyFor replyHere "3"]), first (planPacket (packetRun "today, by script" "stop") earlyRecord [replyFor replyHere "3"]), first (planPacket reviewRun oneRecord noStated), first (planPacket reviewRun oneRecord [replyFor tripwire "3"])] [true, false, false, false, false] := refl
+def lawJournal : Path (List (Option (List Stated))) (map journalIn [noOutput "unreadable", output b"not JSON", output b"{}", output b"[{}]", output b"[]", output (textToBytes (jsonPrint (jsonArray [oneRow])))]) [none, none, none, none, some noStated, some [replyFor (finderAt "") "3"]] := refl
+def lawPacketExit : Path (List ExitCode) (map packetsCode [[earlyEnd, answerAt reviewRun "3"], [packetEnd reviewRun earlyRecord noStated], [answerAt reviewRun "4"], [answerAt (packetRun "old, by script" "old") "4"], [packetEnd reviewRun oneRecord noStated], [answerAt reviewRun "4", notRead reviewRun "file"], [notRead (packetRun "old, by time" "today") "file"], [packetEnd (packetRun "today, by time" "pending") oneRecord noStated]]) [exitCodeOf 0, exitCodeOf 1, exitCodeOf 1, exitCodeOf 0, exitCodeOf 2, exitCodeOf 2, exitCodeOf 2, exitCodeOf 2] := refl

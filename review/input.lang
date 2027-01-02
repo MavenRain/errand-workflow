@@ -1,0 +1,305 @@
+-- input.lang: from options and index to a packet, or the first stop text. Pure. No agent starts before this check.
+-- Slice 2. The checks, their order and their texts are those of ctxcat-review.js, lines 592 to 638. `parley: false` is not ported.
+import "types.lang"
+
+def Folder : Type 0 := Text
+def BundlePath : Type 0 := Text
+def DiffSource : Type 0 := Text
+def DiffText : Type 0 := Text
+def ChangedLines : Type 0 := Text
+def LensKey : Type 0 := Text
+def Focus : Type 0 := Text
+def PullRequest : Type 0 := Text
+def RepoName : Type 0 := Text
+def StopText : Type 0 := Text
+
+-- The review slice: first and last line in the bundle.
+def Scope : Type 0 := Prod BundleLine BundleLine
+
+-- Path, slice, number of lines, estimated tokens.
+def Bundle : Type 0 := Prod BundlePath (Prod Scope (Prod Count Count))
+
+-- Lines of the bundle: start of the file in the diff, its first hunk, its last line.
+def Block : Type 0 := Prod BundleLine (Prod BundleLine BundleLine)
+
+-- Path, block, changed lines as told, and first and last line of its full text, if the bundle has it.
+def ChangedFile : Type 0 := Prod FileName (Prod Block (Prod ChangedLines (Option Scope)))
+def ContextFile : Type 0 := Prod FileName BundleLine
+
+-- Never empty.
+def ChangedFiles : Type 0 := Prod ChangedFile (List ChangedFile)
+def Lens : Type 0 := Prod LensKey Focus
+def Lenses : Type 0 := Prod Lens (List Lens)
+
+-- Bundle, source of the diff, context files, excluded files, changed files, diff.
+def IndexData : Type 0 := Prod Bundle (Prod DiffSource (Prod (List ContextFile) (Prod (List FileName) (Prod ChangedFiles DiffText))))
+
+-- staged, thorough, resolveLines, deletionLens, deep, sweep
+def Switches : Type 0 := Prod Bool (Prod Bool (Prod Bool (Prod Bool (Prod Bool Bool))))
+
+-- Switches, own lenses (none = the built-in ones), most escalations, pull request, repository.
+-- `base`, `budget`, `exclude`, `includeNoise` have no effect with Parley, so a packet does not have them.
+def Options : Type 0 := Prod Switches (Prod (Option Lenses) (Prod Count (Prod (Option PullRequest) (Option RepoName))))
+def Packet : Type 0 := Prod Folder (Prod IndexData Options)
+
+-- The first stop text, or the packet.
+def PacketCheck : Type 0 := Sum StopText Packet
+def stops : StopText -> PacketCheck := fun (t : StopText) => inl t
+def goes : Packet -> PacketCheck := fun (p : Packet) => inr p
+
+def stopParley : StopText := "Use a JSON boolean for parley."
+def stopParleyOff : StopText := "This port has no review without Parley. Use the Workflow ctxcat-review for parley: false."
+def stopIndex : StopText := "Provide an indexed bundle with a nonempty review scope."
+def stopStaged : StopText := "The supplied index is not a staged diff."
+def stopDiff : StopText := "Include the complete diff in the index (at most 12000 lines). Split larger changes."
+def stopContext : StopText := "Invalid context file list."
+def stopExcluded : StopText := "Invalid list of excluded paths."
+def stopLenses : StopText := "Provide distinct, named review lenses with nonempty instructions."
+def stopLimit : StopText := "Invalid escalation limit."
+def stopFiles : StopText := "Every changed file needs its complete text diff, hunk and bundle offsets."
+def stopList : StopText := "The diff and the changed file list disagree."
+def stopOffsets : StopText := "Diff offsets or names do not match the supplied file list."
+
+-- RULES
+def mostLines : Count := 12000
+def mostEscalations : Count := 8
+def mostInt : Int := 9007199254740991
+
+def keepIf : (A : Type 0) -> Bool -> A -> Option A := fun (A : Type 0) (good : Bool) (a : A) => boolIf good (some a) none
+def need : (A : Type 0) -> StopText -> Option A -> (A -> PacketCheck) -> PacketCheck := fun (A : Type 0) (t : StopText) (a : Option A) (next : A -> PacketCheck) => option (stops t) next a
+def every : (A : Type 0) -> (A -> Bool) -> List A -> Bool := fun (A : Type 0) (good : A -> Bool) (xs : List A) => fold (fun (x : A) (rest : Bool) => boolIf (good x) rest false) true xs
+def firstWhere : (A : Type 0) -> (A -> Bool) -> List A -> Option A := fun (A : Type 0) (good : A -> Bool) (xs : List A) => fold (fun (x : A) (rest : Option A) => boolIf (good x) (some x) rest) none xs
+def headAndRest : (A : Type 0) -> List A -> Option (Prod A (List A)) := fun (A : Type 0) (xs : List A) => fold (fun (x : A) (rest : Option (Prod A (List A))) => some (pair x (option nil (fun (p : Prod A (List A)) => cons (first p) (second p)) rest))) none xs
+def sizeOf : (A : Type 0) -> List A -> Count := fun (A : Type 0) (xs : List A) => natToInt (listLen xs)
+def noKeys : Map Text Bool := mapEmpty
+def distinct : List Text -> Bool := fun (ts : List Text) => intEq (sizeOf Text ts) (natToInt (mapSize (fold (fun (t : Text) (m : Map Text Bool) => mapInsert m t true) noKeys ts)))
+
+-- What JavaScript takes as true, and the same forms of a value as the workflow.
+def truthy : Json -> Bool := fun (j : Json) => every Bool (fun (isFalse : Bool) => boolNot isFalse) [jsonIsNull j, option false (fun (b : Bool) => boolNot b) (jsonAsBool j), option false (textEq "") (jsonAsText j), option false (intEq 0) (wholeAs j)]
+def onAt : Text -> Json -> Bool := fun (k : Text) (j : Json) => option false truthy (jsonField j k)
+def notOffAt : Text -> Json -> Bool := fun (k : Text) (j : Json) => option true (fun (b : Bool) => b) (boolAt k j)
+def saidAt : Text -> Json -> Option Text := fun (k : Text) (j : Json) => bind (jsonField j k) (fun (v : Json) => keepIf Text (truthy v) (option (option (jsonPrint v) intToText (wholeAs v)) (fun (t : Text) => t) (jsonAsText v)))
+-- It stops at the first sign that is not blank. jsTrim of a whole diff takes too many steps.
+def filled : Text -> Bool := patContains (anyCharExcept blankSign)
+def lawFilled : Path (List Bool) (map filled ["", " ", "\t\n ﻿", "　 a", "​", "a"]) [false, false, false, true, true, true] := refl
+def filledText : Json -> Option Text := fun (j : Json) => bind (jsonAsText j) (fun (t : Text) => keepIf Text (filled t) t)
+def filledAt : Text -> Json -> Option Text := fun (k : Text) (j : Json) => bind (jsonField j k) filledText
+def positiveAt : Text -> Json -> Option Int := fun (k : Text) (j : Json) => bind (intAt k j) (fun (n : Int) => keepIf Int (boolAnd (intLt 0 n) (intLe n mostInt)) n)
+
+-- JSON.parse of the workflow. `jsonDecode` refuses a name two times in one object, one half of a surrogate pair, and more than 512 levels. A text that it refuses is read here:
+-- the last value of a name counts, and such a half becomes U+FFFD, as in the UTF-8 of a prompt. The grammar is the same one: `jsonDecode` still reads each name and each plain value.
+def Name : Type 0 := Text
+-- Object, array.
+def Kind : Type 0 := Sum Unit Unit
+-- A name with its colon, a plain value, a comma, the start and the end of an object or array.
+def Token : Type 0 := Sum Name (Sum Json (Sum Unit (Sum Kind Kind)))
+-- What is known so far of an object or array.
+def Layer : Type 0 := Sum (Map Text Json) (List Json)
+def Depth : Type 0 := Int
+def Layers : Type 0 := Prod Depth (Map Int Layer)
+-- The tokens come from the last to the first. What may come next: a value or the start; a value; the name of this value; a comma or the start.
+def Next : Type 0 := Sum Unit (Sum Unit (Sum Json Unit))
+def Reader : Type 0 := Prod Layers Next
+def valueOrStart : Next := inl unit
+def onlyValue : Next := inr (inl unit)
+def nameOf : Json -> Next := fun (v : Json) => inr (inr (inl v))
+def commaOrStart : Next := inr (inr (inr unit))
+def perNext : (A : Type 0) -> A -> A -> (Json -> A) -> A -> Next -> A := fun (A : Type 0) (s v : A) (n : Json -> A) (c : A) (x : Next) => either (fun (_ : Unit) => s) (fun (a : Sum Unit (Sum Json Unit)) => either (fun (_ : Unit) => v) (fun (b : Sum Json Unit) => either n (fun (_ : Unit) => c) b) a) x
+def takesValue : Next -> Bool := perNext Bool true true (fun (_ : Json) => false) false
+def takesStart : Next -> Bool := perNext Bool true false (fun (_ : Json) => false) true
+def takesComma : Next -> Bool := perNext Bool false false (fun (_ : Json) => false) true
+def noJson : Option Json := none
+def unnamed : Next -> Option Json := perNext (Option Json) noJson noJson (fun (v : Json) => some v) noJson
+def noReader : Option Reader := none
+def topLayer : Layers -> Option Layer := fun (fs : Layers) => mapLookup (second fs) (first fs)
+def withTop : Layers -> Layer -> Layers := fun (fs : Layers) (f : Layer) => pair (first fs) (mapInsert (second fs) (first fs) f)
+def put : Layers -> Json -> Reader := fun (fs : Layers) (v : Json) => (fun (named : Reader) => option named (fun (f : Layer) => either (fun (_ : Map Text Json) => named) (fun (vs : List Json) => (fun (r : Reader) => r) (pair (withTop fs (inr (cons v vs))) commaOrStart)) f) (topLayer fs)) (pair fs (nameOf v))
+def onName : Name -> Reader -> Option Reader := fun (k : Name) (r : Reader) => bind (unnamed (second r)) (fun (v : Json) => bind (topLayer (first r)) (fun (f : Layer) => either (fun (m : Map Text Json) => (fun (n : Option Reader) => n) (some (pair (withTop (first r) (inl (option (mapInsert m k v) (fun (_ : Json) => m) (mapLookup m k)))) commaOrStart))) (fun (_ : List Json) => noReader) f))
+def emptyLayer : Kind -> Layer := fun (k : Kind) => either (fun (_ : Unit) => (fun (f : Layer) => f) (inl mapEmpty)) (fun (_ : Unit) => (fun (f : Layer) => f) (inr nil)) k
+def closedLayer : Kind -> Layer -> Option Json := fun (k : Kind) (f : Layer) => either (fun (m : Map Text Json) => either (fun (_ : Unit) => some (jsonObject m)) (fun (_ : Unit) => noJson) k) (fun (vs : List Json) => either (fun (_ : Unit) => noJson) (fun (_ : Unit) => some (jsonArray vs)) k) f
+def layersIf : (Next -> Bool) -> Reader -> Option Layers := fun (takes : Next -> Bool) (r : Reader) => keepIf Layers (takes (second r)) (first r)
+def onStart : Kind -> Reader -> Option Reader := fun (k : Kind) (r : Reader) => bind (layersIf takesStart r) (fun (fs : Layers) => map (put (pair (intSub (first fs) 1) (second fs))) (bind (topLayer fs) (closedLayer k)))
+def onEnd : Kind -> Reader -> Option Reader := fun (k : Kind) (r : Reader) => map (fun (fs : Layers) => (fun (n : Reader) => n) (pair (withTop (pair (intAdd (first fs) 1) (second fs)) (emptyLayer k)) valueOrStart)) (layersIf takesValue r)
+def onToken : Token -> Reader -> Option Reader := fun (t : Token) (r : Reader) => either (fun (k : Name) => onName k r) (fun (a : Sum Json (Sum Unit (Sum Kind Kind))) => either (fun (v : Json) => map (fun (fs : Layers) => put fs v) (layersIf takesValue r)) (fun (b : Sum Unit (Sum Kind Kind)) => either (fun (_ : Unit) => map (fun (fs : Layers) => (fun (n : Reader) => n) (pair fs onlyValue)) (layersIf takesComma r)) (fun (c : Sum Kind Kind) => either (fun (k : Kind) => onStart k r) (fun (k : Kind) => onEnd k r) c) b) a) t
+
+def jsonBlank : Pattern Unit := oneOf " \t\n\r"
+def quotes : Pattern Unit := skipThen (literal "\"") (skipThen (zeroOrMore (or (anyCharExcept (oneOf "\"\\")) (skipThen (literal "\\") anyChar))) (literal "\""))
+def quoted : Pattern Text := matched quotes
+def nameToken : Text -> Option Token := fun (t : Text) => bind (bind (jsonDecode t) jsonAsText) (fun (k : Name) => some (inl k))
+def valueToken : Text -> Option Token := fun (t : Text) => bind (jsonDecode t) (fun (v : Json) => some (inr (inl v)))
+def mark : Text -> Sum Unit (Sum Kind Kind) -> Pattern (Option Token) := fun (s : Text) (m : Sum Unit (Sum Kind Kind)) => patMap (fun (_ : Unit) => (fun (t : Option Token) => t) (some (inr (inr m)))) (literal s)
+def smallToken : Pattern (Option Token) := or (patMap nameToken (thenSkip quoted (then (zeroOrMore jsonBlank) (literal ":")))) (or (patMap valueToken (or quoted (matched (oneOrMore (or wordChar (oneOf "+-.")))))) (or (mark "," (inl unit)) (or (mark "\{" (inr (inl (inl unit)))) (or (mark "[" (inr (inl (inr unit)))) (or (mark "}" (inr (inr (inl unit)))) (mark "]" (inr (inr (inr unit)))))))))
+def onPiece : Piece (Option Token) -> Option Reader -> Option Reader := fun (p : Piece (Option Token)) (r : Option Reader) => fold (fun (gap : Text) => bind (patMatchWhole (zeroOrMore jsonBlank) gap) (fun (_ : List Unit) => r)) (fun (hit : Found (Option Token)) => bind (foundValue hit) (fun (t : Token) => bind r (onToken t))) p
+def nothingRead : Option Reader := some (pair (pair 0 mapEmpty) onlyValue)
+def parsedBy : Pattern (Option Token) -> Text -> Option Json := fun (p : Pattern (Option Token)) (t : Text) => bind (fold onPiece nothingRead (patScan p t)) (fun (r : Reader) => bind (keepIf Reader (intEq 0 (first (first r))) r) (fun (_ : Reader) => unnamed (second r)))
+-- An object or array without another one in it is one token: so 2200 rows of files take few steps.
+def flat : Text -> Text -> Pattern Text := fun (start end : Text) => matched (then (literal start) (then (zeroOrMore (or (anyCharExcept (oneOf "\"\{}[]")) quotes)) (literal end)))
+def flatToken : Text -> Option Token := fun (t : Text) => map (fun (v : Json) => (fun (a : Token) => a) (inr (inl v))) (option (fun (_ : Unit) => parsedBy smallToken t) (fun (v : Json) (_ : Unit) => some v) (jsonDecode t) unit)
+def parsed : Text -> Option Json := parsedBy (or (patMap flatToken (or (flat "\{" "}") (flat "[" "]"))) smallToken)
+
+def half : Text -> Pattern Text := fun (third : Text) => matched (then (literal "\\u") (then (oneOf "dD") (then (oneOf third) (exactly 2 (oneOf "0123456789abcdefABCDEF")))))
+def highHalf : Pattern Text := half "89abAB"
+def lowHalf : Pattern Text := half "cdefCDEF"
+def mended : Text -> Text := patReplaceAll (or (matched (then highHalf lowHalf)) (or (matched (then (literal "\\") (anyCharExcept (literal "u")))) (patMap (fun (_ : Text) => "\\ufffd") (or highHalf lowHalf)))) (fun (t : Text) => t)
+def readJson : Text -> Option Json := fun (t : Text) => option (fun (_ : Unit) => parsed (mended t)) (fun (j : Json) (_ : Unit) => some j) (jsonDecode t) unit
+def goodTexts : List Text := ["\{\"a\":1,\"a\":2}", " \{ \"a\" : [ 1 , \{\"b\":1,\"b\":[]} , true ] , \"c\" : \"x\" , \"\\u0061\" : \{} }\n", "\{\"a\":\{\"b\":3,\"b\":[null,[4,[]],5]},\"a b\":\{\"a\":6}}", "[\"\\udc80\", \"\\uD83D\\uDE00\", \"\\\\udc80\", \"\\uD83Dx\", \"\\ud83d\\ud83d\\ude00\", \"\\u00e9\\n\", 1.5]", " \"\\udfff\" "]
+def badTexts : List Text := ["[}", "\{]", "[\"a\":1}", "\{1]", "", " ", "\{", "[", "]", "1]", "1}", "\{\"a\":1,}", "[1,]", "[,1]", "[1,,2]", "[1 2]", "1 2", "\{}\{}", "[1}", "\{\"a\":1]", "\{\"a\"}", "\{\"a\":}", "\{\"a\" 1}", "\{\"a\":1 \"b\":2}", "\{1:2}", "\{1}", "\{:1}", "\{,}", "[\"a\":1]", "\"a\":1", ":", "tru", "[01]", "[1.]", "'a'", "\"a", "\"\t\"", "[\"\\x\"]", "\"\\ud83\"", " 1", "[1]x"]
+def lawReadJson : Path (Prod (List (Option Json)) (List (Option Json))) (pair (map readJson goodTexts) (map readJson badTexts)) (pair [some (object [intPair "a" 2]), some (object [pair "a" (object nil), textPair "c" "x"]), some (object [pair "a" (object [pair "b" (jsonArray [jsonNull, jsonArray [jsonInt 4, jsonArray nil], jsonInt 5])]), pair "a b" (object [intPair "a" 6])]), some (jsonArray [jsonText "�", jsonText "😀", jsonText "\\udc80", jsonText "�x", jsonText "�😀", jsonText "é\n", option jsonNull (fun (v : Json) => v) (jsonDecimal "1.5")]), some (jsonText "�")] (map (fun (_ : Text) => noJson) badTexts)) := refl
+def objectIn : Json -> Json := fun (j : Json) => option j (fun (t : Text) => (fun (s : Text) => option jsonNull (fun (v : Json) => v) (bind (whenTrue (textStartsWith "\{" s)) (fun (_ : Unit) => readJson s))) (jsTrim t)) (jsonAsText j)
+
+-- A list that may be absent or null. Each row must be good.
+def listAt : (A : Type 0) -> (Json -> Option A) -> Text -> Json -> Option (List A) := fun (A : Type 0) (read : Json -> Option A) (k : Text) (j : Json) => option (some nil) (fun (v : Json) => boolIf (jsonIsNull v) (some nil) (bind (jsonAsArray v) (fun (rows : List Json) => allSome A (map read rows)))) (jsonField j k)
+
+def parleyStop : Json -> Option StopText := fun (o : Json) => bind (jsonField o "parley") (fun (v : Json) => option (some stopParley) (fun (b : Bool) => keepIf StopText (boolNot b) stopParleyOff) (jsonAsBool v))
+
+def goodScope : Scope -> Count -> Bool := fun (s : Scope) (most : Count) => boolAnd (intLt (first s) (second s)) (intLe (second s) most)
+def readBundle : Json -> Json -> Option Bundle := fun (o i : Json) => bind (textAt "bundlePath" i) (fun (path : BundlePath) => bind (positiveAt "reviewSliceStart" i) (fun (a : BundleLine) => bind (positiveAt "reviewSliceEnd" i) (fun (b : BundleLine) => bind (positiveAt "lineCount" i) (fun (size : Count) => bind (positiveAt "estTokens" i) (fun (tokens : Count) => keepIf Bundle (boolAnd (boolAnd (textStartsWith "/" path) (goodScope (pair a b) size)) (option true (textEq path) (saidAt "bundle" o))) (pair path (pair (pair a b) (pair size tokens))))))))
+def filesAt : Json -> Option (Prod Json (List Json)) := fun (i : Json) => bind (rowsAt "changedFiles" i) (headAndRest Json)
+def isStaged : Json -> DiffSource -> Bool := fun (o : Json) (source : DiffSource) => boolOr (boolNot (onAt "staged" o)) (boolAnd (boolNot (onAt "working" o)) (boolOr (textEq "staged" (textLower source)) (textEq "staged (index vs head)" (textLower source))))
+
+def scopeOf : Bundle -> Scope := fun (b : Bundle) => first (second b)
+-- Each line of the diff by its line in the bundle. A walk over the list for each file needs too many steps from about 2000 files on.
+-- So the lines are in groups of 64: a Map with a key for each line fills the memory of the checker at 12000 lines.
+def GroupPlace : Type 0 := Prod Int Int
+def LineGroups : Type 0 := Prod (List Text) (Map Int (List Text))
+def LineMap : Type 0 := Prod BundleLine (Map Int (List Text))
+def noGroups : LineGroups := pair nil mapEmpty
+def groupPlace : Int -> GroupPlace := fun (at : Int) => option (pair 0 at) (fun (d : NonZero Int) => intDivMod at d) (nonZero 64)
+def groupStep : Int -> Text -> LineGroups -> LineGroups := fun (at : Int) (l : Text) (g : LineGroups) => (fun (p : GroupPlace) (open : List Text) => pick LineGroups (intEq (second p) 0) (fun (_ : Unit) => pair nil (mapInsert (second g) (first p) open)) (fun (_ : Unit) => pair open (second g))) (groupPlace at) (cons l (first g))
+def numbered : Scope -> List Text -> LineMap := fun (s : Scope) (ls : List Text) => pair (first s) (second (fromEnd Text LineGroups groupStep noGroups ls))
+def lineAt : LineMap -> BundleLine -> Option Text := fun (m : LineMap) (n : BundleLine) => (fun (p : GroupPlace) => bind (mapLookup (second m) (first p)) (fun (g : List Text) => bind (intToNat (second p)) (fun (k : Nat) => listGet g k))) (groupPlace (intSub n (first m)))
+def count129 : List Text := fromEnd Text (List Text) (fun (at : Int) (_ : Text) (rest : List Text) => cons (intToText at) rest) nil (textSplit "x" (fold (fun (t : Text) => textConcat t t) "x" 7))
+def lawLineAt : Path (List (List (Option Text))) [map (lineAt (numbered (pair 5 9) ["a", "", "a", "b"])) [0, 4, 5, 6, 8, 9], map (lineAt (numbered (pair 5 900) count129)) [4, 5, 68, 69, 132, 133, 134]] [[none, none, some "a", some "", some "b", none], [none, some "0", some "63", some "64", some "127", some "128", none]] := refl
+def fitting : Scope -> DiffText -> Option (List Text) := fun (s : Scope) (t : DiffText) => (fun (ls : List Text) => keepIf (List Text) (boolAnd (intLe (sizeOf Text ls) mostLines) (intLe (intSub (intAdd (first s) (sizeOf Text ls)) 1) (second s))) ls) (textSplit "\n" t)
+def lawFitting : Path (List (Option (List Text))) (map (fun (s : Scope) => fitting s "a\n\nc") [pair 5 6, pair 5 7, pair 5 8]) [none, some ["a", "", "c"], some ["a", "", "c"]] := refl
+
+def readContext : Json -> Option ContextFile := fun (j : Json) => bind (filledAt "path" j) (fun (f : FileName) => bind (positiveAt "headerLine" j) (fun (n : BundleLine) => some (pair f n)))
+def readLens : Json -> Option Lens := fun (j : Json) => bind (filledAt "key" j) (fun (k : LensKey) => bind (filledAt "focus" j) (fun (f : Focus) => some (pair k f)))
+def readLenses : Json -> Option (Option Lenses) := fun (o : Json) => bind (listAt Lens readLens "lenses" o) (fun (ls : List Lens) => keepIf (Option Lenses) (distinct (map (fun (l : Lens) => first l) ls)) (headAndRest Lens ls))
+def readLimit : Json -> Option Count := fun (o : Json) => option (some mostEscalations) (fun (v : Json) => bind (wholeAs v) (fun (n : Count) => keepIf Count (boolAnd (intLe 0 n) (intLe n mostEscalations)) n)) (jsonField o "maxEscalations")
+
+def inOrder : Block -> Bool := fun (b : Block) => boolAnd (intLt (first b) (first (second b))) (intLt (first (second b)) (second (second b)))
+def readBlock : Json -> Option Block := fun (j : Json) => bind (positiveAt "diffLine" j) (fun (a : BundleLine) => bind (positiveAt "hunkLine" j) (fun (h : BundleLine) => bind (positiveAt "diffEndLine" j) (fun (b : BundleLine) => keepIf Block (inOrder (pair a (pair h b))) (pair a (pair h b)))))
+def readSection : Json -> Option Scope := fun (j : Json) => bind (intAt "sectionLine" j) (fun (a : BundleLine) => bind (intAt "sectionEndLine" j) (fun (b : BundleLine) => some (pair a b)))
+def readFile : LineMap -> Json -> Option ChangedFile := fun (m : LineMap) (j : Json) => bind (filledAt "path" j) (fun (f : FileName) => bind (readBlock j) (fun (b : Block) => bind (lineAt m (first (second b))) (fun (header : Text) => bind (lineAt m (second (second b))) (fun (end : Text) => keepIf ChangedFile (boolAnd (textStartsWith "@@ " header) (boolNot (textEq "" end))) (pair f (pair b (pair (orEmpty (saidAt "changedLines" j)) (readSection j))))))))
+
+-- First line and lines of each part that starts with `diff --git `. Read from the last line up.
+def TextBlock : Type 0 := Prod BundleLine (List Text)
+def BlockState : Type 0 := Prod BundleLine (Prod (List Text) (List TextBlock))
+def blockState : BundleLine -> List Text -> List TextBlock -> BlockState := fun (n : BundleLine) (open : List Text) (done : List TextBlock) => pair n (pair open done)
+def blockStep : Text -> BlockState -> BlockState := fun (l : Text) (s : BlockState) => boolIf (textStartsWith "diff --git " l) (blockState (intSub (first s) 1) nil (cons (pair (first s) (cons l (first (second s)))) (second (second s)))) (blockState (intSub (first s) 1) (cons l (first (second s))) (second (second s)))
+def blocksOf : Scope -> List Text -> List TextBlock := fun (s : Scope) (ls : List Text) => second (second (fold blockStep (blockState (intSub (intAdd (first s) (sizeOf Text ls)) 1) nil nil) ls))
+
+-- An empty line or a fence. A line with one blank is a line of the diff.
+def fenceOf : Text -> Text -> Bool := fun (sign l : Text) => pick Bool (textStartsWith "{sign}{sign}{sign}" l) (fun (_ : Unit) => textEq "" (textReplace sign "" (jsTrim l))) (fun (_ : Unit) => false)
+def afterDiff : Text -> Bool := fun (l : Text) => boolOr (textEq "" l) (boolOr (fenceOf "`" l) (fenceOf "~" l))
+def usedLines : List Text -> Count := fun (ls : List Text) => fold (fun (l : Text) (n : Count) => boolIf (boolAnd (intEq n 0) (afterDiff l)) 0 (intAdd n 1)) 0 ls
+def lawUsedLines : Path (List Count) (map usedLines [["x", "", "```"], ["x", "``"], ["x", "", "y"], ["x", "~~~~ "], ["x", "~~"], ["x", "```js"], ["x", " "], ["x", " ```"]]) [1, 2, 3, 1, 2, 2, 2, 2] := refl
+def namedBy : Text -> FileName -> Text -> Bool := fun (sign : Text) (f : FileName) (l : Text) => boolOr (textEq l "{sign}{f}\t") (boolAnd (textEq l "{sign}{f}") (boolNot (textEndsWith "\t" f)))
+-- One tab at the end of the line of the diff does not count, two do.
+def lawNamedBy : Path (List Bool) (map (fun (p : Prod FileName Text) => namedBy "+++ b/" (first p) (second p)) [pair "a" "+++ b/a", pair "a" "+++ b/a\t", pair "a" "+++ b/a\t\t", pair "a\t" "+++ b/a\t", pair "a\t" "+++ b/a\t\t", pair "a" "+++ b/ab", pair "a" "--- a/a"]) [true, true, false, false, true, false, false] := refl
+def nameAgrees : FileName -> List Text -> Bool := fun (f : FileName) (head : List Text) => option (option false (namedBy "--- a/" f) (firstWhere Text (textStartsWith "--- a/") head)) (namedBy "+++ b/" f) (firstWhere Text (textStartsWith "+++ b/") head)
+def blockAgrees : TextBlock -> ChangedFile -> Bool := fun (t : TextBlock) (c : ChangedFile) => (fun (b : Block) => (fun (head : List Text) => boolAnd (intEq (second (second b)) (intSub (intAdd (first t) (usedLines (second t))) 1)) (boolAnd (nameAgrees (first c) head) (every Text (fun (l : Text) => boolNot (textStartsWith "@@ " l)) head))) (firstOnes Text (intSub (first (second b)) (first b)) (second t))) (first (second c))
+
+-- Equal numbers and a file for each start: then the files in the order of their lines are the parts in their order.
+def noFiles : Map Int ChangedFile := mapEmpty
+def byStart : List ChangedFile -> Map Int ChangedFile := fun (cs : List ChangedFile) => fold (fun (c : ChangedFile) (m : Map Int ChangedFile) => mapInsert m (first (first (second c))) c) noFiles cs
+def allAgree : List TextBlock -> Map Int ChangedFile -> Bool := fun (ts : List TextBlock) (m : Map Int ChangedFile) => every TextBlock (fun (t : TextBlock) => option false (blockAgrees t) (mapLookup m (first t))) ts
+def oneEach : List TextBlock -> List ChangedFile -> Bool := fun (ts : List TextBlock) (cs : List ChangedFile) => boolAnd (intEq (sizeOf TextBlock ts) (sizeOf ChangedFile cs)) (distinct (map (fun (c : ChangedFile) => first c) cs))
+
+def switchesOf : Json -> Switches := fun (o : Json) => pair (onAt "staged" o) (pair (onAt "thorough" o) (pair (notOffAt "resolveLines" o) (pair (notOffAt "deletionLens" o) (pair (notOffAt "deep" o) (notOffAt "sweep" o)))))
+def optionsOf : Json -> Option Lenses -> Count -> Options := fun (o : Json) (own : Option Lenses) (most : Count) => pair (switchesOf o) (pair own (pair most (pair (saidAt "pr" o) (saidAt "repo" o))))
+def folderOf : Json -> Folder := fun (o : Json) => option "." (fun (t : Text) => t) (saidAt "dir" o)
+
+-- The checks in the order of the workflow. The first bad one gives its text.
+def filesCheck : Folder -> Options -> Bundle -> DiffSource -> DiffText -> List Text -> List ContextFile -> List FileName -> List Json -> PacketCheck := fun (dir : Folder) (os : Options) (b : Bundle) (source : DiffSource) (diff : DiffText) (ls : List Text) (context : List ContextFile) (out : List FileName) (rows : List Json) => need (List ChangedFile) stopFiles (allSome ChangedFile (map (readFile (numbered (scopeOf b) ls)) rows)) (fun (cs : List ChangedFile) => (fun (ts : List TextBlock) => need (List ChangedFile) stopList (keepIf (List ChangedFile) (oneEach ts cs) cs) (fun (_ : List ChangedFile) => need ChangedFiles stopOffsets (bind (keepIf (List ChangedFile) (allAgree ts (byStart cs)) cs) (headAndRest ChangedFile)) (fun (files : ChangedFiles) => goes (pair dir (pair (pair b (pair source (pair context (pair out (pair files diff))))) os))))) (blocksOf (scopeOf b) ls))
+def indexCheck : Json -> Json -> PacketCheck := fun (o i : Json) => need Bundle stopIndex (readBundle o i) (fun (b : Bundle) => need DiffSource stopIndex (filledAt "diffSource" i) (fun (source : DiffSource) => need (Prod Json (List Json)) stopIndex (filesAt i) (fun (rows : Prod Json (List Json)) => need DiffSource stopStaged (keepIf DiffSource (isStaged o source) source) (fun (_ : DiffSource) => need DiffText stopDiff (filledAt "diffText" i) (fun (diff : DiffText) => need (List Text) stopDiff (fitting (scopeOf b) diff) (fun (ls : List Text) => need (List ContextFile) stopContext (listAt ContextFile readContext "contextFiles" i) (fun (context : List ContextFile) => need (List FileName) stopExcluded (listAt FileName filledText "excludedFromReview" i) (fun (out : List FileName) => need (Option Lenses) stopLenses (readLenses o) (fun (own : Option Lenses) => need Count stopLimit (readLimit o) (fun (most : Count) => filesCheck (folderOf o) (optionsOf o own most) b source diff ls context out (cons (first rows) (second rows))))))))))))
+def packetOf : Json -> PacketCheck := fun (input : Json) => (fun (o : Json) => option (fun (_ : Unit) => indexCheck o (option jsonNull objectIn (jsonField o "index"))) (fun (t : StopText) (_ : Unit) => stops t) (parleyStop o) unit) (objectIn input)
+
+-- The names of the input, so that the same reader takes it back.
+def flag : Text -> Bool -> JsonPair := fun (k : Text) (b : Bool) => pair k (jsonBool b)
+def maybe : Text -> Option Text -> List JsonPair := fun (k : Text) (t : Option Text) => option noPair (fun (s : Text) => cons (textPair k s) noPair) t
+def fileOut : ChangedFile -> Json := fun (c : ChangedFile) => (fun (b : Block) => object (listAppend [textPair "path" (first c), intPair "diffLine" (first b), intPair "hunkLine" (first (second b)), intPair "diffEndLine" (second (second b)), textPair "changedLines" (first (second (second c)))] (option noPair (fun (s : Scope) => cons (intPair "sectionLine" (first s)) (cons (intPair "sectionEndLine" (second s)) noPair)) (second (second (second c)))))) (first (second c))
+def contextOut : ContextFile -> Json := fun (c : ContextFile) => object [textPair "path" (first c), intPair "headerLine" (second c)]
+def lensOut : Lens -> Json := fun (l : Lens) => object [textPair "key" (first l), textPair "focus" (second l)]
+def bundlePairs : Bundle -> List JsonPair := fun (b : Bundle) => listAppend [textPair "bundlePath" (first b), intPair "reviewSliceStart" (first (scopeOf b)), intPair "reviewSliceEnd" (second (scopeOf b))] [intPair "lineCount" (first (second (second b))), intPair "estTokens" (second (second (second b)))]
+def indexOut : IndexData -> Json := fun (i : IndexData) => (fun (r : Prod (List ContextFile) (Prod (List FileName) (Prod ChangedFiles DiffText))) => (fun (files : ChangedFiles) => object (listAppend (bundlePairs (first i)) [textPair "diffSource" (first (second i)), pair "contextFiles" (jsonArray (map contextOut (first r))), pair "excludedFromReview" (jsonArray (map jsonText (first (second r)))), pair "changedFiles" (jsonArray (map fileOut (cons (first files) (second files)))), textPair "diffText" (second (second (second r)))])) (first (second (second r)))) (second (second i))
+def switchPairs : Switches -> List JsonPair := fun (s : Switches) => (fun (r : Prod Bool (Prod Bool (Prod Bool Bool))) => listAppend [flag "staged" (first s), flag "thorough" (first (second s)), flag "resolveLines" (first r)] [flag "deletionLens" (first (second r)), flag "deep" (first (second (second r))), flag "sweep" (second (second (second r)))]) (second (second s))
+def optionPairs : Options -> List JsonPair := fun (o : Options) => (fun (r : Prod Count (Prod (Option PullRequest) (Option RepoName))) => listAppend (switchPairs (first o)) (listAppend (option noPair (fun (ls : Lenses) => cons (pair "lenses" (jsonArray (map lensOut (cons (first ls) (second ls))))) noPair) (first (second o))) (cons (intPair "maxEscalations" (first r)) (listAppend (maybe "pr" (first (second r))) (maybe "repo" (second (second r))))))) (second (second o))
+def packetText : Packet -> Text := fun (p : Packet) => jsonPrint (object (cons (textPair "dir" (first p)) (cons (pair "index" (indexOut (first (second p)))) (optionPairs (second (second p))))))
+
+-- Only a text that our writer makes is read: so each changed byte is seen.
+def readPacket : Text -> Option Packet := fun (t : Text) => bind (jsonDecode t) (fun (j : Json) => either (fun (_ : StopText) => none) (fun (p : Packet) => keepIf Packet (textEq t (packetText p)) p) (packetOf j))
+def withPath : BundlePath -> Packet -> Packet := fun (path : BundlePath) (p : Packet) => pair (first p) (pair (pair (pair path (second (first (first (second p))))) (second (first (second p)))) (second (second p)))
+def samePacket : Packet -> Packet -> Bool := fun (p q : Packet) => textEq (packetText (withPath "" p)) (packetText (withPath "" q))
+-- END OF RULES
+
+-- LAWS
+def set : Text -> Json -> Json -> Json := fun (k : Text) (v j : Json) => option j (fun (m : Map Text Json) => jsonObject (mapInsert m k v)) (jsonAsObject j)
+def setAll : List JsonPair -> Json -> Json := fun (ps : List JsonPair) (j : Json) => fold (fun (p : JsonPair) (rest : Json) => set (first p) (second p) rest) j ps
+def noValue : Json := jsonNull
+def yes : Json := jsonBool true
+def fileJson : FileName -> Int -> Int -> Int -> Json := fun (f : FileName) (a h b : Int) => object [textPair "path" f, intPair "diffLine" a, intPair "hunkLine" h, intPair "diffEndLine" b]
+def sampleLines : List Text := ["diff --git a/a.rs b/a.rs", "--- a/a.rs", "+++ b/a.rs\t", "@@ -1 +1 @@", "-x", "+y", " ", "diff --git a/b.rs b/b.rs", "deleted file mode 100644", "--- a/b.rs", "+++ /dev/null", "@@ -1 +0,0 @@", "-z", "```", ""]
+def sampleDiff : DiffText := textJoin "\n" sampleLines
+def fileA : Json := setAll [textPair "changedLines" "1-2, 9", intPair "sectionLine" 35, intPair "sectionEndLine" 38] (fileJson "a.rs" 10 13 16)
+def fileB : Json := set "sectionLine" (jsonInt 36) (fileJson "b.rs" 17 21 22)
+def sampleIndex : Json := object [textPair "bundlePath" "/tmp/b.md", textPair "diffSource" "staged (index vs HEAD)", intPair "reviewSliceStart" 10, intPair "reviewSliceEnd" 30, intPair "lineCount" 40, intPair "estTokens" 100, pair "changedFiles" (jsonArray [fileB, fileA]), textPair "diffText" sampleDiff]
+def inputWith : List JsonPair -> List JsonPair -> Json := fun (options index : List JsonPair) => setAll options (object [textPair "dir" "/r", pair "staged" yes, pair "index" (setAll index sampleIndex)])
+def noPairsHere : List JsonPair := nil
+def option1 : Text -> Json -> Json := fun (k : Text) (v : Json) => inputWith (cons (pair k v) noPairsHere) nil
+def index1 : Text -> Json -> Json := fun (k : Text) (v : Json) => inputWith nil (cons (pair k v) noPairsHere)
+def filesAre : List Json -> Json := fun (fs : List Json) => index1 "changedFiles" (jsonArray fs)
+def lensJson : Text -> Text -> Json := fun (k f : Text) => object [textPair "key" k, textPair "focus" f]
+def contextJson : Text -> Int -> Json := fun (p : Text) (n : Int) => object [textPair "path" p, intPair "headerLine" n]
+def linesAre : List Text -> List Json -> Json := fun (ls : List Text) (fs : List Json) => inputWith nil [textPair "diffText" (textJoin "\n" ls), pair "changedFiles" (jsonArray fs)]
+
+-- One row for each reason in CONTRACT, lines 54 to 63, and the stop that it gives.
+def Row : Type 0 := Prod Json StopText
+def rowsFor : StopText -> List Json -> List Row := fun (t : StopText) (js : List Json) => map (fun (j : Json) => (fun (r : Row) => r) (pair j t)) js
+def badRows : List Row := bind [rowsFor stopParley [option1 "parley" noValue, option1 "parley" (jsonText "false"), option1 "parley" (jsonInt 0)], rowsFor stopParleyOff [option1 "parley" (jsonBool false)], rowsFor stopIndex [jsonNull, jsonText "main", jsonText "/tmp/b.md", jsonText "\{bad", jsonArray nil, object nil, option1 "index" noValue, option1 "index" (jsonText "\{"), option1 "index" (jsonText "x"), index1 "bundlePath" (jsonText ""), index1 "bundlePath" (jsonText "b.md"), index1 "bundlePath" (jsonInt 1), index1 "reviewSliceStart" (jsonInt 0), index1 "reviewSliceStart" (jsonInt 30), index1 "reviewSliceEnd" (jsonText "30"), index1 "reviewSliceEnd" (jsonInt 41), index1 "lineCount" noValue, index1 "estTokens" (jsonInt 0), index1 "changedFiles" (jsonArray nil), index1 "changedFiles" noValue, index1 "diffSource" (jsonText " "), option1 "bundle" (jsonText "/tmp/c.md"), option1 "bundle" (jsonInt 1)], rowsFor stopStaged [index1 "diffSource" (jsonText "HEAD"), index1 "diffSource" (jsonText "staged "), option1 "working" yes], rowsFor stopDiff [index1 "diffText" noValue, index1 "diffText" (jsonText " \n "), index1 "reviewSliceEnd" (jsonInt 23)], rowsFor stopContext [index1 "contextFiles" (object nil), index1 "contextFiles" (jsonArray [jsonNull]), index1 "contextFiles" (jsonArray [contextJson "a" 0]), index1 "contextFiles" (jsonArray [contextJson "a" 3, contextJson " " 3])], rowsFor stopExcluded [index1 "excludedFromReview" (jsonText "a"), index1 "excludedFromReview" (jsonArray [jsonText "a", jsonText ""])], rowsFor stopLenses [option1 "lenses" (jsonText "x"), option1 "lenses" (jsonArray [jsonText "x"]), option1 "lenses" (jsonArray [lensJson "a" " "]), option1 "lenses" (jsonArray [lensJson "a" "f", lensJson "b" "f", lensJson "a" "g"])], rowsFor stopLimit [option1 "maxEscalations" noValue, option1 "maxEscalations" (jsonInt 9), option1 "maxEscalations" (jsonInt (intNeg 1)), option1 "maxEscalations" (jsonText "3")], rowsFor stopFiles [filesAre [jsonNull, fileA], filesAre [fileJson " " 17 21 22, fileA], filesAre [fileJson "b.rs" 17 17 22, fileA], filesAre [fileJson "b.rs" 17 22 22, fileA], filesAre [fileJson "b.rs" 17 20 22, fileA], filesAre [fileJson "b.rs" 17 21 24, fileA], filesAre [fileJson "b.rs" 17 21 25, fileA], filesAre [fileJson "b.rs" 0 21 22, fileA], filesAre [fileJson "b.rs" 21 21 22, fileA], filesAre [fileJson "b.rs" 17 21 21, fileA]], rowsFor stopList [filesAre [fileA], filesAre [fileA, fileJson "a.rs" 17 21 22], filesAre [fileA, fileB, fileJson "c.rs" 17 21 22]], rowsFor stopOffsets [filesAre [fileJson "b.rs" 18 21 22, fileA], filesAre [fileJson "b.rs" 17 21 23, fileA], filesAre [fileB, fileJson "a.rs" 10 13 15], filesAre [fileJson "c.rs" 17 21 22, fileA], linesAre ["diff --git a/a b/a", "+++ b/a", "@@ x", "@@ y", "+z"] [fileJson "a" 10 13 14], linesAre ["diff --git a/a b/a", "--- x/a", "+++ x/a", "@@ y", "+z"] [fileJson "a" 10 13 14]]] (fun (rs : List Row) => rs)
+def lawStops : Path (List PacketCheck) (map (fun (r : Row) => packetOf (first r)) badRows) (map (fun (r : Row) => stops (second r)) badRows) := refl
+
+-- A stopped review must not evaluate the index text. This many duplicate keys exceeds the fallback reader's fuel.
+def costlyIndex : Json := jsonText (textConcat "\{\"rows\":[" (textConcat (fold (fun (t : Text) => textConcat t t) "\{\"a\":1,\"a\":2}," 12) "0]}"))
+def lawStopBeforeIndex : Path (List PacketCheck) (map (fun (p : Json) => packetOf (object [pair "parley" p, pair "index" costlyIndex])) [noValue, jsonBool false]) [stops stopParley, stops stopParleyOff] := refl
+
+-- Two reasons in one input: the first one wins, for each pair of neighbours in the order of the source.
+
+def lawFirstStop : Path (List PacketCheck) (map packetOf [inputWith [pair "parley" noValue, pair "index" noValue] nil, inputWith nil [pair "lineCount" noValue, textPair "diffSource" "HEAD"], inputWith nil [textPair "diffSource" "HEAD", textPair "diffText" ""], inputWith nil [textPair "diffText" "", textPair "contextFiles" "x"], inputWith nil [textPair "contextFiles" "x", textPair "excludedFromReview" "x"], inputWith [textPair "lenses" "x"] [textPair "excludedFromReview" "x"], inputWith [textPair "lenses" "x", intPair "maxEscalations" 9] nil, inputWith [intPair "maxEscalations" 9] [pair "changedFiles" (jsonArray [jsonNull])], filesAre [fileJson "a.rs" 10 11 16], filesAre [fileJson "a.rs" 11 13 15]]) (map stops [stopParley, stopIndex, stopStaged, stopDiff, stopContext, stopExcluded, stopLenses, stopLimit, stopFiles, stopList]) := refl
+
+-- 12000 lines go on to the next check, 12001 do not.
+def manyLines : Nat -> DiffText := fun (n : Nat) => textConcat "x" (textSlice (fold (fun (t : Text) => textConcat t t) "\n" 14) 0 n)
+def longInput : Nat -> Json := fun (n : Nat) => inputWith nil [textPair "diffText" (manyLines n), intPair "reviewSliceEnd" 20000, intPair "lineCount" 20000]
+def lawLimit : Path (List (Option Count)) (map (fun (n : Int) => readLimit (object [intPair "maxEscalations" n])) [intNeg 1, 0, 3, 8, 9]) [none, some 0, some 3, some 8, none] := refl
+def lawLongest : Path (List PacketCheck) (map (fun (n : Nat) => packetOf (longInput n)) [11999, 12000]) (map stops [stopFiles, stopDiff]) := refl
+
+def noLenses : Option Lenses := none
+def noText : Option Text := none
+def sampleFiles : ChangedFiles := pair (pair "b.rs" (pair (pair 17 (pair 21 22)) (pair "" none))) [pair "a.rs" (pair (pair 10 (pair 13 16)) (pair "1-2, 9" (some (pair 35 38))))]
+def indexWith : BundlePath -> List ContextFile -> List FileName -> DiffText -> IndexData := fun (p : BundlePath) (cs : List ContextFile) (xs : List FileName) (t : DiffText) => pair (pair p (pair (pair 10 30) (pair 40 100))) (pair "staged (index vs HEAD)" (pair cs (pair xs (pair sampleFiles t))))
+def plainOptions : Options := pair (pair true (pair false (pair true (pair true (pair true true))))) (pair noLenses (pair 8 (pair noText noText)))
+def ownOptions : Options := pair (pair true (pair true (pair false (pair false (pair false false))))) (pair (some (pair (pair "deletions" "f") [pair "b" "g"])) (pair 0 (pair (some "12") (some "o/n"))))
+def samplePacket : Packet := pair "/r" (pair (indexWith "/tmp/b.md" nil nil sampleDiff) plainOptions)
+def ownPacket : Packet := pair "/r" (pair (indexWith "/tmp/b.md" [pair "c.rs" 33] ["x.lock"] sampleDiff) ownOptions)
+def ownInput : Json := inputWith [pair "parley" yes, pair "thorough" (jsonInt 1), pair "resolveLines" (jsonBool false), pair "deletionLens" (jsonBool false), pair "deep" (jsonBool false), pair "sweep" (jsonBool false), pair "lenses" (jsonArray [lensJson "deletions" "f", lensJson "b" "g"]), intPair "maxEscalations" 0, intPair "pr" 12, textPair "repo" "o/n", textPair "bundle" "/tmp/b.md", textPair "other" "x"] [pair "contextFiles" (jsonArray [contextJson "c.rs" 33]), pair "excludedFromReview" (jsonArray [jsonText "x.lock"])]
+
+-- Whole numbers written as 10.0 or 1e2 are good, as in the workflow. 7.5 and 40.5 are not.
+def written : Text -> Json := fun (t : Text) => option jsonNull (fun (v : Json) => v) (jsonDecode t)
+def packetWith : List ContextFile -> Option PullRequest -> PacketCheck := fun (cs : List ContextFile) (pr : Option PullRequest) => goes (pair "/r" (pair (indexWith "/tmp/b.md" cs nil sampleDiff) (pair (first plainOptions) (pair noLenses (pair 8 (pair pr noText))))))
+def lawWritten : Path (List PacketCheck) (map packetOf [inputWith [pair "maxEscalations" (written "8.0"), pair "pr" (written "0.0")] [pair "reviewSliceStart" (written "10.0"), pair "reviewSliceEnd" (written "3e1"), pair "lineCount" (written "40.0"), pair "estTokens" (written "1e2")], filesAre [fileB, setAll [pair "diffLine" (written "1e1"), pair "hunkLine" (written "13.0"), pair "diffEndLine" (written "16.0"), pair "sectionLine" (written "35.0"), pair "sectionEndLine" (written "38.0")] fileA], inputWith [pair "pr" (written "12.0")] [pair "contextFiles" (jsonArray [set "headerLine" (written "3.3e1") (contextJson "c.rs" 1)])], option1 "maxEscalations" (written "7.5"), index1 "lineCount" (written "40.5")]) [packetWith nil noText, packetWith nil noText, packetWith [pair "c.rs" 33] (some "12"), stops stopLimit, stops stopIndex] := refl
+-- The nearest number of 64 bits counts.
+def packetUpTo : Count -> DiffText -> PacketCheck := fun (most : Count) (t : DiffText) => goes (pair "/r" (pair (indexWith "/tmp/b.md" nil nil t) (pair (first plainOptions) (pair noLenses (pair most (pair noText noText))))))
+def lawNearest : Path (List PacketCheck) (map packetOf [option1 "maxEscalations" (written "3.00000000000000000001"), option1 "maxEscalations" (written "1e-400"), option1 "maxEscalations" (written "8.00000000000001"), option1 "pr" (written "-1e-400"), index1 "lineCount" (written "40.00000000000000000001")]) [packetUpTo 3 sampleDiff, packetUpTo 0 sampleDiff, stops stopLimit, packetUpTo 8 sampleDiff, packetUpTo 8 sampleDiff] := refl
+
+-- JSON texts that only `parsed` reads: the last value of a name counts, in the options and in the index, and one half of a pair in the diff is no stop.
+def optionsText : Text -> Json := fun (t : Text) => jsonText (textReplace "\"staged\":true" t (jsonPrint (inputWith nil nil)))
+def indexText : Text -> Text -> Json := fun (from to : Text) => option1 "index" (jsonText (textReplace from to (jsonPrint sampleIndex)))
+def lawTwoNames : Path (List PacketCheck) (map packetOf [optionsText "\"staged\":true,\"staged\":true", optionsText "\"maxEscalations\":9,\"staged\":true,\"maxEscalations\":3", optionsText "\"maxEscalations\":3,\"staged\":true,\"maxEscalations\":9", indexText "\"estTokens\":" "\"estTokens\":1,\"estTokens\":", indexText "\"estTokens\":100" "\"estTokens\":100,\"estTokens\":0", indexText "+y" "+\\udc80", indexText "\"estTokens\":" "\"estTokens\":1,,\"estTokens\":"]) [packetUpTo 8 sampleDiff, packetUpTo 3 sampleDiff, stops stopLimit, packetUpTo 8 sampleDiff, stops stopIndex, packetUpTo 8 (textReplace "+y" "+�" sampleDiff), stops stopIndex] := refl
+
+-- Good inputs: plain; all options; as JSON text; the index as JSON text; null and wrong switches are the defaults; no folder and no `staged`.
+def lawPackets : Path (List PacketCheck) (map packetOf [inputWith nil nil, ownInput, jsonText " {jsonPrint ownInput}", option1 "index" (jsonText (jsonPrint sampleIndex)), inputWith [pair "lenses" (jsonArray nil), pair "deep" noValue, pair "sweep" (jsonText "false"), pair "thorough" (jsonText ""), intPair "pr" 0, textPair "repo" "", textPair "bundle" ""] [pair "contextFiles" noValue, pair "excludedFromReview" noValue], inputWith [textPair "dir" "", pair "staged" noValue, pair "working" yes] noPairsHere]) (map goes [samplePacket, ownPacket, ownPacket, samplePacket, samplePacket, pair "." (pair (indexWith "/tmp/b.md" nil nil sampleDiff) (pair (pair false (pair false (pair true (pair true (pair true true))))) (second plainOptions)))]) := refl
+
+-- A saved packet is read back. A text with one more blank is not our text. Another bundle path is no change, one other line or option is.
+def saved : Packet -> Option Packet := fun (p : Packet) => readPacket (packetText p)
+def lawSaved : Path (Prod (List (Option Packet)) (List Bool)) (pair [saved samplePacket, saved ownPacket, readPacket "{packetText samplePacket} ", readPacket "x", readPacket ""] (map (samePacket samplePacket) [samplePacket, pair "/r" (pair (indexWith "/tmp/c.md" nil nil sampleDiff) plainOptions), pair "/r" (pair (indexWith "/tmp/b.md" nil nil (textReplace "+y" "+w" sampleDiff)) plainOptions), pair "/r" (pair (indexWith "/tmp/b.md" nil nil sampleDiff) ownOptions), pair "/s" (second samplePacket), ownPacket])) (pair [some samplePacket, some ownPacket, none, none, none] [true, true, false, false, false, false]) := refl

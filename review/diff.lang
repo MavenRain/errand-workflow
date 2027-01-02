@@ -1,0 +1,287 @@
+-- diff.lang: what the program itself reads in a diff: hunks, counts, tripwires, public names, and the exact line of a finding. Pure.
+-- Slice 2. The rules are those of ctxcat-review.js, also where they are odd (CONTRACT.md, section 5 and 10).
+import "types.lang"
+
+def DiffText : Type 0 := Text
+def LinesText : Type 0 := Text
+def SymbolName : Type 0 := Text
+def Signature : Type 0 := Text
+
+-- From the first @@ to the second one, with single blanks.
+def HeaderCore : Type 0 := Text
+
+-- The core, then the first new line and the number of new lines.
+def Header : Type 0 := Prod HeaderCore (Prod SourceLine Count)
+
+-- Removed, context, added: the text without its sign.
+def HunkLine : Type 0 := Sum Text (Sum Text Text)
+def removed : Text -> HunkLine := fun (t : Text) => inl t
+def context : Text -> HunkLine := fun (t : Text) => inr (inl t)
+def added : Text -> HunkLine := fun (t : Text) => inr (inr t)
+
+-- The old path of a deleted file, or the new path.
+def Side : Type 0 := Sum FileName FileName
+def goneFile : FileName -> Option Side := fun (n : FileName) => some (inl n)
+def newFile : FileName -> Option Side := fun (n : FileName) => some (inr n)
+def noSide : Option Side := none
+
+-- The file (none = no name was there), the line with the header, the first new line, the lines.
+def Hunk : Type 0 := Prod (Option Side) (Prod HunkHeader (Prod SourceLine (List HunkLine)))
+def hunk : Option Side -> HunkHeader -> SourceLine -> List HunkLine -> Hunk := fun (f : Option Side) (h : HunkHeader) (n : SourceLine) (ls : List HunkLine) => pair f (pair h (pair n ls))
+
+-- A file with its removed and its added lines.
+def FileChange : Type 0 := Prod FileName (Prod (List Text) (List Text))
+
+-- Public names that are gone, and public names with a new form.
+def Deleted : Type 0 := Prod SymbolName (Prod FileName Signature)
+def Changed : Type 0 := Prod SymbolName (Prod FileName (Prod Signature Signature))
+def Symbols : Type 0 := Prod (List Deleted) (List Changed)
+
+-- First and last line of a changed range.
+def Range : Type 0 := Prod SourceLine SourceLine
+def FileRanges : Type 0 := List (Prod FileName (List Range))
+
+-- A finding before its line is known: file, lines as told, where it comes from, snippet.
+def Sought : Type 0 := Prod FileName (Prod LinesText (Prod Origin Snippet))
+def sought : FileName -> LinesText -> Origin -> Snippet -> Sought := fun (f : FileName) (l : LinesText) (o : Origin) (s : Snippet) => pair f (pair l (pair o s))
+
+-- The exact line, or the start of its hunk or range, or the lines as told.
+def Resolved : Type 0 := Sum SourceLine (Sum SourceLine LinesText)
+def pinnedTo : SourceLine -> Resolved := fun (n : SourceLine) => inl n
+def snapped : SourceLine -> Resolved := fun (n : SourceLine) => inr (inl n)
+def asTold : LinesText -> Resolved := fun (t : LinesText) => inr (inr t)
+
+-- A hunk for the search of a line: its file, its core, the text and number of each line that stays.
+def PinHunk : Type 0 := Prod (Option FileName) (Prod (Option HeaderCore) (Prod SourceLine (List Text)))
+def Places : Type 0 := Prod (List PinHunk) FileRanges
+
+-- RULES
+def noTexts : List Text := nil
+def noChange : List FileChange := nil
+def noFindings : List Finding := nil
+def noLost : List (Prod SymbolName (Prod FileName (Prod Signature (Option Signature)))) := nil
+def noDeleted : List Deleted := nil
+def noChanged : List Changed := nil
+def noRanges : List Range := nil
+
+-- Patterns, in the words of the regular expressions of the workflow.
+def asUnit : (A : Type 0) -> Pattern A -> Pattern Unit := fun (A : Type 0) (p : Pattern A) => patMap (fun (_ : A) => unit) p
+def many : Pattern Unit -> Pattern Unit := fun (p : Pattern Unit) => asUnit (List Unit) (zeroOrMore p)
+def some1 : Pattern Unit -> Pattern Unit := fun (p : Pattern Unit) => asUnit (List Unit) (oneOrMore p)
+def maybe1 : Pattern Unit -> Pattern Unit := fun (p : Pattern Unit) => asUnit (Option Unit) (optional p)
+def inRow : List (Pattern Unit) -> Pattern Unit := fun (ps : List (Pattern Unit)) => fold (fun (p rest : Pattern Unit) => skipThen p rest) empty ps
+def anyOf : List (Pattern Unit) -> Pattern Unit := fun (ps : List (Pattern Unit)) => fold (fun (p rest : Pattern Unit) => or p rest) nothing ps
+def anyWord : List Text -> Pattern Unit := fun (ws : List Text) => anyOf (map literal ws)
+def wholeWord : List Text -> Pattern Unit := fun (ws : List Text) => inRow [wordBoundary, anyWord ws, wordBoundary]
+def blanks : Pattern Unit := many blankSign
+def blanks1 : Pattern Unit := some1 blankSign
+def digits : Pattern Unit := some1 digit
+def number : Pattern Int := patMap (fun (t : Text) => option 0 (fun (n : Int) => n) (textToInt t)) (matched digits)
+
+def texts : (A : Type 0) -> (A -> Option Text) -> List A -> List Text := fun (A : Type 0) (f : A -> Option Text) (xs : List A) => bind xs (fun (x : A) => option noTexts (fun (t : Text) => cons t noTexts) (f x))
+def countWhere : (A : Type 0) -> (A -> Bool) -> List A -> Count := fun (A : Type 0) (good : A -> Bool) (xs : List A) => natToInt (listLen (filter good xs))
+def orElse : (A : Type 0) -> List A -> List A -> List A := fun (A : Type 0) (xs ys : List A) => boolIf (intEq (natToInt (listLen xs)) 0) ys xs
+def firstWhere : (A : Type 0) -> (A -> Bool) -> List A -> Option A := fun (A : Type 0) (good : A -> Bool) (xs : List A) => fold (fun (x : A) (rest : Option A) => boolIf (good x) (some x) rest) none xs
+
+-- The first one for each key, in the same order.
+def noKeys : Map Text Int := mapEmpty
+def firstOfEach : (A : Type 0) -> (A -> Text) -> List A -> List A := fun (A : Type 0) (key : A -> Text) (xs : List A) => (fun (places : Map Text Int) => fromEnd A (List A) (fun (at : Int) (x : A) (rest : List A) => boolIf (intEq at (option at (fun (n : Int) => n) (mapLookup places (key x)))) (cons x rest) rest) ((fun (none1 : List A) => none1) nil) xs) (fromEnd A (Map Text Int) (fun (at : Int) (x : A) (m : Map Text Int) => mapInsert m (key x) at) noKeys xs)
+def lawFirstOfEach : Path (List (List Text)) (map (firstOfEach Text (fun (t : Text) => textSlice t 0 1)) [["a1", "b1", "a2", "c1", "b2", "a3"], noTexts]) [["a1", "b1", "c1"], noTexts] := refl
+
+def beforeNew : Pattern Unit := inRow [literal "@@", blanks, literal "-", digits, maybe1 (inRow [literal ",", digits]), blanks, literal "+"]
+def headerPattern : Pattern (Prod Int (Option Int)) := thenSkip (skipThen beforeNew (then number (optional (skipThen (literal ",") number)))) (inRow [blanks, literal "@@"])
+def readHeader : Text -> Option Header := fun (t : Text) => bind (textFind "@@" t) (fun (_ : Nat) => bind (patFind headerPattern t) (fun (f : Found (Prod Int (Option Int))) => some (pair (patReplaceAll (oneOrMore blankSign) (fun (_ : List Unit) => " ") (textSlice t (foundStart f) (foundEnd f))) (pair (first (foundValue f)) (option 1 (fun (n : Int) => n) (second (foundValue f)))))))
+
+def rangePattern : Pattern Range := or (then (thenSkip number (inRow [blanks, literal "-", blanks])) number) (patMap (fun (n : Int) => pair n n) number)
+def rangesIn : Text -> List Range := fun (t : Text) => map (fun (f : Found Range) => foundValue f) (patFindAll rangePattern t)
+
+-- One pass from the first line. In a hunk or not, the file, the old name. Each line can start a hunk or be a line of one.
+def LineState : Type 0 := Prod Bool (Prod (Option Side) (Option FileName))
+def lineState : Bool -> Option Side -> Option FileName -> LineState := fun (open : Bool) (f : Option Side) (old : Option FileName) => pair open (pair f old)
+def HunkStart : Type 0 := Prod (Option Side) (Prod HunkHeader SourceLine)
+def DiffEvent : Type 0 := Sum HunkStart HunkLine
+def Step : Type 0 := Prod LineState (Option DiffEvent)
+def step : LineState -> Option DiffEvent -> Step := fun (s : LineState) (e : Option DiffEvent) => pair s e
+def eventOf : HunkLine -> Option DiffEvent := fun (l : HunkLine) => some (inr l)
+def afterSign : Text -> Nat -> Text := fun (t : Text) (n : Nat) => textSlice t n (textLen t)
+def noName : Option FileName := none
+def nameIn : Text -> Text -> Option FileName := fun (side raw : Text) => (fun (p : Text) => (fun (n : FileName) => boolIf (textEq n "") noName (some n)) (part (textSplit "\t" (boolIf (textStartsWith side p) (afterSign p 2) p)) 0)) (jsTrim (afterSign raw 4))
+def sideOf : Option FileName -> FileName -> Option Side := fun (old : Option FileName) (n : FileName) => boolIf (textEq n "/dev/null") (option (newFile n) goneFile old) (newFile n)
+def nameStep : Text -> LineState -> Step := fun (raw : Text) (s : LineState) => step (boolIf (textStartsWith "--- " raw) (lineState false (first (second s)) (nameIn "a/" raw)) (boolIf (textStartsWith "+++ " raw) (lineState false (option noSide (sideOf (second (second s))) (nameIn "b/" raw)) (second (second s))) s)) none
+def bodyLine : Text -> Option DiffEvent := fun (raw : Text) => (fun (sign rest : Text) => boolIf (textEq sign "\\") none (eventOf (boolIf (textEq sign "-") (removed rest) (boolIf (textEq sign "+") (added rest) (context rest))))) (textSlice raw 0 1) (afterSign raw 1)
+def lineStep : Text -> LineState -> Step := fun (raw : Text) (s : LineState) => boolIf (textStartsWith "diff --git" raw) (step (lineState false noSide none) none) (boolIf (textStartsWith "```" raw) (step (pair false (second s)) none) (option (fun (_ : Unit) => pick Step (first s) (fun (_ : Unit) => step s (bodyLine raw)) (fun (_ : Unit) => nameStep raw s)) (fun (h : Header) (_ : Unit) => step (pair true (second s)) (some (inl (pair (first (second s)) (pair raw (first (second h))))))) (readHeader raw) unit))
+-- The list from its end. So a plain fold can hand a state from the first line to the last, without one level of depth for each line.
+def turned : (A : Type 0) -> List A -> List A := fun (A : Type 0) (xs : List A) => mapFold (fun (_ : Int) (x : A) (rest : List A) => cons x rest) ((fun (ys : List A) => ys) nil) (second (fold (fun (x : A) (s : Prod Int (Map Int A)) => pair (intAdd (first s) 1) (mapInsert (second s) (first s) x)) ((fun (s : Prod Int (Map Int A)) => s) (pair 0 mapEmpty)) xs))
+def Walk : Type 0 := Prod LineState (List DiffEvent)
+def walk : LineState -> List DiffEvent -> Walk := fun (s : LineState) (es : List DiffEvent) => pair s es
+def eventsIn : DiffText -> List DiffEvent := fun (t : DiffText) => turned DiffEvent (second (fold (fun (raw : Text) (w : Walk) => (fun (r : Step) => walk (first r) (option (second w) (fun (e : DiffEvent) => cons e (second w)) (second r))) (lineStep raw (first w))) (walk (lineState false noSide none) nil) (turned Text (textSplit "\n" t))))
+def lawTurned : Path (List (List Text)) (map (turned Text) [["a", "b", "c"], ["a"], noTexts]) [["c", "b", "a"], ["a"], noTexts] := refl
+def Grouped : Type 0 := Prod (List HunkLine) (List Hunk)
+def grouped : List HunkLine -> List Hunk -> Grouped := fun (ls : List HunkLine) (hs : List Hunk) => pair ls hs
+def hunksIn : DiffText -> List Hunk := fun (t : DiffText) => second (fold (fun (e : DiffEvent) (g : Grouped) => either (fun (h : HunkStart) => grouped nil (cons (hunk (first h) (first (second h)) (second (second h)) (first g)) (second g))) (fun (l : HunkLine) => grouped (cons l (first g)) (second g)) e) (grouped nil nil) (eventsIn t))
+
+def noText1 : Option Text := none
+def removedText : HunkLine -> Option Text := fun (l : HunkLine) => either (fun (t : Text) => some t) (fun (_ : Sum Text Text) => noText1) l
+def keptText : HunkLine -> Option Text := fun (l : HunkLine) => either (fun (_ : Text) => noText1) (fun (k : Sum Text Text) => either (fun (t : Text) => some t) (fun (t : Text) => some t) k) l
+def addedText : HunkLine -> Option Text := fun (l : HunkLine) => either (fun (_ : Text) => noText1) (fun (k : Sum Text Text) => either (fun (_ : Text) => noText1) (fun (t : Text) => some t) k) l
+def linesOf : Hunk -> List HunkLine := fun (h : Hunk) => second (second (second h))
+def headerOf : Hunk -> HunkHeader := fun (h : Hunk) => first (second h)
+def startAt : Hunk -> SourceLine := fun (h : Hunk) => first (second (second h))
+def removedIn : Hunk -> List Text := fun (h : Hunk) => texts HunkLine removedText (linesOf h)
+def keptIn : Hunk -> List Text := fun (h : Hunk) => texts HunkLine keptText (linesOf h)
+def addedIn : Hunk -> List Text := fun (h : Hunk) => texts HunkLine addedText (linesOf h)
+def nameOf : Hunk -> Option FileName := fun (h : Hunk) => map (fun (s : Side) => either (fun (n : FileName) => n) (fun (n : FileName) => n) s) (first h)
+
+-- A hunk without a name, or without a removed or added line, makes no file.
+def fileChange : FileName -> List Text -> List Text -> FileChange := fun (f : FileName) (gone new : List Text) => pair f (pair gone new)
+def changeOf : Hunk -> Option FileChange := fun (h : Hunk) => bind (nameOf h) (fun (f : FileName) => (fun (gone new : List Text) => boolIf (intEq (natToInt (listLen (listAppend gone new))) 0) none (some (fileChange f gone new))) (removedIn h) (addedIn h))
+def ChangeMap : Type 0 := Map Text FileChange
+def noChanges : ChangeMap := mapEmpty
+def joined : FileChange -> ChangeMap -> ChangeMap := fun (c : FileChange) (m : ChangeMap) => mapInsert m (first c) (option c (fun (late : FileChange) => fileChange (first c) (listAppend (first (second c)) (first (second late))) (listAppend (second (second c)) (second (second late)))) (mapLookup m (first c)))
+def changesIn : List Hunk -> List FileChange := fun (hs : List Hunk) => (fun (cs : List FileChange) => (fun (m : ChangeMap) => map (fun (c : FileChange) => option c (fun (whole : FileChange) => whole) (mapLookup m (first c))) (firstOfEach FileChange (fun (c : FileChange) => first c) cs)) (fold joined noChanges cs)) (bind hs (fun (h : Hunk) => option noChange (fun (c : FileChange) => cons c noChange) (changeOf h)))
+
+-- Added, removed. More than 2 times as many removed lines, or more than 100.
+def heavy : Count -> Count -> Bool := fun (new gone : Count) => boolOr (intLt (intMul 2 new) gone) (intLt 100 gone)
+
+def slashOrStart : Pattern Unit := or textStart (literal "/")
+def testPaths : Pattern Unit := anyOf [inRow [slashOrStart, literal "test", maybe1 (literal "s"), literal "/"], inRow [literal "_test", maybe1 (literal "s"), literal ".", anyWord ["rs", "ml"], textEnd], inRow [slashOrStart, literal "t_", many (anyCharExcept (literal "/")), literal ".ml", textEnd], inRow [literal ".test.", oneOf "jt", literal "s", textEnd]]
+def testPath : FileName -> Bool := fun (f : FileName) => patContains testPaths f
+def testLines : Pattern Unit := anyOf [inRow [literal "#[", many (anyOf [wordChar, literal ":", blankSign]), literal "test"], inRow [literal "fn", blanks1, literal "test_"], anyWord ["let%test", "%expect_test", "Alcotest.", "OUnit"]]
+-- Each form above has the word test or OUnit in it, and each delay form below one of its six words. The slow pattern runs only on a line with such a word.
+def hasText : Text -> Text -> Bool := fun (t what : Text) => option false (fun (_ : Nat) => true) (textFind what t)
+def looksFor : List Text -> Pattern Unit -> Text -> Bool := fun (ws : List Text) (p : Pattern Unit) (t : Text) => pick Bool (fold (fun (w : Text) (rest : Bool) => boolOr (hasText t w) rest) false ws) (fun (_ : Unit) => patContains p t) (fun (_ : Unit) => false)
+def testLine : Text -> Bool := looksFor ["test", "OUnit"] testLines
+def delayLines : Pattern Unit := or (wholeWord ["sleep", "sleep_until", "interval", "tick", "delay_for", "delay_until", "backoff"]) (anyWord ["Duration::from_secs", "Duration::from_millis"])
+def delayLine : Text -> Bool := looksFor ["sleep", "interval", "tick", "delay_", "backoff", "Duration::from_"] delayLines
+def loopLines : Pattern Unit := wholeWord ["loop", "while", "for"]
+def loopLine : Text -> Bool := fun (t : Text) => patContains loopLines t
+
+-- A tripwire before it has its number.
+def Wire : Type 0 := Prod (Prod FileName SourceLine) (Prod Severity (Prod Title (Prod Detail Snippet)))
+def wireOf : FileName -> SourceLine -> Severity -> Title -> Detail -> Snippet -> Wire := fun (f : FileName) (n : SourceLine) (s : Severity) (t : Title) (d : Detail) (x : Snippet) => pair (pair f n) (pair s (pair t (pair d x)))
+def noWires : List Wire := nil
+def TestCount : Type 0 := Prod FileName (Prod Count Count)
+def testCount : FileChange -> TestCount := fun (c : FileChange) => (fun (isTest : Text -> Bool) => pair (first c) (pair (countWhere Text isTest (first (second c))) (countWhere Text isTest (second (second c))))) ((fun (all : Bool) (l : Text) => pick Bool all (fun (_ : Unit) => true) (fun (_ : Unit) => testLine l)) (testPath (first c)))
+def total : (TestCount -> Count) -> List TestCount -> Count := fun (f : TestCount -> Count) (cs : List TestCount) => fold (fun (c : TestCount) (n : Count) => intAdd (f c) n) 0 cs
+def testWire : List TestCount -> List Wire := fun (cs : List TestCount) => (fun (gone new : Count) (fs : List FileName) => boolIf (boolAnd (intLe 3 gone) (intEq new 0)) (cons (wireOf (part fs 0) 1 medium "Tests deleted with no replacement ({intToText gone} test line(s) removed, 0 added)" "Deterministic tripwire (JS line count, no model): this diff removes {intToText gone} test-flavored line(s) across {textJoin ", " fs} and adds none anywhere in the diff. Deleted coverage must be named and either justified or replaced." "(count-based tripwire; see the deleted test hunks in the diff)") noWires) noWires) (total (fun (c : TestCount) => first (second c)) cs) (total (fun (c : TestCount) => second (second c)) cs) (map (fun (c : TestCount) => first c) (filter (fun (c : TestCount) => intLt 0 (first (second c))) cs))
+def delayWire : Hunk -> Option Wire := fun (h : Hunk) => (fun (gone : List Text) => bind (listGet gone 0) (fun (_ : Text) => (fun (kept : List Text) => boolIf (boolAnd (intLt 0 (countWhere Text loopLine kept)) (intEq 0 (countWhere Text delayLine kept))) (some (wireOf (option "unknown" (fun (f : FileName) => f) (nameOf h)) (startAt h) high "Delay/backoff removed from a retained loop (busy-spin risk)" "Deterministic tripwire: hunk {jsTrim (headerOf h)} deletes a sleep/interval/backoff line while a surrounding loop survives, and no replacement delay appears in the retained side of the hunk. If the loop now spins without pacing, that is a busy-spin; if a replacement pacing mechanism exists elsewhere, name it." (textJoin "\n" (map (fun (l : Text) => "- {l}") (firstOnes Text 3 gone))))) none) (keptIn h))) (filter delayLine (removedIn h))
+def wiresIn : List Hunk -> List Wire := fun (hs : List Hunk) => listAppend (testWire (map testCount (changesIn hs))) (firstOnes Wire 5 (bind hs (fun (h : Hunk) => option noWires (fun (w : Wire) => cons w noWires) (delayWire h))))
+def tripwiresIn : List Hunk -> List Finding := fun (hs : List Hunk) => fold (fun (w : Wire) (next : FindingId -> List Finding) (n : FindingId) => cons (pair n (pair tripwire (pair (pair (first (first w)) (reported (second (first w)) none)) (pair (first (second w)) (pair (first (second (second w))) (pair (first (second (second (second w)))) (pair (second (second (second (second w)))) none))))))) (next (intAdd n 1))) (fun (_ : FindingId) => noFindings) (wiresIn hs) 0
+
+def pubItem : Pattern Text := skipThen (inRow [blanks, literal "pub", maybe1 (inRow [literal "(", many (anyCharExcept (literal ")")), literal ")"]), blanks1, maybe1 (inRow [literal "async", blanks1]), maybe1 (inRow [literal "unsafe", blanks1]), anyWord ["fn", "struct", "enum", "trait", "type", "const", "static", "mod"], blanks1]) (matched (inRow [or letter (literal "_"), many wordChar]))
+def valItem : Pattern Text := skipThen (inRow [blanks, literal "val", blanks1]) (matched (inRow [or (inRange "a" "z") (literal "_"), many (or wordChar (literal "'"))]))
+def itemIn : Pattern Text -> Text -> Option SymbolName := fun (p : Pattern Text) (l : Text) => bind (patMatchPrefix p l) (fun (f : Found Text) => some (foundValue f))
+def symbolOf : Bool -> Text -> Option SymbolName := fun (isMli : Bool) (l : Text) => option (boolIf isMli (itemIn valItem l) noText1) (fun (n : SymbolName) => some n) (itemIn pubItem l)
+
+-- A removed public name with the first added item that has this word.
+def Lost : Type 0 := Prod SymbolName (Prod FileName (Prod Signature (Option Signature)))
+def lostIn : FileChange -> List Lost := fun (c : FileChange) => (fun (isMli : Bool) => (fun (items : List Text) => bind (first (second c)) (fun (l : Text) => option noLost (fun (n : SymbolName) => cons (pair n (pair (first c) (pair (jsTrim l) (map jsTrim (firstWhere Text (looksFor [n] (inRow [wordBoundary, literal n, wordBoundary])) items))))) noLost) (symbolOf isMli l))) (filter (fun (l : Text) => option false (fun (_ : SymbolName) => true) (symbolOf isMli l)) (second (second c)))) (textEndsWith ".mli" (first c))
+def symbolsIn : List FileChange -> Symbols := fun (cs : List FileChange) => (fun (ls : List Lost) => pair (firstOfEach Deleted (fun (d : Deleted) => first d) (bind ls (fun (l : Lost) => option (cons (pair (first l) (pair (first (second l)) (first (second (second l))))) noDeleted) (fun (_ : Signature) => noDeleted) (second (second (second l)))))) (firstOfEach Changed (fun (c : Changed) => first c) (bind ls (fun (l : Lost) => option noChanged (fun (new : Signature) => boolIf (textEq new (first (second (second l)))) noChanged (cons (pair (first l) (pair (first (second l)) (pair (first (second (second l))) new))) noChanged)) (second (second (second l))))))) (bind cs lostIn)
+
+def tailOf : FileName -> Text := fun (f : FileName) => orEmpty (fold (fun (p : Text) (rest : Option Text) => option (some p) (fun (t : Text) => some t) rest) noText1 (textSplit "/" f))
+def filesMatch : FileName -> FileName -> Bool := fun (a b : FileName) => boolAnd (boolNot (boolOr (textEq a "") (textEq b ""))) (boolOr (boolOr (textEndsWith a b) (textEndsWith b a)) (textEq (tailOf a) (tailOf b)))
+
+-- The side of a deleted file is /dev/null here.
+def placeIn : Hunk -> PinHunk := fun (h : Hunk) => pair (map (fun (s : Side) => either (fun (_ : FileName) => "/dev/null") (fun (n : FileName) => n) s) (first h)) (pair (map (fun (r : Header) => first r) (readHeader (headerOf h))) (pair (startAt h) (map jsTrim (keptIn h))))
+def placesFrom : List Hunk -> FileRanges -> Places := fun (hs : List Hunk) (r : FileRanges) => pair (map placeIn hs) r
+def placesOf : DiffText -> FileRanges -> Places := fun (t : DiffText) => placesFrom (hunksIn t)
+
+-- The length as JavaScript counts it: a sign above U+FFFF is two.
+def jsLength : Text -> Count := fun (t : Text) => intAdd (natToInt (textLen t)) (natToInt (patCount (inRange "𐀀" "􏿿") t))
+def snippetLines : Snippet -> List Text := fun (s : Snippet) => filter (fun (l : Text) => boolNot (boolOr (textEq l "") (boolOr (textEq l "...") (textEq l "…")))) (map jsTrim (textSplit "\n" s))
+def longest : List Text -> Text := fun (ls : List Text) => fold (fun (l best : Text) => boolIf (intLe (jsLength best) (jsLength l)) l best) "" ls
+
+-- From one line down: how many of the snippet lines from number k on follow, each in the 5 rows after the last hit.
+def Follows : Type 0 := Int -> Int -> Count
+def followStep : List Text -> Text -> Follows -> Follows := fun (want : List Text) (l : Text) (next : Follows) (k left : Int) => option 0 (fun (w : Text) => option 0 (fun (_ : Unit) => (fun (hit : Bool) => pick Count hit (fun (_ : Unit) => intAdd 1 (next (intAdd k 1) 5)) (fun (_ : Unit) => next k (intSub left 1))) (textEq w l)) (whenTrue (intLt 0 left))) (bind (intToNat k) (listGet want))
+
+-- Score and line of a place.
+def Best : Type 0 := Prod Count SourceLine
+def ScanState : Type 0 := Prod Follows (Prod Count (Option Best))
+def scanState : Follows -> Count -> Option Best -> ScanState := fun (f : Follows) (n : Count) (b : Option Best) => pair f (pair n b)
+def better : Option Best -> Option Best -> Option Best := fun (early late : Option Best) => option late (fun (e : Best) => option early (fun (l : Best) => boolIf (intLe (first l) (first e)) early late) late) early
+def scanStep : List Text -> Text -> SourceLine -> Text -> ScanState -> ScanState := fun (want : List Text) (firstLine : Text) (afterLast : SourceLine) (l : Text) (s : ScanState) => (fun (size : Count) => scanState (followStep want l (first s)) size (better (bind (whenTrue (textEq l firstLine)) (fun (_ : Unit) => some (pair (intAdd 1 (first s 1 5)) (intSub afterLast size)))) (second (second s)))) (intAdd (first (second s)) 1)
+def startOfPin : PinHunk -> SourceLine := fun (h : PinHunk) => first (second (second h))
+def linesOfPin : PinHunk -> List Text := fun (h : PinHunk) => second (second (second h))
+def bestIn : List Text -> Text -> PinHunk -> Option Best := fun (want : List Text) (firstLine : Text) (h : PinHunk) => second (second (fold (scanStep want firstLine (intAdd (startOfPin h) (natToInt (listLen (linesOfPin h))))) (scanState (fun (_ _ : Int) => 0) 0 none) (linesOfPin h)))
+def bestOf : List Text -> Text -> List PinHunk -> Option SourceLine := fun (want : List Text) (firstLine : Text) (hs : List PinHunk) => map (fun (b : Best) => second b) (fold (fun (h : PinHunk) (rest : Option Best) => better (bestIn want firstLine h) rest) none hs)
+
+def sameCore : Option HeaderCore -> PinHunk -> Bool := fun (core : Option HeaderCore) (h : PinHunk) => option false (fun (c : HeaderCore) => option false (textEq c) (first (second h))) core
+def searched : List PinHunk -> FileName -> Option HeaderCore -> List PinHunk := fun (hs : List PinHunk) (f : FileName) (core : Option HeaderCore) => (fun (here : List PinHunk) => orElse PinHunk (filter (sameCore core) here) here) (orElse PinHunk (filter (fun (h : PinHunk) => option false (fun (n : FileName) => filesMatch n f) (first h)) hs) hs)
+
+-- The best place of the first line, else the first place of the longest line with 6 signs or more.
+def exactLine : List PinHunk -> List Text -> Option SourceLine := fun (hs : List PinHunk) (want : List Text) => bind (listGet want 0) (fun (firstLine : Text) => option (fun (_ : Unit) => (fun (l : Text) => bind (whenTrue (intLe 6 (jsLength l))) (fun (_ : Unit) => bestOf noTexts l hs)) (longest want)) (fun (n : SourceLine) (_ : Unit) => some n) (bestOf want firstLine hs) unit)
+
+def toldStart : LinesText -> SourceLine := fun (t : LinesText) => option 0 (fun (f : Found Int) => foundValue f) (patMatchPrefix (skipThen (maybe1 (literal "+")) number) t)
+def spanOf : Header -> Range := fun (h : Header) => pair (first (second h)) (intSub (intAdd (first (second h)) (second (second h))) 1)
+def inside : SourceLine -> Range -> Bool := fun (n : SourceLine) (r : Range) => boolAnd (intLe (first r) n) (intLe n (second r))
+def rangesFor : FileRanges -> FileName -> List Range := fun (rs : FileRanges) (f : FileName) => option noRanges (fun (p : Prod FileName (List Range)) => second p) (firstWhere (Prod FileName (List Range)) (fun (p : Prod FileName (List Range)) => textEq f (first p)) rs)
+def nearest : LinesText -> Option Range -> List Range -> Resolved := fun (told : LinesText) (span1 : Option Range) (rs : List Range) => (fun (n : SourceLine) => option (asTold told) (fun (r : Range) => boolIf (boolOr (boolOr (option false (inside n) span1) (intLt 0 (countWhere Range (inside n) rs))) (intEq n (first r))) (asTold told) (snapped (first r))) (option (listGet rs 0) (fun (r : Range) => some r) span1)) (toldStart told)
+def resolve : Places -> Sought -> Resolved := fun (ps : Places) (s : Sought) => (fun (told : LinesText) => either (fun (header : HunkHeader) => (fun (h : Option Header) => option (nearest told (map spanOf h) (rangesFor (second ps) (first s))) pinnedTo (exactLine (searched (first ps) (first s) (map (fun (r : Header) => first r) h)) (snippetLines (second (second (second s)))))) (readHeader header)) (fun (_ : Sum Unit Unit) => asTold told) (first (second (second s)))) (first (second s))
+-- END OF RULES
+
+def readDiff : DiffText -> Prod (List Hunk) (List Finding) := fun (t : DiffText) => (fun (hs : List Hunk) => pair hs (tripwiresIn hs)) (hunksIn t)
+def sizeOfList : List Text -> Count := fun (ls : List Text) => natToInt (listLen ls)
+def FileCount : Type 0 := Prod FileName (Prod Count Count)
+def fileCounts : List FileChange -> List FileCount := fun (cs : List FileChange) => map (fun (c : FileChange) => (fun (k : FileCount) => k) (pair (first c) (pair (sizeOfList (first (second c))) (sizeOfList (second (second c)))))) cs
+
+-- LAWS
+-- The search for a header has no start mark, needs both @@, and takes the first good place.
+def lawHeader : Path (List (Option Header)) (map readHeader ["@@ -1,2 +3,4 @@ x", "+const H = '@@ -1 +3 @@'", "@@@ -1 +2 @@@", "@@-1\t+2@@", "@@ -1,2 +3, @@", "@@ -a +1 @@", "@@ x @@ -5 +6,0 @@", "@@ -1 +2"]) [some (pair "@@ -1,2 +3,4 @@" (pair 3 4)), some (pair "@@ -1 +3 @@" (pair 3 1)), some (pair "@@ -1 +2 @@" (pair 2 1)), some (pair "@@-1 +2@@" (pair 2 1)), none, none, some (pair "@@ -5 +6,0 @@" (pair 6 0)), none] := refl
+
+def lawRanges : Path (List (List Range)) (map rangesIn ["205-237, 239", "3 - 5", "", "x7y", "1-2-3", "4--6"]) [[pair 205 237, pair 239 239], [pair 3 5], nil, [pair 7 7], [pair 1 2, pair 3 3], [pair 4 4, pair 6 6]] := refl
+
+def delayText : HunkHeader -> Detail := fun (h : HunkHeader) => "Deterministic tripwire: hunk {h} deletes a sleep/interval/backoff line while a surrounding loop survives, and no replacement delay appears in the retained side of the hunk. If the loop now spins without pacing, that is a busy-spin; if a replacement pacing mechanism exists elsewhere, name it."
+def wire : FindingId -> FileName -> SourceLine -> Severity -> Title -> Detail -> Snippet -> Finding := fun (n : FindingId) (f : FileName) (l : SourceLine) (s : Severity) (t : Title) (d : Detail) (x : Snippet) => pair n (pair tripwire (pair (pair f (reported l none)) (pair s (pair t (pair d (pair x none))))))
+
+-- A test folder with a blank removed line, a deleted file that keeps its old path, a line with a backslash, a code line
+-- that starts a false hunk, an empty line, and a fence that ends the hunk.
+def mixed : DiffText := textJoin "\n" ["diff --git a/tests/a.rs b/tests/a.rs", "--- a/tests/a.rs", "+++ b/tests/a.rs", "@@ -1,4 +1,1 @@ fn x", "-#[test]", "-", "-fn a() \{}", " }", "diff --git a/old.rs b/old.rs", "deleted file mode 100644", "--- a/old.rs", "+++ /dev/null", "@@ -1,2 +0,0 @@", "-pub fn gone() \{}", "-x", "diff --git a/src/t.rs b/src/t.rs", "--- a/src/t.rs", "+++ b/src/t.rs\t", "@@ -5,3 +5,2 @@", " loop \{", "-  sleep(1);", "\\ No newline at end of file", "+const H = '@@ -1,2 +3,4 @@'", "-  tick();", " for x in y \{", "", "```", "-sleep"]
+def lawDiff : Path (Prod (List Hunk) (List Finding)) (readDiff mixed) (pair [hunk (newFile "tests/a.rs") "@@ -1,4 +1,1 @@ fn x" 1 [removed "#[test]", removed "", removed "fn a() \{}", context "}"], hunk (goneFile "old.rs") "@@ -1,2 +0,0 @@" 0 [removed "pub fn gone() \{}", removed "x"], hunk (newFile "src/t.rs") "@@ -5,3 +5,2 @@" 5 [context "loop \{", removed "  sleep(1);"], hunk (newFile "src/t.rs") "+const H = '@@ -1,2 +3,4 @@'" 3 [removed "  tick();", context "for x in y \{", context ""]] [wire 0 "tests/a.rs" 1 medium "Tests deleted with no replacement (3 test line(s) removed, 0 added)" "Deterministic tripwire (JS line count, no model): this diff removes 3 test-flavored line(s) across tests/a.rs and adds none anywhere in the diff. Deleted coverage must be named and either justified or replaced." "(count-based tripwire; see the deleted test hunks in the diff)", wire 1 "src/t.rs" 5 high "Delay/backoff removed from a retained loop (busy-spin risk)" (delayText "@@ -5,3 +5,2 @@") "-   sleep(1);", wire 2 "src/t.rs" 3 high "Delay/backoff removed from a retained loop (busy-spin risk)" (delayText "+const H = '@@ -1,2 +3,4 @@'") "-   tick();"]) := refl
+
+-- Files in the order of their first changed line. Two hunks of one file count together. The line of a false header does not count.
+def lawCounts : Path (List (List FileCount)) (map (fun (t : DiffText) => fileCounts (changesIn (hunksIn t))) [mixed, "+++ b/a\n@@ -1 +1 @@\n x\n+++ b/b\n@@ -1 +1 @@\n-x\n+y\n@@ -9 +9 @@\n+z", "@@ -1 +1 @@\n-x"]) [[pair "tests/a.rs" (pair 3 0), pair "old.rs" (pair 2 0), pair "src/t.rs" (pair 2 0)], [pair "a" (pair 1 3)], nil] := refl
+def lawHeavy : Path (List Bool) (map (fun (p : Prod Count Count) => heavy (first p) (second p)) [pair 0 0, pair 1 2, pair 1 3, pair 0 1, pair 60 100, pair 60 101]) [false, false, true, true, false, true] := refl
+
+def lawTests : Path (Prod (List Bool) (List Bool)) (pair (map testPath ["test/a", "x/tests/b.py", "a_test.rs", "a_tests.rs", "a_test.ml", "a_tests.ml", "x.test.js", "x.test.ts", "x/t_a.ml", "t_.ml", "test_api.py", "x_test.go", "tests.rs", "x_test.mli", "a.test.tsx", "a.spec.ts", "at_a.ml", "mytest/a", "x/t_a/b.ml", "Test/a"]) (map testLine ["#[test]", "#[tokio::test]", "#[rstest]", "x #[ a\ttest_case(1)]", "pub fn  test_a()", "let%test \"a\"", "[%expect_test]", "Alcotest.run", "OUnit2", "def test_x():", "#[cfg(test)]", "#[a, test]", "fn testing()", "fntest_", "Alcotest", "ounit"])) (pair [true, true, true, true, true, true, true, true, true, true, false, false, false, false, false, false, false, false, false, false] [true, true, true, true, true, true, true, true, true, false, false, false, false, false, false, false]) := refl
+
+def lawDelays : Path (Prod (List Bool) (List Bool)) (pair (map delayLine ["sleep(1)", "a.tick()", "Duration::from_secs_f32(1.)", "Duration::from_millis(5)", "x-backoff", "delay_until()", "interval", "ticktick tick", "sleep_ms()", "backoff_ms", "Interval", "asleep", "ticktick", "Duration::from_nanos"]) (map loopLine ["impl A for B", "while x", "'a: loop \{", "// for", "format", "For", "while_some", "loops"])) (pair [true, true, true, true, true, true, true, true, false, false, false, false, false, false] [true, true, true, true, false, false, false, false]) := refl
+
+def Seen : Type 0 := Prod FileName (Prod Lines Snippet)
+def seenIn : DiffText -> List Seen := fun (t : DiffText) => map (fun (f : Finding) => (fun (s : Seen) => s) (pair (first (first (second (second f)))) (pair (second (first (second (second f)))) (first (second (second (wordsOf f))))))) (tripwiresIn (hunksIn t))
+def theseLines : List Text -> List Text := fun (ls : List Text) => ls
+def sixHunks : DiffText := textJoin "\n" (cons "+++ b/x.rs" (bind [1, 2, 3, 4, 5, 6] (fun (n : Int) => theseLines ["@@ -{intToText n} +{intToText n} @@", " loop", "-sleep"])))
+
+-- At most 5 delays. One added blank line in a test file stops the tripwire for tests, 2 lines are too few, and the first file
+-- with a removed test line gives its name. A delay that stays is no hit. No name: `unknown`. 3 removed lines in the snippet.
+def lawTripwires : Path (List (List Seen)) (map seenIn [sixHunks, "+++ b/tests/a\n@@ -1 +1 @@\n-a\n-b\n-c\n+", "+++ b/tests/a\n@@ -1 +1 @@\n-a\n-b", "+++ b/o.rs\n@@ -1 +1 @@\n-x\ndiff --git\n+++ b/b_test.rs\n@@ -1 +1 @@\n-x\ndiff --git\n+++ b/c_tests.ml\n@@ -1 +1 @@\n-x\n-y", "@@ -1 +1 @@\n-sleep\n+for\n+backoff", "@@ -1 +7 @@\n-tick\n-tick\n-tick\n-tick\n+while", "+++ b/o.rs\n@@ -1 +1 @@\n-sleep\n+x", "+++ b/tests/a\n@@ -1 +1 @@\n-a\n-b\n-c\n-d"]) [map (fun (n : Int) => (fun (s : Seen) => s) (pair "x.rs" (pair (reported n none) "- sleep"))) [1, 2, 3, 4, 5], nil, nil, [pair "b_test.rs" (pair (reported 1 none) "(count-based tripwire; see the deleted test hunks in the diff)")], nil, [pair "unknown" (pair (reported 7 none) "- tick\n- tick\n- tick")], nil, [pair "tests/a" (pair (reported 1 none) "(count-based tripwire; see the deleted test hunks in the diff)")]] := refl
+
+-- Odd names: `fn` from `const fn`, `mut` from `static mut`; `extern` and a digit give none; a line that only uses a name is its new form;
+-- a name with ' at its end is always deleted; `new` is in both lists; the first hit for a name wins.
+def symbolDiff : DiffText := textJoin "\n" ["+++ b/a.rs", "@@ -1 +1 @@", "-pub fn gone(x: u8) \{}", "-    pub(crate) async unsafe fn kept() \{", "-pub struct Foo;", "-pub const fn width() \{}", "-pub fn same() \{}", "-pub extern \"C\" fn ffi() \{}", "-pub static mut X: u8 = 1;", "-pub fn dup() \{}", "-pub enum 9x", "-fn private() \{}", "-pub(crate fn open() \{}", "-val notMli : int", "-pub type new = u8;", "+pub(super) fn kept() \{", "+pub fn make() -> Foo \{", "+  pub fn same() \{}", "+// dup", "diff --git", "+++ b/b.mli", "@@ -1 +1 @@", "-val add : int", "-val x' : int", "-val Up : int", "-pub fn gone() \{}", "+val add : int -> int", "+val x' : bool", "diff --git", "+++ b/c.rs", "@@ -1 +1 @@", "-pub type new = u8;", "+pub type new = u16;"]
+def lawSymbols : Path Symbols (symbolsIn (changesIn (hunksIn symbolDiff))) (pair [pair "gone" (pair "a.rs" "pub fn gone(x: u8) \{}"), pair "mut" (pair "a.rs" "pub static mut X: u8 = 1;"), pair "dup" (pair "a.rs" "pub fn dup() \{}"), pair "new" (pair "a.rs" "pub type new = u8;"), pair "x'" (pair "b.mli" "val x' : int")] [pair "kept" (pair "a.rs" (pair "pub(crate) async unsafe fn kept() \{" "pub(super) fn kept() \{")), pair "Foo" (pair "a.rs" (pair "pub struct Foo;" "pub fn make() -> Foo \{")), pair "fn" (pair "a.rs" (pair "pub const fn width() \{}" "pub(super) fn kept() \{")), pair "add" (pair "b.mli" (pair "val add : int" "val add : int -> int")), pair "new" (pair "c.rs" (pair "pub type new = u8;" "pub type new = u16;"))]) := refl
+
+def lawMatch : Path (List Bool) (map (fun (p : Prod FileName FileName) => filesMatch (first p) (second p)) [pair "a.rs" "a.rs", pair "a/mod.rs" "b/mod.rs", pair "mod.rs" "src/foo_mod.rs", pair "src/x.rs" "x.rs", pair "" "a.rs", pair "a.rs" "", pair "a.rs" "b.rs"]) [true, true, true, true, false, false, false] := refl
+
+def pinDiff : DiffText := textJoin "\n" ["diff --git a/a/mod.rs b/a/mod.rs", "--- a/a/mod.rs", "+++ b/a/mod.rs", "@@ -1,3 +1,4 @@", " one", "+init();", " two", "diff --git a/b/mod.rs b/b/mod.rs", "--- a/b/mod.rs", "+++ b/b/mod.rs", "@@ -1,3 +1,4 @@", " zero", " one", "+init();", "+#[test]", "+fn a() \{", "+#[test]", "+", "+fn b() \{ long name", "+#[test]", "+", "+fn c() \{", "+fn d() \{", "+😀abcd", "-only removed", "@@ -50,2 +60,2 @@", " tail", "+end", "diff --git a/f.rs b/f.rs", "--- a/f.rs", "+++ b/f.rs", "@@ -1,4 +1,4 @@", " a1", "+const H = '@@ -1,2 +30,4 @@'", " after", "diff --git a/old.rs b/old.rs", "--- a/old.rs", "+++ /dev/null", "@@ -1 +0,0 @@", "-was here"]
+def core1 : Origin := finderAt "@@ -1,3 +1,4 @@ fn x"
+def core50 : Origin := finderAt "@@ -50,2 +60,2 @@"
+def bare : Origin := finderAt ""
+
+-- Each match resets the five-row search. A sixth row is too far, and extra rows never add to a completed score.
+def lawFollowWindow : Path (List (Option Best)) (map (fun (ls : List Text) => bestIn ["a", "b", "c"] "a" (pair noName (pair none (pair 7 ls)))) [["a", "b", "x", "x", "x", "x", "c", "tail"], ["a", "b", "x", "x", "x", "x", "x", "c", "tail"], ["a", "b", "c", "a", "b", "c"]]) [some (pair 3 7), some (pair 2 7), some (pair 3 7)] := refl
+
+-- The first anchor has no following match in five rows. The next one matches all 25 lines.
+def pinTail : List Text := fold (fun (ls : List Text) => cons "body" ls) noTexts 24
+def fullPin : PinHunk := pair (some "full.rs") (pair none (pair 10 (listAppend ["anchor", "a", "b", "c", "d", "e", "anchor"] pinTail)))
+def lawFullSnippet : Path (Prod (Option SourceLine) (Option SourceLine)) (pair (exactLine [fullPin] (cons "anchor" pinTail)) (exactLine [fullPin] (cons "absent" pinTail))) (pair (some 16) none) := refl
+
+def pinPlaces : Places := placesOf pinDiff [pair "b/mod.rs" [pair 10 20, pair 30 40], pair "a/mod.rs" [pair 1 4]]
+
+-- In order: the line of another file with the same numbers; the first of two equal places; the next line in row 5 counts; in row 6 not,
+-- so a later place is better; the longest line; 6 signs as JavaScript counts them; too short,
+-- so the start of the hunk; the same without a header, so the first range; a line in the hunk and a line in a range stay; no range;
+-- the sweep stays; a header in a code line: once not found, once a wrong number; a deleted file: all hunks; a removed line is not found;
+-- a line with its sign is not found; a tripwire stays; the first line of the second range stays; a line before all ranges;
+-- the start of an empty hunk stays; a longest line with 5 signs is too short.
+def lawResolve : Path (List Resolved) (map (resolve pinPlaces) [sought "b/mod.rs" "3" core1 "init();", sought "b/mod.rs" "9" core1 "#[test]\n...\n\n fn b() \{ long name", sought "b/mod.rs" "9" core1 "#[test]\nfn c() \{", sought "b/mod.rs" "9" core1 "#[test]\n...\n\n fn d() \{", sought "b/mod.rs" "9" bare "new words\nfn b() \{ long name", sought "b/mod.rs" "9" bare "nope\n😀abcd", sought "b/mod.rs" "300" core50 "nope\nend", sought "b/mod.rs" "300" bare "nope\nend", sought "b/mod.rs" "61" core50 "nope", sought "b/mod.rs" "32-50" bare "nope", sought "none.rs" "x" bare "nope", sought "b/mod.rs" "300" sweep "init();", sought "f.rs" "3" (finderAt "@@ -1,4 +1,4 @@") "after", sought "f.rs" "3" bare "after", sought "old.rs" "1" bare "tail", sought "old.rs" "1" (finderAt "@@ -1 +0,0 @@") "was here", sought "b/mod.rs" "2" core1 "+init();", sought "b/mod.rs" "2" core1 "", sought "b/mod.rs" "1" tripwire "init();", sought "b/mod.rs" "30" bare "nope", sought "b/mod.rs" "5" bare "nope", sought "old.rs" "0" (finderAt "@@ -1 +0,0 @@") "nope", sought "f.rs" "3" bare "nope\nafter"]) [pinnedTo 2, pinnedTo 4, pinnedTo 6, pinnedTo 9, pinnedTo 8, pinnedTo 13, snapped 60, snapped 10, asTold "61", asTold "32-50", asTold "x", asTold "300", asTold "3", pinnedTo 30, pinnedTo 60, snapped 0, asTold "2", asTold "2", asTold "1", asTold "30", snapped 10, asTold "0", asTold "3"] := refl

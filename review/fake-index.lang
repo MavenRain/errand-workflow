@@ -1,0 +1,15 @@
+-- fake-index.lang: the index program of snapshot-test.lang. It reads no repository and starts nothing.
+-- fake-index --dir REPO --out FILE: writes the bundle to FILE and prints REPO/index.json with FILE as bundlePath.
+-- Keys of index.json for the test: bundleText (the bundle), fail (exit 1), noJson (prints no JSON), keepPath (bundlePath stays as it is).
+def FilePath : Type 0 := Text
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+def failed : Script ExitCode := scriptPure ExitCode (exitCodeOf 1)
+
+def fileAt : FilePath -> (FsPath -> Script ExitCode) -> Script ExitCode := fun (f : FilePath) (use : FsPath -> Script ExitCode) => option failed use (fsPath (textToBytes f))
+def argOf : List Bytes -> Nat -> Text := fun (ws : List Bytes) (n : Nat) => option "" (fun (t : Text) => t) (bind (listGet ws n) bytesToText)
+def isOn : Map Text Json -> Text -> Bool := fun (m : Map Text Json) (k : Text) => option false (fun (b : Bool) => b) (bind (mapLookup m k) jsonAsBool)
+def bundleText : Map Text Json -> Text := fun (m : Map Text Json) => option "# Bundle\nalpha\n" (fun (t : Text) => t) (bind (mapLookup m "bundleText") jsonAsText)
+def printed : Map Text Json -> FilePath -> Text := fun (m : Map Text Json) (out : FilePath) => boolIf (isOn m "noJson") "no json" (jsonPrint (jsonObject (boolIf (isOn m "keepPath") m (mapInsert m "bundlePath" (jsonText out)))))
+
+def answer : FilePath -> Map Text Json -> Script ExitCode := fun (out : FilePath) (m : Map Text Json) => boolIf (isOn m "fail") failed (fileAt out (fun (p : FsPath) => scriptBind (Result FsErr Unit) ExitCode (fsReplace p (textToBytes (bundleText m))) (fun (r : Result FsErr Unit) => resultCase FsErr Unit (Script ExitCode) (fun (_ : FsErr) => failed) (fun (_ : Unit) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout (textToBytes (printed m out))) (fun (_ : Result StdioErr Unit) => scriptPure ExitCode (exitCodeOf 0))) r)))
+def main : Entry := entryOf 67108864 0 (scriptBind (List Bytes) ExitCode argv (fun (ws : List Bytes) => fileAt "{argOf ws 1}/index.json" (fun (p : FsPath) => scriptBind (Capped FsErr Bytes) ExitCode (fsRead p 1048576) (fun (r : Capped FsErr Bytes) => fold (fun (b : Bytes) => option failed (answer (argOf ws 3)) (bind (bytesToText b) (fun (t : Text) => bind (jsonDecode t) (fun (j : Json) => jsonAsObject j)))) failed (fun (_ : FsErr) => failed) r)))) onInt

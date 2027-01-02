@@ -93,6 +93,27 @@ def lawStatusWord : Path (List Text) (map statusWord [cleanReview, hasFindings, 
 -- Collapse a whole run of whitespace to one blank.
 def oneBlank : Text -> Text := fun (t : Text) => textTrim (patReplaceAll (oneOrMore (oneOf " \t\r\n")) (fun (_ : List Unit) => " ") t)
 
+-- boolIf and boolAnd take the value of both sides first. Work for each line of a long diff waits behind these two: one evaluation has at most 20000000 steps.
+def whenTrue : Bool -> Option Unit := fun (b : Bool) => boolIf b (some unit) none
+def pick : (A : Type 0) -> Bool -> (Unit -> A) -> (Unit -> A) -> A := fun (A : Type 0) (b : Bool) (yes no : Unit -> A) => option no (fun (_ : Unit) => yes) (whenTrue b) unit
+def lawPick : Path (List (Prod Bool Text)) (map (fun (b : Bool) => pick (Prod Bool Text) b (fun (_ : Unit) => pair b "yes") (fun (_ : Unit) => pair b "no")) [true, false]) [pair true "yes", pair false "no"] := refl
+
+-- The signs that `trim` and `\s` of JavaScript take. textTrim takes only the first six.
+-- The others are U+00A0, U+FEFF, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F and U+3000.
+def blankSigns : Text := " \t\n\u{b}\u{c}\r ﻿                　"
+def blankSign : Pattern Unit := oneOf blankSigns
+def jsTrim : Text -> Text := fun (t : Text) => pick Text (intEq (natToInt (textLen t)) (natToInt (textByteLen t))) (fun (_ : Unit) => textTrim t) (fun (_ : Unit) => patReplaceAll (or (skipThen textStart (oneOrMore blankSign)) (thenSkip (oneOrMore blankSign) textEnd)) (fun (_ : List Unit) => "") t)
+def lawTrim : Path (List Text) (map jsTrim [" a b\t", " ﻿ a b 　 ", " ", "", "​é "]) ["a b", "a b", "", "", "​é"] := refl
+
+-- Even a long ASCII line only needs the plain trim.
+def manyBlanks : Text := fold (fun (t : Text) => textConcat t t) " " 18
+def lawTrimLongAscii : Path Text (jsTrim (textConcat manyBlanks (textConcat "end" manyBlanks))) "end" := refl
+
+-- The first rows, with one plain fold from the end: a fold that gives a function nests one level for each row, and 2000 levels are the limit.
+def fromEnd : (A B : Type 0) -> (Int -> A -> B -> B) -> B -> List A -> B := fun (A B : Type 0) (f : Int -> A -> B -> B) (b : B) (xs : List A) => second (fold (fun (x : A) (s : Prod Int B) => pair (intSub (first s) 1) (f (first s) x (second s))) ((fun (s : Prod Int B) => s) (pair (intSub (natToInt (listLen xs)) 1) b)) xs)
+def firstOnes : (A : Type 0) -> Int -> List A -> List A := fun (A : Type 0) (n : Int) (xs : List A) => fromEnd A (List A) (fun (at : Int) (x : A) (rest : List A) => boolIf (intLt at n) (cons x rest) rest) ((fun (ys : List A) => ys) nil) xs
+def lawFirstOnes : Path (Prod (List (List Int)) Text) (pair (map (fun (n : Int) => firstOnes Int n [7, 8, 9]) [intSub 0 1, 0, 2, 3, 5]) (fromEnd Text Text (fun (at : Int) (x rest : Text) => "{intToText at}{x}{rest}") "." ["a", "b"])) (pair [nil, nil, [7, 8], [7, 8, 9], [7, 8, 9]] "0a1b.") := refl
+
 def orEmpty : Option Text -> Text := fun (t : Option Text) => option "" (fun (s : Text) => s) t
 def part : List Text -> Nat -> Text := fun (ws : List Text) (n : Nat) => orEmpty (listGet ws n)
 def noChecked : Option CheckedText := none
@@ -161,9 +182,60 @@ def witnessJson : Prod Label Witness -> Json := fun (p : Prod Label Witness) => 
 
 def toldJson : Told -> Json := fun (t : Told) => object [textPair "where" (first t), textPair "reason" (second t)]
 
+-- A whole number, as the workflow gets it from JSON.parse: 3.0 is 3, 1e2 is 100, and the nearest number of 64 bits counts.
+-- So 3.00000000000000000001 is 3, 1e-400 is 0, and 1e400 is not whole.
+-- All digits with the sign, and the power of ten that they are multiplied by.
+def Digits : Type 0 := Text
+def PowerOfTen : Type 0 := Int
+def Scaled : Type 0 := Prod Digits PowerOfTen
+def partAt : List Text -> Nat -> Text -> Text := fun (ts : List Text) (n : Nat) (other : Text) => option other (fun (t : Text) => t) (listGet ts n)
+def scaledOf : Text -> Option Scaled := fun (number : Text) => (fun (halves : List Text) => (fun (sides : List Text) => (fun (fraction : Digits) => map (fun (e : PowerOfTen) => pair (textConcat (partAt sides 0 "") fraction) (intSub e (natToInt (textLen fraction)))) (textToInt (textReplace "+" "" (partAt halves 1 "0")))) (partAt sides 1 "")) (textSplit "." (partAt halves 0 ""))) (textSplit "e" (textLower number))
+-- With all these zeros a number is above `lastExact`, and `rounded` reads it.
+def zeros : Digits := "000000000000000000000000000000"
+def isZero : Digits -> Bool := fun (d : Digits) => option false (intEq 0) (textToInt d)
+def lawZero : Path (List Bool) (map isZero ["0", "-00", "10", "", "-"]) [true, true, false, false, false] := refl
+def wholeOf : Scaled -> Option Int := fun (s : Scaled) => (fun (d : Digits) (p : PowerOfTen) => boolIf (isZero d) (some 0) (bind (intToNat (intAdd (natToInt (textLen d)) p)) (fun (cut : Nat) => (fun (rest : Digits) => bind (whenTrue (boolOr (textEq "" rest) (isZero rest))) (fun (_ : Unit) => textToInt (textSlice (textConcat d zeros) 0 cut))) (textSlice d cut (textLen d))))) (first s) (second s)
+-- Up to 2^53 each whole number has its own 64 bits.
+def lastExact : Int := 9007199254740992
+def isExact : Int -> Bool := fun (n : Int) => boolAnd (intLe (intNeg lastExact) n) (intLe n lastExact)
+-- Both above 0.
+def Fraction : Type 0 := Prod Int Int
+def PowerOfTwo : Type 0 := Int
+-- A power below 1 gives 1.
+def powerOf : Int -> Int -> Int := fun (base n : Int) => option 1 (fun (k : Nat) => fold (fun (x : Int) => intMul base x) 1 k) (intToNat n)
+def divided : Int -> Int -> Prod Int Int := fun (a b : Int) => option (pair 0 a) (fun (d : NonZero Int) => intDivMod a d) (nonZero b)
+def shifts : List PowerOfTwo := [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048]
+-- 2 to this power is the last one that is not above the number.
+def highestBit : Int -> PowerOfTwo := fun (n : Int) => second (fold (fun (s : PowerOfTwo) (r : Prod Int PowerOfTwo) => (fun (q : Int) => boolIf (intLt 0 q) (pair q (intAdd s (second r))) r) (first (divided (first r) (powerOf 2 s)))) (pair n 0) shifts)
+def overTwoTo : Fraction -> PowerOfTwo -> Fraction := fun (f : Fraction) (k : PowerOfTwo) => pair (intMul (first f) (powerOf 2 (intNeg k))) (intMul (second f) (powerOf 2 k))
+-- Of two equally near numbers the even one.
+def nearestWhole : Fraction -> Int := fun (f : Fraction) => (fun (d : Prod Int Int) => (fun (twice : Int) => boolIf (boolOr (intLt (second f) twice) (boolAnd (intEq (second f) twice) (intEq 1 (second (divided (first d) 2))))) (intAdd (first d) 1) (first d)) (intMul 2 (second d))) (divided (first f) (second f))
+-- A number of 64 bits has 53 bits of its own. Its last bit is not below 2^-1074, and it is below 2^1024.
+def lastBit : Fraction -> PowerOfTwo := fun (f : Fraction) => (fun (e : PowerOfTwo) => (fun (g : Fraction) => (fun (k : PowerOfTwo) => boolIf (intLt k (intNeg 1074)) (intNeg 1074) k) (intSub e (boolIf (intLt (first g) (second g)) 53 52))) (overTwoTo f e)) (intSub (highestBit (first f)) (highestBit (second f)))
+def wholeIn64 : Fraction -> Option Int := fun (f : Fraction) => (fun (k : PowerOfTwo) => (fun (d : Prod Int Int) => (fun (n : Int) => map (fun (_ : Unit) => n) (whenTrue (boolAnd (intEq 0 (second d)) (intLt n (powerOf 2 1024))))) (intMul (first d) (powerOf 2 k))) (divided (nearestWhole (overTwoTo f k)) (powerOf 2 (intNeg k)))) (lastBit f)
+-- 800 digits decide. Of the digits after them it counts only if one is not 0.
+def mostDigits : Nat := 800
+def cutDigits : Scaled -> Scaled := fun (s : Scaled) => (fun (rest : Digits) => boolIf (textEq "" rest) s (pair (textConcat (textSlice (first s) 0 mostDigits) (boolIf (isZero rest) "0" "1")) (intSub (intAdd (second s) (natToInt (textLen rest))) 1))) (textSlice (first s) mostDigits (textLen (first s)))
+-- Digits without a sign and without a 0 in front. A number below 10^-330 is 0, one from 10^310 on is no number.
+def roundedUp : Scaled -> Option Int := fun (s : Scaled) => (fun (size : PowerOfTen) => pick (Option Int) (boolOr (isZero (first s)) (intLt size (intNeg 330))) (fun (_ : Unit) => some 0) (fun (_ : Unit) => bind (whenTrue (intLe size 310)) (fun (_ : Unit) => (fun (c : Scaled) => bind (textToInt (first c)) (fun (n : Int) => wholeIn64 (pair (intMul n (powerOf 10 (second c))) (powerOf 10 (intNeg (second c)))))) (cutDigits s)))) (intAdd (natToInt (textLen (first s))) (second s))
+def rounded : Scaled -> Option Int := fun (s : Scaled) => bind (textToInt (first s)) (fun (m : Int) => (fun (sign : Int -> Int) => map sign (roundedUp (pair (intToText (sign m)) (second s)))) (fun (n : Int) => boolIf (intLt m 0) (intNeg n) n))
+def wholeFrom : Scaled -> Option Int := fun (s : Scaled) => option (fun (_ : Unit) => rounded s) (fun (n : Int) (_ : Unit) => some n) (bind (wholeOf s) (fun (n : Int) => map (fun (_ : Unit) => n) (whenTrue (isExact n)))) unit
+def wholeAs : Json -> Option Int := fun (j : Json) => option (fun (_ : Unit) => bind (bind (jsonAsDecimal j) scaledOf) wholeFrom) (fun (n : Int) (_ : Unit) => pick (Option Int) (isExact n) (fun (_ : Unit) => some n) (fun (_ : Unit) => rounded (pair (intToText n) 0))) (jsonAsInt j) unit
+def wholeIn : Text -> Option Int := fun (t : Text) => bind (jsonDecode t) wholeAs
+def noWhole : Option Int := none
+def lawWhole : Path (List (Option Int)) (map wholeIn ["3", "3.0", "1e2", "1.50E+1", "1200e-2", "-3.00", "0.000", "-0.0e9", "0.05e2", "3.5", "1.05e1", "12e-2", "-0.5", "1e-1", "\"3\"", "null"]) [some 3, some 3, some 100, some 15, some 12, some (intNeg 3), some 0, some 0, some 5, none, none, none, none, none, none, none] := refl
+-- Each limit of the 64 bits: near 0, 1, 8, 2^53 and the largest number, equally near to two numbers, and long digits.
+-- The highest bit of the numerator and the least significant bit of the fraction in binary64.
+def lawBitPlaces : Path (List (Prod PowerOfTwo PowerOfTwo)) (map (fun (f : Fraction) => pair (highestBit (first f)) (lastBit f)) [pair 1 1, pair 7 4, pair 5 6, pair 8 1, pair 1 (powerOf 2 1023)]) [pair 0 (intNeg 52), pair 2 (intNeg 52), pair 2 (intNeg 53), pair 3 (intNeg 49), pair 0 (intNeg 1074)] := refl
+def manyZeros : Digits := fold (fun (t : Digits) => textConcat t t) "0" 10
+def firstEightHundred : Digits := textConcat "1" (textSlice manyZeros 0 799)
+def lawCutDigits : Path (List Scaled) (map cutDigits [pair firstEightHundred 2, pair "{firstEightHundred}00" (intNeg 800), pair "{firstEightHundred}09" 7]) [pair firstEightHundred 2, pair "{firstEightHundred}0" (intNeg 799), pair "{firstEightHundred}1" 8] := refl
+def roundedRows : List (Prod Text (Option Int)) := [pair "3.00000000000000000001" (some 3), pair "-7.9999999999999996" (some (intNeg 8)), pair "7.9999999999999995" noWhole, pair "0.99999999999999995" (some 1), pair "0.99999999999999994" noWhole, pair "9007199254740990.5" (some 9007199254740990), pair "9007199254740991.4" (some 9007199254740991), pair "9007199254740991.5" (some 9007199254740992), pair "9007199254740993" (some 9007199254740992), pair "-9007199254740995" (some (intNeg 9007199254740996)), pair "1e23" (some 99999999999999991611392), pair "1e30" (some 1000000000000000019884624838656), pair "1e31" (some 9999999999999999635896294965248), pair "1e-400" (some 0), pair "-1e-400" (some 0), pair "1e-99999999999999999999" (some 0), pair "2.4703282292062327e-324" (some 0), pair "2.4703282292062328e-324" noWhole, pair "1.7976931348623158e308" (some (intSub (powerOf 2 1024) (powerOf 2 971))), pair "1.7976931348623159e308" noWhole, pair "1e400" noWhole, pair "1e99999999999999999999" noWhole, pair "3.{manyZeros}1" (some 3), pair "9007199254740990.5{manyZeros}" (some 9007199254740990), pair "9007199254740990.5{manyZeros}1" (some 9007199254740991)]
+def lawRounded : Path (List (Option Int)) (map (fun (r : Prod Text (Option Int)) => wholeIn (first r)) roundedRows) (map (fun (r : Prod Text (Option Int)) => second r) roundedRows) := refl
+
 -- JSON, in. None = this row has not the form of today.
 def textAt : Text -> Json -> Option Text := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsText
-def intAt : Text -> Json -> Option Int := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsInt
+def intAt : Text -> Json -> Option Int := fun (k : Text) (j : Json) => bind (jsonField j k) wholeAs
 def boolAt : Text -> Json -> Option Bool := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsBool
 def rowsAt : Text -> Json -> Option (List Json) := fun (k : Text) (j : Json) => bind (jsonField j k) jsonAsArray
 def marked : Text -> Json -> Bool := fun (k : Text) (j : Json) => option false (fun (b : Bool) => b) (boolAt k j)
